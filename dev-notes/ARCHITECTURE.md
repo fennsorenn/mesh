@@ -12,7 +12,7 @@ GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspar
 | Transports: WS server/client, tab↔tab WebRTC | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#packages) |
 | React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
 | Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
-| On-demand loading / eviction (server peer) | `@fennsorenn/mesh` | planned | — |
+| On-demand loading / eviction (server peer) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#residency-on-demand-loading-and-eviction), [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | `@fennsorenn/mesh` | planned | — |
 
 ## How it fits together
@@ -32,7 +32,9 @@ GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspar
 
 ## Key decisions
 
-- Durability is never in the package (hydrate + tap) — apps own storage.
+- Durability is never in the package (hydrate + tap) — apps own storage. A
+  server may load containment subtrees on demand and evict idle ones
+  (`residency`), still through app callbacks.
 - The package carries its own core sync model (`sync.ts`); vspark's legacy
   envelope bus was left behind (see [modules/mesh.md](modules/mesh.md#vspark-integration-historical)).
 - Workspace packages resolve each other's sources via a `source` export

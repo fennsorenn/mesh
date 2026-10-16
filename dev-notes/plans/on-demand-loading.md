@@ -1,6 +1,6 @@
 # Plan: on-demand loading and eviction (residency)
 
-> Branch: `feature/on-demand-loading` · Status: draft (autonomous session, 2026-10-16)
+> Branch: `feature/on-demand-loading` · Status: implemented (autonomous session, 2026-10-16)
 > This plan is the seed context for a cloud worker. It is a starting point, not an
 > airtight spec — the worker is interactive and may ask to refine it.
 
@@ -139,6 +139,10 @@ write that was parked in memory and never persisted.
   forever: the ack timeout bounds them.
 - **Decided:** mount stamps (`mount()`) are kept on eviction — tiny local
   metadata that must outlive residency.
+- **Decided:** an explicit `evict` refused as `pending` re-arms the idle timer
+  (when configured), so the root still leaves memory once the ack lands.
+- **Decided:** clock `ping`/`pong` are not queued behind a load (not ordered
+  state; queuing would only skew the sender's offset estimate).
 
 ## Friction (existing architecture)
 
@@ -157,6 +161,13 @@ write that was parked in memory and never persisted.
 - **Tombstones without an ancestor chain** (hydrated via `putTombstone` without
   `ancestors`) can't be attributed to a root and are not evicted. Persist and
   pass ancestors.
+- **Clients can't subscribe below a subtree grant they can't place.** A tab's
+  `sourcesFor` matches its received grants against the subscription with its
+  *own* containment index, so a tab holding a subtree grant on campaign `c2`
+  but not yet holding `h2` never sends a subscription for `h2` alone (pre-existing
+  behaviour, unrelated to residency). Subscribe to the root (what rpg_manager
+  will do), or grant per rtype. `rootsFor` mapping children to roots therefore
+  matters mostly for rtype-wide grants and server↔server subscriptions.
 - **Hydration fans out.** `put` already sends the doc to matching subscribers and
   to a remote authority (existing behaviour, also at boot). With on-demand loads
   this happens more often; harmless under LWW but it is traffic.

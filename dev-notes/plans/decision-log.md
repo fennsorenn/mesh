@@ -33,3 +33,17 @@ it, so each can be reviewed and reverted.
 - **Built with plain `tsc`, not `@sveltejs/package`** — `.svelte.ts` → `.svelte.js` keeps runes for the consumer's compiler (verified with `compileModule`); no `.svelte` components are shipped. Added a `svelte` export condition. (2cedce4)
 - **Tests: vitest + `@sveltejs/vite-plugin-svelte@^6` (vite 7), jsdom for one mounted component** — `.svelte` test fixtures are not type-checked (no svelte-check dependency). (2cedce4)
 - **No undo-status binding** — mesh-react has none; kept to mirroring the existing surface. Trivial to add later (`peer.onUndoChange`). (2cedce4)
+
+## feature/on-demand-loading
+
+Full design, decisions and friction: [on-demand-loading.md](on-demand-loading.md).
+
+- **Residency unit = root id + containment subtree; app maps subscriptions to roots (`rootsFor`, default `sub.entityId`)** — app-agnostic, matches "campaign = subtree". (739e40a)
+- **Load before admission; block the whole sender (queue its later messages) while its sub loads; reuse `sub_wait`, failure → `sub_err`** — subtree grants need the index populated; queuing keeps per-link order so a write right after subscribe can't overtake the load; no wire change. (739e40a)
+- **Holders: incoming subs (admitted or held), own interests, `retain()` handles; idle eviction via timer (`idleEvictMs`), off unless configured** — (739e40a)
+- **Eviction is silent (no remove events/taps/fan-out) with an `onEvict` hook; postponed by pending/forwarded acks (forwarded acks now record the doc id); drops this peer's undo/redo groups touching the subtree; keeps mount stamps** — pinning roots for server undo would keep everything resident; dropping is the safe direction. (739e40a)
+- **Residency-enabled authority rejects patches to unknown, non-tombstoned docs with `not-resident`** — otherwise they are parked and acked without being persisted (data loss). Upserts/removes still apply (LWW-consistent with storage). (739e40a)
+- **Writes do not trigger loads** — documented friction; server code uses `retain()`. (739e40a)
+- **Explicit `evict` refused as `pending` re-arms the idle timer** — (ea16fc8)
+- **Clock ping/pong bypass the per-sender queue** — (d89bcbd)
+- **Tests use real timers with short (10–40ms) windows** — loopback delivery is timer-based; ran the suite 5× without flakes, but these are the tests to look at first if CI is slow. (ea16fc8)
