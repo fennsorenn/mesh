@@ -1,0 +1,53 @@
+{
+  "name": "@fennsorenn/mesh-transports",
+  "version": "0.1.0",
+  "description": "WebSocket and WebRTC transports for @fennsorenn/mesh.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fennsorenn/mesh.git",
+    "directory": "packages/mesh-transports"
+  },
+  "exports": {
+    "./wsServer": {
+      "source": "./src/wsServer.ts",
+      "types": "./dist/wsServer.d.ts",
+      "import": "./dist/wsServer.js"
+    },
+    "./wsClient": {
+      "source": "./src/wsClient.ts",
+      "types": "./dist/wsClient.d.ts",
+      "import": "./dist/wsClient.js"
+    },
+    "./webrtc": {
+      "source": "./src/webrtc.ts",
+      "types": "./dist/webrtc.d.ts",
+      "import": "./dist/webrtc.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm run build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fennsorenn/mesh": "workspace:^",
+    "ws": "^8.18.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}

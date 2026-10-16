@@ -1,0 +1,40 @@
+# Architecture
+
+pnpm workspace of publishable TypeScript packages (ESM, `tsc` → `dist/`,
+GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspark
+(later) and rpg_manager (Svelte 5 SPA + Node server + Postgres).
+
+## Modules
+
+| Module | Package | Status | Doc |
+|---|---|---|---|
+| Core store (peer, collection, replica, channels, grants, undo, HLC/grant model, containment, fracIndex) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md) |
+| Transports: WS server/client, tab↔tab WebRTC | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#packages) |
+| React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
+| Svelte 5 bindings | `@fennsorenn/mesh-svelte` | planned | — |
+| On-demand loading / eviction (server peer) | `@fennsorenn/mesh` | planned | — |
+| Per-document revision history | `@fennsorenn/mesh` | planned | — |
+
+## How it fits together
+
+- Every participant runs a `MeshPeer` with an in-memory `Replica` per collection.
+  Writes apply locally, fan out over links, and converge by per-path HLC LWW.
+- The **server** is the authority for its own participants (tabs) and the grant
+  source of truth; it persists through `onCommitted` taps and hydrates with
+  `put` / `putTombstone` — storage is always app-side.
+- Access is whitelist grants, projected at one egress point (`MeshPeer.egress`).
+- Channels (`committed`, `preview`, `runtime`, `control`) carry delivery
+  semantics; the channel is the discriminator between model state and gestures.
+- Transports implement a small SPI (`transport.ts`); `loopback.ts` is the
+  reference implementation used throughout the tests.
+- UI bindings (React, Svelte) are thin reactive wrappers over
+  `Collection.observe` and the peer's status/undo observers.
+
+## Key decisions
+
+- Durability is never in the package (hydrate + tap) — apps own storage.
+- The package carries its own core sync model (`sync.ts`); vspark's legacy
+  envelope bus was left behind (see [modules/mesh.md](modules/mesh.md#vspark-integration-historical)).
+- Workspace packages resolve each other's sources via a `source` export
+  condition; published consumers use `dist/`.
+- Decision log for autonomous work: [plans/decision-log.md](plans/decision-log.md).
