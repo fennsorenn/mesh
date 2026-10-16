@@ -17,6 +17,12 @@ export type {
 } from './peer.js';
 export { Collection } from './collection.js';
 export type {
+  EvictResult,
+  LoadContext,
+  ResidencyApi,
+  ResidencyConfig,
+} from './residency.js';
+export type {
   CollectionConfig,
   ModelDecl,
   RequestOutcome,

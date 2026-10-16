@@ -174,6 +174,8 @@ export class ResidencyTracker {
     this.cancelTimer(root);
     const res = this.evictNow(root);
     if (res.evicted) this.residentRoots.delete(root);
+    // An ack in flight is bounded by the ack timeout: try again later.
+    else if (res.reason === 'pending') this.armTimer(root);
     return res;
   }
 
@@ -187,9 +189,7 @@ export class ResidencyTracker {
     if (ms === undefined || this.timers.has(root)) return;
     const t = setTimeout(() => {
       this.timers.delete(root);
-      const res = this.evict(root);
-      // An ack in flight is bounded by the ack timeout: try again later.
-      if (res.reason === 'pending') this.armTimer(root);
+      this.evict(root);
     }, ms);
     // Never keep a Node process alive just to evict.
     (t as { unref?: () => void }).unref?.();
