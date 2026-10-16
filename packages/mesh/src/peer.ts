@@ -1474,7 +1474,17 @@ export class MeshPeer implements PeerCore {
 
     const opId = guarded && authority !== 'self' ? uuid() : undefined;
     const env = this.envelope(col, { ...w, data }, v, opId);
-    this.fanout(col, env, preRecipients, preChain);
+    // The write was cleared against the authority's grants BEFORE it applied
+    // (grantorOfWrite above). Egress re-checks against the index as it is now:
+    // a write that moves the document out of the granted subtree would fail
+    // that check and be dropped silently — the writer would only see a revert
+    // after the ack timeout instead of the authority's verdict.
+    if (opId) this.clearedWrites.add(opId);
+    try {
+      this.fanout(col, env, preRecipients, preChain);
+    } finally {
+      if (opId) this.clearedWrites.delete(opId);
+    }
 
     if (!guarded) return done({ status: 'unguarded' });
 
@@ -1483,11 +1493,10 @@ export class MeshPeer implements PeerCore {
       try {
         col.runTaps(change);
       } catch (e) {
-        const restored = col.replica.restoreState(w.id, pre!, {
+        col.restore(w.id, pre!, {
           origin: this.id,
           channel: w.channel,
         });
-        col.notify(restored);
         return done({
           status: 'rejected',
           reason: errMsg(e),
@@ -1845,8 +1854,7 @@ export class MeshPeer implements PeerCore {
         try {
           col.runTaps(change);
         } catch (e) {
-          const restored = col.replica.restoreState(env.id, pre!, meta);
-          col.notify(restored);
+          col.restore(env.id, pre!, meta);
           this.sendTo(senderId, {
             t: 'ack',
             opId: env.ack!,
@@ -2089,6 +2097,9 @@ export class MeshPeer implements PeerCore {
   /** Per subscriber: the grants it was last projected with (see
    *  resyncChangedGrants). */
   private readonly grantKeys = new Map<string, string>();
+  /** Guarded writes being fanned out that were cleared against their
+   *  authority's grants before they applied (see localWrite). */
+  private readonly clearedWrites = new Set<string>();
 
   private grantKey(peerId: string): string {
     return JSON.stringify(this.grantsFor(peerId));
@@ -2228,42 +2239,45 @@ export class MeshPeer implements PeerCore {
     if (entry.interest.legs.size > 1) return;
     const sent = new Map<string, SnapshotDoc>();
     for (const d of msg.docs) sent.set(`${d.rtype}\u0000${d.id}`, d);
+    // Decide the scope BEFORE retracting anything: retracting a parent drops
+    // its index entry, which would hide its children from the scope check.
+    const scoped: [string, AnyCollection, string][] = [];
     for (const [rtype, col] of this.collections) {
-      const ch = col.retainedChannel;
-      if (!ch) continue;
-      const meta = { origin: senderId, channel: ch };
-      for (const id of col.replica.ids()) {
+      if (!col.retainedChannel) continue;
+      for (const id of col.replica.ids())
         if (
-          !subscriptionMatches(
+          subscriptionMatches(
             entry.sub,
             makeKey(rtype, id),
             this.index.isDescendant
           )
         )
-          continue;
-        const d = sent.get(`${rtype}\u0000${id}`);
-        if (!d) {
-          col.retract(id, meta);
-          continue;
-        }
-        // The projected copy has a different SHAPE (fields we may no longer
-        // see, or fields we may now see, which per-path LWW won't bring in
-        // under stamps we already hold): take its copy. Value differences
-        // are left to LWW, so an in-flight local write isn't clobbered.
-        const local = col.replica.raw(id);
-        const absentIn = (doc: unknown, from: unknown): boolean =>
-          flattenToLeaves(from).some(
-            ([p]) => p !== '' && getPath(doc, p) === undefined
-          );
-        if (!absentIn(d.doc, local) && !absentIn(local, d.doc)) continue;
+          scoped.push([rtype, col, id]);
+    }
+    for (const [rtype, col, id] of scoped) {
+      const meta = { origin: senderId, channel: col.retainedChannel! };
+      const d = sent.get(`${rtype}\u0000${id}`);
+      if (!d) {
         col.retract(id, meta);
-        const data = col.cfg.clockFields
-          ? this.localizeClocks(col, undefined, d.doc, senderId)
-          : d.doc;
-        col.applyOp('upsert', id, undefined, data, d.v ?? { t: 0, c: 0, n: senderId }, meta);
-        for (const [path, pv] of Object.entries(d.paths ?? {}))
-          col.applyOp('patch', id, path, getPath(data, path), pv, meta);
+        continue;
       }
+      // The projected copy has a different SHAPE (fields we may no longer
+      // see, or fields we may now see, which per-path LWW won't bring in
+      // under stamps we already hold): take its copy. Value differences
+      // are left to LWW, so an in-flight local write isn't clobbered.
+      const local = col.replica.raw(id);
+      const absentIn = (doc: unknown, from: unknown): boolean =>
+        flattenToLeaves(from).some(
+          ([p]) => p !== '' && getPath(doc, p) === undefined
+        );
+      if (!absentIn(d.doc, local) && !absentIn(local, d.doc)) continue;
+      col.retract(id, meta);
+      const data = col.cfg.clockFields
+        ? this.localizeClocks(col, undefined, d.doc, senderId)
+        : d.doc;
+      col.applyOp('upsert', id, undefined, data, d.v ?? { t: 0, c: 0, n: senderId }, meta);
+      for (const [path, pv] of Object.entries(d.paths ?? {}))
+        col.applyOp('patch', id, path, getPath(data, path), pv, meta);
     }
   }
 
@@ -2391,11 +2405,10 @@ export class MeshPeer implements PeerCore {
   private revertPending(p: PendingAck): void {
     const newest = p.col.replica.newestStamp(p.id);
     if (!newest || compareHLC(newest, p.stamp) !== 0) return;
-    const restored = p.col.replica.restoreState(p.id, p.pre, {
+    p.col.restore(p.id, p.pre, {
       origin: this.id,
       channel: p.col.retainedChannel ?? 'committed',
     });
-    p.col.notify(restored);
   }
 
   // --- routing -------------------------------------------------------------------------------
@@ -2519,6 +2532,12 @@ export class MeshPeer implements PeerCore {
       case 'op':
         // A write goes to whoever let us make it, whole; everything else is
         // what the recipient may read.
+        if (
+          msg.ack !== undefined &&
+          this.clearedWrites.has(msg.ack) &&
+          peerId === this.authorityFor(this.collections.get(msg.rtype)!, msg.id)
+        )
+          return msg;
         if (this.grantorOfWrite(peerId, msg.rtype, msg.id)) return msg;
         return projectOp(msg, this.scopeFor(peerId, msg.rtype, msg.id));
       case 'sub_ok': {

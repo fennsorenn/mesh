@@ -17,7 +17,7 @@ import {
 } from './history.js';
 import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
-import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
+import { Replica, type AppliedChange, type ApplyMeta, type DocState } from './replica.js';
 import type { DocOp } from './wire.js';
 
 export type WriteOutcome =
@@ -338,6 +338,19 @@ export class Collection<T extends object> {
    *  dropped so subsequent puts/snapshots apply. Returns whether one existed. */
   clearTombstone(id: string): boolean {
     return this.replica.clearTombstone(id);
+  }
+
+  /** @internal Roll `id` back to a captured state (a refused or timed-out
+   *  optimistic write) — replica AND containment index, so a reverted reparent
+   *  doesn't leave the document filed under the parent it never got — and
+   *  tell observers. */
+  restore(id: string, state: DocState<T>, meta: ApplyMeta): AppliedChange<T> {
+    const restored = this.replica.restoreState(id, state, meta);
+    const doc = this.replica.raw(id);
+    if (doc === undefined) this.peer.indexRemove(id);
+    else this.peer.indexUpsert(this.rtype, id, this.cfg.parent?.(doc)?.id ?? null);
+    this.notify(restored);
+    return restored;
   }
 
   /** @internal This peer may no longer read `id`: drop it from the replica and

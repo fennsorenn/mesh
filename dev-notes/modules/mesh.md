@@ -206,6 +206,11 @@ write means — see [Committed vs preview](#committed-vs-preview--the-channel-is
 - `corrected` — the authority applied a normalized value; it supersedes everywhere.
 - `rejected` — refused; the current value is included in the nack.
 
+**Rollbacks restore the containment index too** (`Collection.restore`), and a
+guarded write that was cleared against its authority's grants before applying
+is sent to the authority whole even if it moved the document out of the granted
+subtree — the authority's validator gives the verdict.
+
 **Recency-gated revert on ack timeout.** Authority unreachable mid-flight: a write
 is reverted *only if the current value still carries its HLC stamp*. Revert is
 local-only; reconnect reconciliation from the authority is the real repair.
@@ -404,7 +409,9 @@ with `retracted: true`; no tombstone, no taps), and adopts the source's copy of
 a document whose set of fields differs (fields withdrawn or newly granted).
 Without this, a newly granted document only arrived with its next write and a
 revoked one stayed in the subscriber's replica. Retraction is skipped when the
-subscription has more than one source. Tests: `regrant.test.ts`.
+subscription has more than one source; its scope is decided before anything is
+retracted (a retracted parent's children still count as in scope). Tests:
+`regrant.test.ts`.
 
 `peer.grants.batch(fn)` applies several grant/revoke calls as one change (one
 delivery round, one re-projection). `MeshPeerConfig.delegateGrants: false` stops
