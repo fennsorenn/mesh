@@ -59,6 +59,12 @@ import type {
   SubscribeMsg,
   SubscriptionRequest,
 } from './wire.js';
+import {
+  ResidencyTracker,
+  type EvictResult,
+  type ResidencyApi,
+  type ResidencyConfig,
+} from './residency.js';
 
 export interface MeshPeerConfig {
   identity: { peerId: string; displayName?: string };
@@ -80,6 +86,10 @@ export interface MeshPeerConfig {
    *  committed value diverged from what this peer last left it at (a
    *  collaborator edited it since), 'naive' always applies (last-writer-wins). */
   undo?: { depth?: number; policy?: UndoPolicy };
+  /** On-demand loading + eviction of containment subtrees (durable servers
+   *  with many independent spaces). Off when omitted. See `ResidencyConfig`
+   *  and dev-notes/plans/on-demand-loading.md. */
+  residency?: ResidencyConfig;
 }
 
 export type UndoPolicy = 'guarded' | 'naive';
@@ -245,7 +255,7 @@ export class MeshPeer implements PeerCore {
   /** Acks we wait for on behalf of the writer we forwarded a write for. */
   private readonly forwardedAcks = new Map<
     string,
-    { to: string; timer: ReturnType<typeof setTimeout> }
+    { to: string; id: string; timer: ReturnType<typeof setTimeout> }
   >();
   private readonly pendingAcks = new Map<string, PendingAck>();
   private readonly statusObservers: ((s: MeshStatus) => void)[] = [];
@@ -294,6 +304,19 @@ export class MeshPeer implements PeerCore {
   private replayMode: 'none' | 'undo' | 'redo' = 'none';
   private readonly undoObservers: ((s: UndoStatus) => void)[] = [];
 
+  /** Residency bookkeeping, when configured (see `residency`). */
+  private readonly res: ResidencyTracker | undefined;
+  /** Senders whose messages are queued while a subscription of theirs waits
+   *  for its roots to load — keeps each link's messages in order. `token`
+   *  tells a finished load whether the queue it blocked is still current. */
+  private readonly blocked = new Map<
+    string,
+    { queue: MeshMessage[]; token: object }
+  >();
+  private readonly evictObservers = new Set<
+    (root: string, ids: string[]) => void
+  >();
+
   constructor(cfg: MeshPeerConfig) {
     this.cfg = cfg;
     this.id = cfg.identity.peerId;
@@ -301,6 +324,9 @@ export class MeshPeer implements PeerCore {
     this.now = cfg.now ?? (() => Date.now());
     this.undoDepth = cfg.undo?.depth ?? 100;
     this.undoPolicy = cfg.undo?.policy ?? 'guarded';
+    this.res = cfg.residency
+      ? new ResidencyTracker(cfg.residency, (root) => this.evictRoot(root))
+      : undefined;
     for (const [name, props] of Object.entries(cfg.channels ?? {}))
       this.channels.define(name, props);
     this.grantStore.observe(() => this.grantsChanged());
@@ -395,6 +421,38 @@ export class MeshPeer implements PeerCore {
       this.grantStore.observe(cb),
   };
 
+  /** On-demand loading and eviction of containment subtrees. Loads need
+   *  `MeshPeerConfig.residency`; without it `retain` only holds and nothing
+   *  is evicted automatically, but `evict` still drops a subtree on request. */
+  readonly residency: ResidencyApi = {
+    retain: async (root: string): Promise<() => void> => {
+      const holder = `retain\u0000${uuid()}`;
+      if (!this.res) return () => {};
+      this.res.acquire(holder, [root]);
+      try {
+        await this.res.ensure([root], { reason: 'retain' });
+      } catch (e) {
+        this.res.release(holder);
+        throw e;
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        this.res?.release(holder);
+      };
+    },
+    evict: (root: string): EvictResult =>
+      this.res ? this.res.evict(root) : this.evictRoot(root),
+    isResident: (root: string): boolean => this.res?.isResident(root) ?? false,
+    holders: (root: string): number => this.res?.holders(root) ?? 0,
+    resident: (): string[] => this.res?.resident() ?? [],
+    onEvict: (cb: (root: string, ids: string[]) => void): (() => void) => {
+      this.evictObservers.add(cb);
+      return () => this.evictObservers.delete(cb);
+    },
+  };
+
   /** Declare interest in what `sub` selects. The mesh serves it from every
    *  peer that granted us read on it — over the most direct link there is —
    *  and keeps doing so as grants and links change. Resolves once the first
@@ -416,12 +474,38 @@ export class MeshPeer implements PeerCore {
           unsubscribe: () => {
             this.interests.delete(id);
             for (const leg of interest.legs.values()) this.dropLeg(leg, true);
+            this.res?.release(`out\u0000${id}`);
           },
         },
       };
       this.interests.set(id, interest);
+      this.holdInterest(id, sub);
       this.reconcileInterest(interest);
     });
+  }
+
+  /** Our own subscription holds its roots resident and loads them from local
+   *  storage — without delaying the subscription: a source's snapshot and the
+   *  local load reconcile by LWW whichever lands first. */
+  private holdInterest(id: string, sub: SubscriptionRequest): void {
+    const res = this.res;
+    if (!res) return;
+    const holder = `out\u0000${id}`;
+    const hold = (roots: string[]): void => {
+      if (!this.interests.has(id)) return; // unsubscribed meanwhile
+      res.acquire(holder, roots);
+      res
+        .ensure(roots, { reason: 'interest', sub })
+        ?.catch((e) =>
+          console.error('[mesh] residency load failed (interest):', e)
+        );
+    };
+    const roots = res.rootsFor(sub, this.id);
+    if (roots instanceof Promise)
+      roots.then(hold, (e) =>
+        console.error('[mesh] residency rootsFor failed (interest):', e)
+      );
+    else hold(roots);
   }
 
   /** Bring an interest's legs in line with its current sources. */
@@ -891,6 +975,7 @@ export class MeshPeer implements PeerCore {
     for (const r of this.pendingRequests.values()) clearTimeout(r.timer);
     this.pendingRequests.clear();
     for (const peerId of [...this.clocks.keys()]) this.stopClockSync(peerId);
+    this.res?.close();
   }
 
   // --- PeerCore (collection-facing) -------------------------------------------------
@@ -997,6 +1082,76 @@ export class MeshPeer implements PeerCore {
 
   indexRemove(id: string): void {
     this.index.remove(id);
+  }
+
+  // --- residency: eviction --------------------------------------------------------
+  //
+  // Eviction is memory management, not a write: the subtree's documents and
+  // tombstones leave this peer's memory with no tombstone, tap, fan-out or
+  // observer event — storage still has them and the next load brings them back.
+  // Mount stamps stay (local metadata that must outlive residency).
+
+  /** Drop `root`'s containment subtree from memory. Postponed while an ack
+   *  this peer waits for, or carries, concerns a document in it. */
+  private evictRoot(root: string): EvictResult {
+    const ids = new Set(this.index.subtree(root));
+    // Tombstones are placed by the ancestor chain recorded at removal.
+    for (const [id, chain] of this.tombChains)
+      if (chain.includes(root)) ids.add(id);
+    if (!this.index.has(root)) ids.add(root); // a tombstoned or absent root
+    for (const p of this.pendingAcks.values())
+      if (ids.has(p.id)) return { evicted: false, reason: 'pending' };
+    for (const f of this.forwardedAcks.values())
+      if (ids.has(f.id)) return { evicted: false, reason: 'pending' };
+
+    const dropped: string[] = [];
+    for (const id of ids) {
+      let held = false;
+      for (const col of this.collections.values())
+        if (col.replica.has(id) || col.replica.isTombstoned(id)) {
+          col.forget(id);
+          held = true;
+        }
+      if (this.index.has(id)) {
+        this.index.remove(id);
+        held = true;
+      }
+      if (this.tombChains.delete(id)) held = true;
+      if (held) dropped.push(id);
+    }
+    this.dropUndoFor(new Set(dropped));
+    for (const cb of [...this.evictObservers]) cb(root, dropped);
+    return { evicted: true, ids: dropped };
+  }
+
+  /** Forget this peer's undo/redo actions that touch evicted documents. A
+   *  later undo would otherwise write into a subtree that isn't resident. */
+  private dropUndoFor(ids: Set<string>): void {
+    if (!ids.size) return;
+    const touches = (g: UndoGroup): boolean =>
+      g.entries.some((e) => ids.has(e.id));
+    let changed = false;
+    for (const stack of [this.undoStack, this.redoStack]) {
+      const kept = stack.filter((g) => !touches(g));
+      if (kept.length !== stack.length) {
+        stack.splice(0, stack.length, ...kept);
+        changed = true;
+      }
+    }
+    if (changed) this.notifyUndoObservers();
+  }
+
+  /** Residency guard: a patch to a document this peer neither holds nor has
+   *  tombstoned would be parked — and, when we decide it, acked without being
+   *  applied or persisted. With residency on, that means the document lives
+   *  in a subtree that isn't loaded: refuse instead. */
+  private notResident(col: AnyCollection, op: DocOp, id: string): boolean {
+    return (
+      !!this.res &&
+      op === 'patch' &&
+      !col.replica.has(id) &&
+      !col.replica.isTombstoned(id)
+    );
   }
 
   /** The committed document a write would leave behind, or undefined when
@@ -1262,6 +1417,14 @@ export class MeshPeer implements PeerCore {
       }
     }
 
+    if (
+      guarded &&
+      authority === 'self' &&
+      w.channel === col.retainedChannel &&
+      this.notResident(col, w.op, w.id)
+    )
+      return done({ status: 'rejected', reason: 'not-resident' });
+
     const pre = guarded ? col.replica.captureState(w.id) : undefined;
     const v = w.hydrateV ?? this.clock.tick();
 
@@ -1387,6 +1550,8 @@ export class MeshPeer implements PeerCore {
     this.links.delete(peerId);
     this.inSubs.delete(peerId);
     this.pendingIn.delete(peerId);
+    this.blocked.delete(peerId);
+    this.res?.releaseWhere((h) => h.startsWith(inHolderPrefix(peerId)));
     this.directLinks.delete(peerId);
     this.rosterSent.delete(peerId);
     if (this.rosters.delete(peerId) && peerId === this.upstream)
@@ -1404,6 +1569,15 @@ export class MeshPeer implements PeerCore {
   }
 
   private onMessage(senderId: string, msg: MeshMessage): void {
+    // A subscription of this sender is waiting for its roots to load: keep
+    // everything it sends after it in order behind it.
+    // (Clock pings aren't ordered state; answering them late would only skew
+    // the sender's offset estimate.)
+    const blocked = this.blocked.get(senderId);
+    if (blocked && msg.t !== 'ping' && msg.t !== 'pong') {
+      blocked.queue.push(msg);
+      return;
+    }
     switch (msg.t) {
       case 'links':
         this.directLinks.set(senderId, new Set(msg.peers));
@@ -1446,6 +1620,7 @@ export class MeshPeer implements PeerCore {
             senderId,
             waiting.filter((s) => s.subId !== msg.subId)
           );
+        this.res?.release(inHolder(senderId, msg.subId));
         return;
       }
       case 'ack':
@@ -1567,6 +1742,24 @@ export class MeshPeer implements PeerCore {
     const authority = this.authorityFor(col, env.id);
     const decides = authority === 'self';
 
+    if (
+      decides &&
+      env.ch === col.retainedChannel &&
+      this.notResident(col, env.op, env.id)
+    ) {
+      dropProvisional();
+      if (env.ack)
+        this.sendTo(senderId, {
+          t: 'ack',
+          opId: env.ack,
+          status: 'rejected',
+          reason: 'not-resident',
+          rtype: env.rtype,
+          id: env.id,
+        });
+      return;
+    }
+
     // Validate the document the write would leave behind; a corrected write
     // becomes an upsert of the corrected document (the authority issues it as
     // its own write below).
@@ -1615,7 +1808,7 @@ export class MeshPeer implements PeerCore {
       authority !== senderId &&
       this.links.has(authority)
     )
-      this.forwardAck(env.ack, senderId);
+      this.forwardAck(env.ack, senderId, env.id);
 
     const preRecipients =
       env.op === 'remove'
@@ -1744,6 +1937,62 @@ export class MeshPeer implements PeerCore {
    *  receives — snapshot included — is projected per message at egress. One
    *  no grant covers yet is held, and admitted when one appears. */
   private handleSub(senderId: string, msg: SubscribeMsg): void {
+    const res = this.res;
+    if (!res) return this.handleSubNow(senderId, msg);
+    // Residency: the roots it needs are held from now on, and loaded before
+    // admission — subtree grants and subscription matching need them indexed.
+    const holder = inHolder(senderId, msg.subId);
+    const ctx = { reason: 'subscribe' as const, from: senderId, sub: msg.sub };
+    const roots = res.rootsFor(msg.sub, senderId);
+    if (!(roots instanceof Promise)) {
+      res.acquire(holder, roots);
+      const loading = res.ensure(roots, ctx);
+      if (!loading) return this.handleSubNow(senderId, msg);
+      return this.blockFor(senderId, msg, loading);
+    }
+    this.blockFor(
+      senderId,
+      msg,
+      roots.then((r) => {
+        res.acquire(holder, r);
+        return res.ensure(r, ctx) ?? undefined;
+      })
+    );
+  }
+
+  /** Hold `msg` (and everything after it from `senderId`) until `loading`
+   *  settles. The subscriber hears `sub_wait`, which stops its leg timeout. */
+  private blockFor(
+    senderId: string,
+    msg: SubscribeMsg,
+    loading: Promise<unknown>
+  ): void {
+    const token = {};
+    this.blocked.set(senderId, { queue: [], token });
+    this.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
+    const resume = (err?: unknown): void => {
+      const b = this.blocked.get(senderId);
+      if (!b || b.token !== token) return; // disconnected meanwhile
+      this.blocked.delete(senderId);
+      if (err === undefined) this.handleSubNow(senderId, msg);
+      else {
+        console.error('[mesh] residency load failed:', err);
+        this.res?.release(inHolder(senderId, msg.subId));
+        this.sendTo(senderId, {
+          t: 'sub_err',
+          subId: msg.subId,
+          reason: `load failed: ${errMsg(err)}`,
+        });
+      }
+      for (const m of b.queue) this.onMessage(senderId, m);
+    };
+    loading.then(
+      () => resume(),
+      (e) => resume(e ?? new Error('load failed'))
+    );
+  }
+
+  private handleSubNow(senderId: string, msg: SubscribeMsg): void {
     if (this.admitSub(senderId, msg)) return;
     const waiting = this.pendingIn.get(senderId) ?? [];
     waiting.push(msg);
@@ -2055,12 +2304,12 @@ export class MeshPeer implements PeerCore {
 
   /** Participants whose admitted interest covers this key+channel. */
   /** Remember to carry the ack for `opId` back to `writer`. */
-  private forwardAck(opId: string, writer: string): void {
+  private forwardAck(opId: string, writer: string, id: string): void {
     const timer = setTimeout(
       () => this.forwardedAcks.delete(opId),
       (this.cfg.ackTimeoutMs ?? 4000) * 2
     );
-    this.forwardedAcks.set(opId, { to: writer, timer });
+    this.forwardedAcks.set(opId, { to: writer, id, timer });
   }
 
   /** Restate what stands for `id` after refusing a write others may already
@@ -2375,6 +2624,9 @@ export class MeshPeer implements PeerCore {
       );
       if (kept.length) this.inSubs.set(peerId, kept);
       else this.inSubs.delete(peerId);
+      if (this.res)
+        for (const s of subs)
+          if (!kept.includes(s)) this.res.release(inHolder(peerId, s.subId));
     }
   }
 
@@ -2446,6 +2698,14 @@ function makeUndoEntry(
         ? 'removed'
         : 'modified';
   return { rtype, id, op, before, after };
+}
+
+/** Residency holder key of an incoming subscription. */
+function inHolder(peerId: string, subId: string): string {
+  return `${inHolderPrefix(peerId)}${subId}`;
+}
+function inHolderPrefix(peerId: string): string {
+  return `in\u0000${peerId}\u0000`;
 }
 
 function errMsg(e: unknown): string {

@@ -594,6 +594,40 @@ Pure stream collection: `channels: ['preview']` (no retention); write
 - Gate a new type with a test asserting the collection exists after init, a
   committed write reaches storage, and the containment parent is as intended.
 
+## Residency: on-demand loading and eviction
+
+A durable server with many independent spaces (campaigns) need not hold them
+all. With `createMeshPeer({ residency: { load, rootsFor?, idleEvictMs? } })` the
+peer loads a **root** (an id and its containment subtree) when something needs
+it and drops it from memory when nothing has for `idleEvictMs`. Code:
+`residency.ts` (bookkeeping) + `MeshPeer` (`handleSub`/`blockFor`, `evictRoot`).
+Plan and decisions: [plans/on-demand-loading.md](../plans/on-demand-loading.md).
+Tests: `residency.test.ts`.
+
+- **Loading.** An incoming `sub` resolves its roots (`rootsFor`, default
+  `[sub.entityId]`, `[]` for `'*'`). Missing roots are loaded by the app's
+  `load(root, ctx)`, which hydrates with `put` / `putTombstone` (pass tombstone
+  `ancestors`). Meanwhile the subscriber gets `sub_wait` and every later message
+  from that sender is queued, so per-link order holds; then the sub is admitted
+  as usual. Load failure → `sub_err`. Loads are deduplicated per root and
+  LWW-safe to repeat.
+- **Holders** keep a root resident: incoming subscriptions (admitted or held;
+  released on `unsub`, disconnect, revocation), this peer's own `subscribe()`
+  interests (which also load from local storage), and
+  `peer.residency.retain(root)` handles for server-side code.
+- **Eviction** (`peer.residency.evict(root)` or idle timer) is memory
+  management, not deletion: docs, tombstones (placed by their ancestor chain),
+  overlays and parked patches are forgotten with no tombstone, tap, fan-out or
+  observer event; `onEvict(root, ids)` reports it. Refused while held or
+  loading; postponed while a pending or forwarded ack concerns the subtree.
+  This peer's undo/redo actions touching the subtree are dropped. Mount stamps
+  stay.
+- **Writes don't load.** Server code must `retain` before writing. A
+  residency-enabled authority rejects a patch to a document it neither holds
+  nor has tombstoned with `not-resident` (otherwise it would be parked and
+  acked, never persisted).
+- `'*'` subscriptions don't trigger loads; they see what is resident.
+
 ## Runtime state: the `runtime` channel
 
 State that is not a document edit and never touches storage (graph-driven
@@ -644,6 +678,7 @@ envelope bus (`SyncEnvelope`, `ResourceClass`, `SyncOp`, `SYNC_MESSAGE_KIND`,
 - `packages/mesh/src/replica.ts` — LWW storage, overlays, snapshots.
 - `packages/mesh/src/grants.ts` — `GrantStore`, `readScope` / `projectValue` / `projectOp`.
 - `packages/mesh/src/channels.ts` — built-in channels.
+- `packages/mesh/src/residency.ts` — residency bookkeeping (loads, holders, idle eviction).
 - `packages/mesh/src/sync.ts`, `containment.ts`, `fracIndex.ts` — core model.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol, SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.
