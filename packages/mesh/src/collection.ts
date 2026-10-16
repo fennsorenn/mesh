@@ -9,6 +9,12 @@
  * Documents must carry a string `id` field — it is the replica key.
  */
 import type { HLC } from './sync.js';
+import {
+  revKey,
+  type HistoryConfig,
+  type HistoryListOptions,
+  type Revision,
+} from './history.js';
 import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
 import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
@@ -86,6 +92,22 @@ export interface CollectionConfig<T extends object> extends ModelDecl<T> {
    *  mesh derives: a participant's own server, or whoever granted this peer
    *  a write on the document, or this peer. */
   authority?: 'self' | string;
+  /** Record a revision per committed change on THIS peer (normally the one
+   *  that persists the collection). Committed-channel collections only. See
+   *  `HistoryConfig` and dev-notes/plans/versioning.md. */
+  history?: HistoryConfig<T>;
+}
+
+/** `collection.history` — present when the collection records history. */
+export interface CollectionHistory<T> {
+  /** Revisions of `id`, newest first. */
+  list(id: string, opts?: HistoryListOptions): Promise<Revision<T>[]>;
+  get(id: string, rev: string): Promise<Revision<T> | undefined>;
+  /** Write revision `rev` back as an ordinary committed write (the whole
+   *  document, or a remove for a remove revision): validated, acked,
+   *  persisted, fanned out, undoable — and recorded as a new revision.
+   *  Rejects when the revision does not exist. */
+  restore(id: string, rev: string, opts?: WriteOpts): Promise<WriteHandle>;
 }
 
 export type Selector = string | { subtree: string } | '**';
@@ -152,6 +174,9 @@ export class Collection<T extends object> {
   private readonly observers: Observer<T>[] = [];
   private readonly taps: ((change: AppliedChange<T>) => void)[] = [];
 
+  /** Revision history, when configured (`CollectionConfig.history`). */
+  readonly history: CollectionHistory<T> | undefined;
+
   constructor(
     private readonly peer: PeerCore,
     readonly rtype: string,
@@ -159,6 +184,16 @@ export class Collection<T extends object> {
   ) {
     this.allowedChannels = cfg.channels ?? ['committed', 'preview'];
     this.retainedChannel = peer.channels.retainedOf(this.allowedChannels);
+    if (cfg.history) {
+      const ch = this.retainedChannel
+        ? peer.channels.get(this.retainedChannel)
+        : undefined;
+      if (ch?.ack !== 'authority')
+        throw new Error(
+          `${rtype}: history needs a committed (retained, authority-acked) channel`
+        );
+      this.history = this.historyApi(cfg.history);
+    }
   }
 
   // --- reads -----------------------------------------------------------------
@@ -421,6 +456,52 @@ export class Collection<T extends object> {
     )
       return;
     for (const tap of this.taps) tap(change);
+    // After persistence succeeded: a throwing tap rolls the write back, and a
+    // revision of a write that never happened must not exist.
+    this.recordHistory(change);
+  }
+
+  private recordHistory(change: AppliedChange<T>): void {
+    const h = this.cfg.history;
+    if (!h || !change.v || change.op === 'ephemeral') return;
+    try {
+      if (h.record && !h.record(change)) return;
+      const rev: Revision<T> = {
+        rtype: this.rtype,
+        id: change.id,
+        rev: revKey(change.v),
+        v: change.v,
+        op: change.op,
+        ...(change.op === 'patch' && change.path ? { path: change.path } : {}),
+        ...(change.op === 'remove' ? {} : { doc: this.replica.raw(change.id) }),
+        origin: change.origin,
+        at: (h.now ?? Date.now)(),
+      };
+      const prune = (): void | Promise<void> =>
+        h.retention ? h.store.prune?.(this.rtype, change.id, h.retention) : undefined;
+      const appended = h.store.append(rev as Revision);
+      const done = appended instanceof Promise ? appended.then(prune) : prune();
+      if (done instanceof Promise) done.catch((e) => historyFailed(this.rtype, e));
+    } catch (e) {
+      // History is derived; it never rejects the write it describes.
+      historyFailed(this.rtype, e);
+    }
+  }
+
+  private historyApi(h: HistoryConfig<T>): CollectionHistory<T> {
+    return {
+      list: async (id, opts) =>
+        (await h.store.list(this.rtype, id, opts)) as Revision<T>[],
+      get: async (id, rev) =>
+        (await h.store.get(this.rtype, id, rev)) as Revision<T> | undefined,
+      restore: async (id, rev, opts) => {
+        const r = await h.store.get(this.rtype, id, rev);
+        if (!r) throw new Error(`${this.rtype}:${id}: no revision '${rev}'`);
+        return r.op === 'remove' || r.doc === undefined
+          ? this.remove(id, opts)
+          : this.set(id, '', r.doc, opts);
+      },
+    };
   }
 
   /** @internal Validate the composed document a write would leave behind;
@@ -495,4 +576,8 @@ export class Collection<T extends object> {
       throw new Error(`${this.rtype}: ${what} requires a retained channel`);
     return this.retainedChannel;
   }
+}
+
+function historyFailed(rtype: string, e: unknown): void {
+  console.error(`[mesh] history record failed for ${rtype}:`, e);
 }
