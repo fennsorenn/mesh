@@ -60,3 +60,13 @@ Full design and decisions: [versioning.md](versioning.md).
 - **Restore writes the whole document (`set(id, '', doc)`) or a remove** — normal write path ⇒ synced, persisted, undoable, itself recorded. Fields added since are dropped (that is what restore means). (9158719)
 - **No built-in client↔server history protocol, no coalescing, no subtree restore** — need a reserved rtype/message kind and grant rules worth the user's review; left as follow-ups. (9158719)
 - **Revision `op` is the change's `DocOp` (`upsert`/`patch`/`remove`), not created/modified** — the tap can't see the pre-state; honest over guessed. (9158719)
+
+## bugfix/grant-changes (found while integrating rpg_manager)
+
+- **Grant changes re-project live subscriptions (resync snapshot + retraction), on by default** — a newly visible document only arrived with its next write, and a revoked one stayed in the subscriber's replica (a privacy gap for per-player visibility). Changes behaviour that a test pinned ("revoking stops delivery" now also retracts); vspark should be fine with it but note it when repointing.
+- **Resync is sent before the grant delivery** — otherwise a subscriber that loses all coverage drops its leg first and ignores the retraction.
+- **Retraction is silent storage-wise (no tombstone/taps) but visible to observers (`remove` + `retracted: true`)** — UIs must drop it; persistence must not.
+- **Field shape differences adopt the source's copy; value differences stay LWW** — LWW can't remove withdrawn fields or bring back fields under stamps already held; values may be an in-flight local write.
+- **Retraction skipped for multi-source subscriptions** — another source may still serve it.
+- **`grants.batch(fn)`** — recomputing a player's per-entity grants was O(grants) delivery rounds.
+- **`delegateGrants: false` option (default true)** — delegated grants tell every tab which entities other participants can see; only needed for direct links.
