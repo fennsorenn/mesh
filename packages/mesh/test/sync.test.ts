@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   compareHLC,
-  makeHlcClock,
   makeClientParticipantId,
   isClientParticipant,
   participantServer,
@@ -10,14 +9,12 @@ import {
   localizeAnchor,
   makeKey,
   parseKey,
-  keyMatches,
   pathCovers,
   grantAllows,
   evaluateAccess,
   granteeCandidates,
   grantCoversSubscription,
   subscriptionMatches,
-  SubscriptionHub,
   randomUUID,
   type HLC,
   type Grant,
@@ -33,16 +30,6 @@ describe('HLC', () => {
     expect(compareHLC(hlc(1, 0, 'a'), hlc(1, 5, 'a'))).toBeLessThan(0);
     expect(compareHLC(hlc(1, 0, 'a'), hlc(1, 0, 'b'))).toBeLessThan(0);
     expect(compareHLC(hlc(1, 0, 'a'), hlc(1, 0, 'a'))).toBe(0);
-  });
-
-  it('makeHlcClock is strictly monotonic even within one millisecond', () => {
-    const clock = makeHlcClock('peer1');
-    const a = clock();
-    const b = clock();
-    const c = clock();
-    expect(compareHLC(b, a)).toBeGreaterThan(0);
-    expect(compareHLC(c, b)).toBeGreaterThan(0);
-    expect(a.n).toBe('peer1');
   });
 });
 
@@ -93,17 +80,6 @@ describe('addressing', () => {
       subPath: 'position.x',
     });
     expect(parseKey('bareword')).toEqual({ rtype: 'bareword', id: '' });
-  });
-
-  it('keyMatches: wildcards, exact, and boundary safety', () => {
-    expect(keyMatches('anything', '')).toBe(true);
-    expect(keyMatches('anything', '**')).toBe(true);
-    expect(keyMatches('scene_node:ab', 'scene_node:ab')).toBe(true);
-    expect(keyMatches('scene_node:ab:position.x', 'scene_node:ab')).toBe(true);
-    expect(keyMatches('scene_node:ab.foo', 'scene_node:ab')).toBe(true);
-    // boundary: prefix must not bleed across id chars
-    expect(keyMatches('scene_node:abc', 'scene_node:ab')).toBe(false);
-    expect(keyMatches('scene_node:ab', 'scene_node:*')).toBe(true);
   });
 });
 
@@ -227,70 +203,6 @@ describe('subscriptions', () => {
       true
     );
     expect(subscriptionMatches(sub(), 'scene_node:b', noDesc)).toBe(false);
-  });
-});
-
-describe('SubscriptionHub', () => {
-  const noDesc: IsDescendant = () => false;
-  const readAll: Grant = {
-    grantee: '*',
-    entityRtype: '*',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
-    rights: { read: true },
-  };
-  const sub = (id: string): Subscription => ({
-    entityRtype: 'scene_node',
-    entityId: id,
-    includeDescendants: false,
-    pathPrefix: '',
-  });
-
-  it('admits covered subscriptions, rejects uncovered, routes by interest', () => {
-    let grants: Grant[] = [readAll];
-    const hub = new SubscriptionHub(() => grants, noDesc);
-
-    expect(hub.subscribe('p1', sub('a'))).toBe(true);
-    expect(hub.subscribe('p1', sub('a'))).toBe(true); // idempotent (no dup)
-    expect(hub.subscriptionsOf('p1')).toHaveLength(1);
-
-    // No grants → rejected.
-    grants = [];
-    expect(hub.subscribe('p2', sub('b'))).toBe(false);
-    grants = [readAll];
-
-    hub.subscribe('p2', sub('b'));
-    expect(hub.route('scene_node:a:position.x')).toEqual(['p1']);
-    expect(hub.route('scene_node:b')).toEqual(['p2']);
-    expect(hub.route('scene_node:zzz')).toEqual([]);
-    expect(hub.participants().sort()).toEqual(['p1', 'p2']);
-  });
-
-  it('unsubscribe and removeParticipant prune state', () => {
-    const hub = new SubscriptionHub(() => [readAll], noDesc);
-    hub.subscribe('p1', sub('a'));
-    hub.subscribe('p1', sub('b'));
-    hub.unsubscribe('p1', sub('a'));
-    expect(hub.subscriptionsOf('p1').map((s) => s.entityId)).toEqual(['b']);
-    hub.unsubscribe('p1', sub('b'));
-    expect(hub.participants()).toEqual([]);
-    hub.unsubscribe('ghost', sub('x')); // no-op
-    hub.subscribe('p3', sub('a'));
-    hub.removeParticipant('p3');
-    expect(hub.participants()).toEqual([]);
-  });
-
-  it('revalidate evicts subscriptions whose covering grant was revoked', () => {
-    let grants: Grant[] = [readAll];
-    const hub = new SubscriptionHub(() => grants, noDesc);
-    hub.subscribe('p1', sub('a'));
-    expect(hub.revalidate('p1')).toEqual([]); // still covered
-    grants = []; // revoke
-    const dropped = hub.revalidate('p1');
-    expect(dropped).toHaveLength(1);
-    expect(hub.participants()).toEqual([]);
-    expect(hub.revalidate('nobody')).toEqual([]);
   });
 });
 

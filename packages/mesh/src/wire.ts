@@ -1,9 +1,9 @@
 /**
  * Wire protocol — the messages peers exchange. JSON-serializable; transports
  * carry them opaquely. Reuses the HLC + subscription shapes from
- * @vspark/shared/sync.
+ * ./sync.ts.
  */
-import type { Grant, HLC, Subscription } from '@vspark/shared/sync';
+import type { Grant, HLC, Subscription } from './sync.js';
 
 export type DocOp = 'upsert' | 'patch' | 'remove';
 

@@ -17,7 +17,7 @@
  * retained doc on read, and cleared by any retained write at/above their path
  * (the landing write supersedes the preview).
  */
-import { compareHLC, type HLC } from '@vspark/shared/sync';
+import { compareHLC, type HLC } from './sync.js';
 import { flattenToLeaves, getPath, pathAtOrAbove, setPath } from './paths.js';
 import type { DocOp } from './wire.js';
 

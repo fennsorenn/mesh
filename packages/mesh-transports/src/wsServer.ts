@@ -27,9 +27,10 @@
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
-import { isClientParticipant, participantServer } from '@vspark/shared/sync';
 import {
   encode,
+  isClientParticipant,
+  participantServer,
   type MeshMessage,
   type MeshTransport,
   type PeerLink,

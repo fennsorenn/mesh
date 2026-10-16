@@ -18,7 +18,7 @@ import {
   type Grant,
   type HLC,
   type Right,
-} from '@vspark/shared/sync';
+} from './sync.js';
 import {
   allows,
   GrantStore,

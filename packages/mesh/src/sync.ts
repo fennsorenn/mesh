@@ -1,34 +1,16 @@
 /**
- * Unified state-replication layer — wire format + addressing convention.
+ * Core sync model shared by every mesh module: hybrid logical clock stamps,
+ * participant ids, dotted-path addressing, grants and subscriptions.
  *
- * The single envelope every sync message uses, the four resource classes, and
- * the dotted-path addressing helpers. Domain-agnostic on purpose: this file
- * knows nothing about scene nodes, VRM, or compose layers — those live in the
- * per-app resource descriptors at the edges.
- *
- * Design: dev-notes/plans/unified-sync-layer.md
- *
- * Phasing note: `v` (hybrid logical clock) and `origin` are defined here from
- * the start but only populated in Phase 4; consumers must treat them as
- * optional until then.
+ * Domain-agnostic on purpose — knows nothing about any app's entity types.
+ * Originally `@vspark/shared/sync`; the vspark-only legacy envelope bus
+ * (`SyncEnvelope`, `ResourceClass`, `SYNC_MESSAGE_KIND`, `makeHlcClock`,
+ * `keyMatches`, `SubscriptionHub`) was not carried over — the mesh peer
+ * supersedes it (see dev-notes/modules/mesh.md).
  */
 
-/** How a resource is delivered/persisted. See the design doc's "Delivery classes".
- *
- *  `event` is retained for back-compat but **deprecated**: the live-mesh design
- *  folds events into temporal `field` state — a retained, keyed
- *  "started at timestamp X" anchor (see {@link TemporalAnchor}) that late
- *  joiners render in sync rather than a fire-and-forget command. New temporal
- *  state should use `field`. See dev-notes/plans/live-mesh.md. */
-export type ResourceClass = 'document' | 'field' | 'stream' | 'event';
-
-/** Mutation verbs carried on the wire. Not every class uses every op:
- *  document → upsert/remove · field → patch/remove · stream → frame · event → event. */
-export type SyncOp = 'upsert' | 'remove' | 'patch' | 'frame' | 'event';
-
 /** Hybrid logical clock: wall-clock millis + tiebreak counter + origin peer.
- *  Gives a total, machine-agreed ordering without synchronized clocks.
- *  Populated in Phase 4; absent before that. */
+ *  Gives a total, machine-agreed ordering without synchronized clocks. */
 export interface HLC {
   /** wall-clock milliseconds (best-effort) */
   t: number;
@@ -37,32 +19,6 @@ export interface HLC {
   /** originating peer id */
   n: string;
 }
-
-/** The one message shape for all synced state. */
-export interface SyncEnvelope {
-  /** resource type, e.g. 'scene_node' | 'override' | 'vmc_pose' */
-  rtype: string;
-  op: SyncOp;
-  /** routing key for selective fan-out + snapshot grouping (e.g. sceneId). */
-  scope?: string;
-  /** entity id, composite field key, or stream key (see addressing helpers). */
-  key: string;
-  /** canonical DTO / value / frame. Omitted for `remove`. */
-  data?: unknown;
-  /** ordering/convergence stamp (Phase 4+; omitted for streams). */
-  v?: HLC;
-  /** originating peer id — echo + loop suppression (Phase 4+). */
-  origin?: string;
-  /** Fan-out routing hint for `remove` ops: the deleted entity's ancestor id
-   *  chain (self first, up to the tree root), captured *before* deletion so
-   *  subtree-scoped subscribers can still be resolved once the row is gone.
-   *  Ignored by consumers that route by key. */
-  route?: string[];
-}
-
-/** WS message kind that wraps every unified-sync envelope, so it coexists with
- *  the legacy bespoke message kinds during the migration. */
-export const SYNC_MESSAGE_KIND = 'sync';
 
 // --- Hybrid logical clock ---------------------------------------------------
 
@@ -75,31 +31,13 @@ export function compareHLC(a: HLC, b: HLC): number {
   return a.n < b.n ? -1 : a.n > b.n ? 1 : 0;
 }
 
-/** Single-node monotonic HLC source. Guarantees strictly increasing (t,c) even
- *  if the wall clock stalls or jumps backwards. Multi-peer merge (folding a
- *  remote stamp's time in) arrives with the server mesh (Phase 5). */
-export function makeHlcClock(peerId: string): () => HLC {
-  let lastT = 0;
-  let lastC = 0;
-  return () => {
-    const now = Date.now();
-    if (now > lastT) {
-      lastT = now;
-      lastC = 0;
-    } else {
-      lastC += 1;
-    }
-    return { t: lastT, c: lastC, n: peerId };
-  };
-}
-
 // --- Participants -----------------------------------------------------------
 //
 // In the live P2P mesh a "participant" is any endpoint: a backend server or a
 // browser client. Backends use their stable Ed25519 peer id; a client gets
 // `${serverPeerId}#${ephemeralClientUuid}` (one per tab). The participant id is
 // the HLC `origin`/`n` and the loop-suppression tag, so it must be unique per
-// endpoint. See dev-notes/plans/live-mesh.md.
+// endpoint.
 
 const CLIENT_SEP = '#';
 
@@ -231,17 +169,6 @@ export function parseKey(key: string): {
   };
 }
 
-/** Prefix-subscription match: is `key` covered by `prefix`?
- *  `''` / `'**'` match everything; a trailing `.*` / `.**` / `*` is treated as
- *  "this segment and below". Plain prefixes match by exact or `prefix:`/`prefix.`
- *  boundary so `scene_node:ab` doesn't accidentally match `scene_node:abc`. */
-export function keyMatches(key: string, prefix: string): boolean {
-  if (prefix === '' || prefix === '*' || prefix === '**') return true;
-  const base = prefix.replace(/[.:]?\*+$/, '');
-  if (key === base) return true;
-  return key.startsWith(base + ':') || key.startsWith(base + '.');
-}
-
 // --- Grants -----------------------------------------------------------------
 //
 // A grant is two orthogonal axes × rights, matched independently against a key
@@ -253,7 +180,7 @@ export function keyMatches(key: string, prefix: string): boolean {
 //     create/delete are structural (entity-scoped, path-independent).
 // Per-peer access is the UNION of matching grants. The owning server is the
 // grant authority for its own namespaces (self-grants full RUCD); enforcement is
-// source-side admission. See dev-notes/plans/permissioned-sync-mesh.md.
+// source-side admission.
 
 export type Right = 'read' | 'update' | 'create' | 'delete';
 
@@ -327,12 +254,10 @@ export function granteeCandidates(requester: string): string[] {
 //
 // A subscription is a peer's *interest* — same (entity × path) shape as a grant,
 // minus rights. The mesh admits one when a read grant overlaps it and projects
-// every outgoing message through the recipient's grants (packages/mesh/src/
-// grants.ts); `grantCoversSubscription` below is the stricter full-cover check
-// the SubscriptionHub uses. Revalidation drops subscriptions whose
-// covering grant was revoked (evict-on-revoke). The descendants axis is resolved
-// by the injected containment {@link IsDescendant}. See
-// dev-notes/plans/permissioned-sync-mesh.md.
+// every outgoing message through the recipient's grants (grants.ts).
+// `grantCoversSubscription` below is the stricter full-cover check (admit once,
+// never recheck per write). The descendants axis is resolved by the injected
+// containment {@link IsDescendant}.
 
 export interface Subscription {
   entityRtype: string;
@@ -376,90 +301,10 @@ export function subscriptionMatches(
   );
 }
 
-function sameSubscription(a: Subscription, b: Subscription): boolean {
-  return (
-    a.entityRtype === b.entityRtype &&
-    a.entityId === b.entityId &&
-    a.includeDescendants === b.includeDescendants &&
-    a.pathPrefix === b.pathPrefix
-  );
-}
-
-/** Holds admitted subscriptions per participant and routes writes to them.
- *  `grantsFor` + `isDescendant` are injected (the server's grant store + the
- *  containment index), keeping this reusable and unit-testable. */
-export class SubscriptionHub {
-  private readonly subs = new Map<string, Subscription[]>();
-
-  constructor(
-    private readonly grantsFor: (participant: string) => Grant[],
-    private readonly isDescendant: IsDescendant
-  ) {}
-
-  /** Admit a subscription iff a read grant covers it. Returns whether admitted. */
-  subscribe(participant: string, sub: Subscription): boolean {
-    const grants = this.grantsFor(participant);
-    if (!grants.some((g) => grantCoversSubscription(g, sub, this.isDescendant)))
-      return false;
-    const list = this.subs.get(participant) ?? [];
-    if (!list.some((s) => sameSubscription(s, sub))) list.push(sub);
-    this.subs.set(participant, list);
-    return true;
-  }
-
-  unsubscribe(participant: string, sub: Subscription): void {
-    const list = this.subs.get(participant);
-    if (!list) return;
-    const next = list.filter((s) => !sameSubscription(s, sub));
-    if (next.length) this.subs.set(participant, next);
-    else this.subs.delete(participant);
-  }
-
-  removeParticipant(participant: string): void {
-    this.subs.delete(participant);
-  }
-
-  /** Participants who should receive a write to `key` (pure interest match). */
-  route(key: string): string[] {
-    const out: string[] = [];
-    for (const [p, list] of this.subs)
-      if (list.some((s) => subscriptionMatches(s, key, this.isDescendant)))
-        out.push(p);
-    return out;
-  }
-
-  /** Re-check a participant's admitted subscriptions against current grants;
-   *  evict any no longer covered. Returns the dropped subscriptions. */
-  revalidate(participant: string): Subscription[] {
-    const list = this.subs.get(participant);
-    if (!list) return [];
-    const grants = this.grantsFor(participant);
-    const kept: Subscription[] = [];
-    const dropped: Subscription[] = [];
-    for (const s of list)
-      (grants.some((g) => grantCoversSubscription(g, s, this.isDescendant))
-        ? kept
-        : dropped
-      ).push(s);
-    if (kept.length) this.subs.set(participant, kept);
-    else this.subs.delete(participant);
-    return dropped;
-  }
-
-  subscriptionsOf(participant: string): Subscription[] {
-    return [...(this.subs.get(participant) ?? [])];
-  }
-
-  /** Participants holding at least one admitted subscription. */
-  participants(): string[] {
-    return [...this.subs.keys()];
-  }
-}
-
 // --- Typed containment hierarchy (re-exported; see ./containment) -----------
 export {
   ContainmentIndex,
   type ContainmentSchema,
   type SchemaProvider,
   type StructuralCheck,
-} from './containment';
+} from './containment.js';

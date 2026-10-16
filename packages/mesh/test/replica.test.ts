@@ -6,7 +6,7 @@ import {
   getPath,
   setPath,
 } from '../src/paths.js';
-import type { HLC } from '@vspark/shared/sync';
+import type { HLC } from '../src/sync.js';
 
 const v = (t: number): HLC => ({ t, c: 0, n: 'X' });
 const meta = { origin: 'X', channel: 'committed' };

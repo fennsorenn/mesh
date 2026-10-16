@@ -8,7 +8,7 @@
  *
  * Documents must carry a string `id` field — it is the replica key.
  */
-import type { HLC } from '@vspark/shared/sync';
+import type { HLC } from './sync.js';
 import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
 import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';

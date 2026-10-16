@@ -7,7 +7,7 @@
  * field-level and no grants, and how field-level writers are admitted.
  */
 import { describe, expect, it } from 'vitest';
-import type { Grant, Subscription } from '@vspark/shared/sync';
+import type { Grant, Subscription } from '../src/sync.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import {

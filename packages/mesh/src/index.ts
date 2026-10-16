@@ -52,10 +52,35 @@ export type {
 export { createLoopbackPair } from './loopback.js';
 export type { LoopbackPair } from './loopback.js';
 export { deepEqual, flattenToLeaves, getPath, setPath } from './paths.js';
-// Re-exported for convenience — the grant/subscription model is shared.
+// Core sync model: HLC, participants, addressing, grants, subscriptions.
 export {
   compareHLC,
+  estimateClockOffset,
+  evaluateAccess,
+  grantAllows,
+  grantCoversSubscription,
+  granteeCandidates,
+  isClientParticipant,
+  localizeAnchor,
+  makeClientParticipantId,
+  makeKey,
+  makeOffsetTracker,
+  parseKey,
+  participantServer,
+  pathCovers,
+  randomUUID,
+  subscriptionMatches,
   type Grant,
   type HLC,
+  type IsDescendant,
+  type Right,
   type Subscription,
-} from '@vspark/shared/sync';
+  type TemporalAnchor,
+} from './sync.js';
+export {
+  ContainmentIndex,
+  type ContainmentSchema,
+  type SchemaProvider,
+  type StructuralCheck,
+} from './containment.js';
+export { keyAfter, keyBefore, keyBetween, keysBetween } from './fracIndex.js';

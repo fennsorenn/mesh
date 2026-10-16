@@ -4,8 +4,12 @@
  */
 import { createServer, type Server } from 'http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createMeshPeer, type Collection, type MeshPeer } from '@vspark/mesh';
-import { makeClientParticipantId } from '@vspark/shared/sync';
+import {
+  createMeshPeer,
+  makeClientParticipantId,
+  type Collection,
+  type MeshPeer,
+} from '@vspark/mesh';
 import { WsServerTransport } from '../src/wsServer.js';
 import { WsBackendTransport } from '../src/wsClient.js';
 

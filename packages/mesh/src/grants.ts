@@ -16,7 +16,7 @@
  *  - {@link projectOp}: the version of an op a recipient may receive, or null.
  *
  * The matching primitives (keys, path prefixes, descendant scoping) are shared
- * with the rest of the app in `@vspark/shared/sync`.
+ * with the rest of the package in `./sync.ts`.
  */
 import {
   grantAllows,
@@ -26,7 +26,7 @@ import {
   type IsDescendant,
   type Right,
   type Subscription,
-} from '@vspark/shared/sync';
+} from './sync.js';
 import { getPath, isPlainObject, pathAtOrAbove, setPath } from './paths.js';
 import type { OpEnvelope } from './wire.js';
 

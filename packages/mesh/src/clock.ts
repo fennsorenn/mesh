@@ -1,12 +1,12 @@
 /**
  * Hybrid logical clock with remote-stamp merge.
  *
- * Extends the single-node monotonic clock from @vspark/shared/sync with
+ * A monotonic HLC source plus
  * `observe()`: folding every received remote stamp in guarantees that stamps
  * minted here order after everything this peer has already seen, even when
  * wall clocks disagree between peers.
  */
-import type { HLC } from '@vspark/shared/sync';
+import type { HLC } from './sync.js';
 
 export class HlcClock {
   private lastT = 0;
