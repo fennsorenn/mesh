@@ -16,6 +16,14 @@ export type {
   UndoStatus,
 } from './peer.js';
 export { Collection } from './collection.js';
+export { memoryHistoryStore, revKey } from './history.js';
+export type {
+  HistoryConfig,
+  HistoryListOptions,
+  HistoryStore,
+  RetentionPolicy,
+  Revision,
+} from './history.js';
 export type {
   EvictResult,
   LoadContext,
@@ -24,6 +32,7 @@ export type {
 } from './residency.js';
 export type {
   CollectionConfig,
+  CollectionHistory,
   ModelDecl,
   RequestOutcome,
   Selector,

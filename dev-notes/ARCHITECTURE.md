@@ -13,7 +13,7 @@ GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspar
 | React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
 | Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
 | On-demand loading / eviction (server peer) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#residency-on-demand-loading-and-eviction), [plans/on-demand-loading.md](plans/on-demand-loading.md) |
-| Per-document revision history | `@fennsorenn/mesh` | planned | — |
+| Per-document revision history (opt-in) | `@fennsorenn/mesh` | implemented (no built-in client read protocol) | [modules/mesh.md](modules/mesh.md#revision-history-opt-in-per-collection), [plans/versioning.md](plans/versioning.md) |
 
 ## How it fits together
 
