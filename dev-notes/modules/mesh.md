@@ -393,6 +393,25 @@ A subscription that reaches a source before a grant covers it is **held**: the
 source answers `sub_wait` and admits it (`sub_ok` + snapshot) when a grant
 appears. Revoking a grant drops what it no longer covers.
 
+**Grant changes re-project live subscriptions.** When the grants covering a
+subscriber change (`grantsChanged` → `resyncChangedGrants`, compared per
+subscriber by a fingerprint of `grantsFor`), the source re-sends each of its
+admitted subscriptions as `sub_ok` with `resync: true`, *before* delivering the
+new grants. The subscriber applies it and then (`retractOutside`): retracts
+documents in the subscription's scope the resync left out
+(`Collection.retract`: replica + index entry dropped, observers get a `remove`
+with `retracted: true`; no tombstone, no taps), and adopts the source's copy of
+a document whose set of fields differs (fields withdrawn or newly granted).
+Without this, a newly granted document only arrived with its next write and a
+revoked one stayed in the subscriber's replica. Retraction is skipped when the
+subscription has more than one source. Tests: `regrant.test.ts`.
+
+`peer.grants.batch(fn)` applies several grant/revoke calls as one change (one
+delivery round, one re-projection). `MeshPeerConfig.delegateGrants: false` stops
+a server from delivering the grants it issued to other participants to its own
+tabs (needed only for tab↔tab direct links; otherwise it tells every tab which
+entities others may see).
+
 ### Link state
 
 A tab tells its server which participants it gets data from directly (`links`,

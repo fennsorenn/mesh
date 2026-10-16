@@ -305,15 +305,17 @@ describe('peer: field-level reads', () => {
     expect(cb.get('c1')).toEqual({ label: 'Studio' });
   });
 
-  it('revoking a grant stops delivery immediately', async () => {
+  it('revoking a grant stops delivery immediately and retracts what it covered', async () => {
     const { a, b, ca, cb, flush } = pair();
     ca.create(full);
     const gid = a.grants.grant(grant({}));
     await b.subscribe(allSub);
+    expect(cb.get('c1')?.label).toBe('Studio');
     a.grants.revoke(gid);
     ca.set('c1', 'label', 'After revoke');
     await flush();
-    expect(cb.get('c1')?.label).toBe('Studio');
+    // Not 'After revoke' (no delivery), and not the stale copy either.
+    expect(cb.get('c1')).toBeUndefined();
   });
 });
 

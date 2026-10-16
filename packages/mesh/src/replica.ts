@@ -44,6 +44,9 @@ export interface AppliedChange<T> {
   channel: string;
   hydrate?: boolean;
   restored?: boolean;
+  /** remove only: the document was taken away from this peer because it may
+   *  no longer read it (a grant changed) — not deleted. Taps never see it. */
+  retracted?: boolean;
   /** remove only: the removed doc's ancestor ids, nearest first, as they were
    *  before the removal (a durable peer persists them with the tombstone). */
   ancestors?: string[];

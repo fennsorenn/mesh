@@ -180,7 +180,26 @@ export class GrantStore {
     grants: (Grant & { gid: string })[]
   ) => void)[] = [];
 
+  /** Open `batch` calls; observers hear one change when the outermost ends. */
+  private depth = 0;
+  private dirty = false;
+
   constructor(private readonly newId: () => string) {}
+
+  /** Apply several adds/removes as ONE change: observers (the peer's grant
+   *  delivery, admission and revalidation) run once, after `fn`. */
+  batch<T>(fn: () => T): T {
+    this.depth++;
+    try {
+      return fn();
+    } finally {
+      this.depth--;
+      if (this.depth === 0 && this.dirty) {
+        this.dirty = false;
+        this.changed();
+      }
+    }
+  }
 
   add(g: Grant): string {
     const gid = this.newId();
@@ -223,6 +242,10 @@ export class GrantStore {
 
   private changed(): void {
     this.cache.clear();
+    if (this.depth > 0) {
+      this.dirty = true;
+      return;
+    }
     const list = this.list();
     for (const cb of [...this.observers]) cb(list);
   }

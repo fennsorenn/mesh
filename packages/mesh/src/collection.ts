@@ -340,6 +340,20 @@ export class Collection<T extends object> {
     return this.replica.clearTombstone(id);
   }
 
+  /** @internal This peer may no longer read `id`: drop it from the replica and
+   *  the index (no tombstone) and tell observers, as a `remove` marked
+   *  `retracted`. Not a deletion: nothing is persisted or fanned out. */
+  retract(id: string, meta: ApplyMeta): void {
+    if (!this.replica.has(id)) return;
+    const chain = this.ancestorChain(id);
+    this.replica.forget(id);
+    this.peer.indexRemove(id);
+    this.notify(
+      { op: 'remove', id, origin: meta.origin, channel: meta.channel, retracted: true },
+      chain
+    );
+  }
+
   /** @internal Drop `id` from this replica silently (residency eviction):
    *  no observers, no taps, no fan-out. The peer cleans up its index. */
   forget(id: string): void {

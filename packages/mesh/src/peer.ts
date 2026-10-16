@@ -90,6 +90,11 @@ export interface MeshPeerConfig {
    *  with many independent spaces). Off when omitted. See `ResidencyConfig`
    *  and dev-notes/plans/on-demand-loading.md. */
   residency?: ResidencyConfig;
+  /** Deliver the grants this server issued to OTHER participants to its own
+   *  participants (marked `delegated`), so a tab can serve them over a direct
+   *  link (default true). Turn off when tabs never serve each other: it also
+   *  tells every tab which entities other participants may see. */
+  delegateGrants?: boolean;
 }
 
 export type UndoPolicy = 'guarded' | 'naive';
@@ -419,6 +424,9 @@ export class MeshPeer implements PeerCore {
     list: (): (Grant & { gid: string })[] => this.grantStore.list(),
     observe: (cb: (grants: Grant[]) => void): (() => void) =>
       this.grantStore.observe(cb),
+    /** Several grant/revoke calls as one change (one delivery round, one
+     *  re-projection of affected subscriptions). */
+    batch: <T>(fn: () => T): T => this.grantStore.batch(fn),
   };
 
   /** On-demand loading and eviction of containment subtrees. Loads need
@@ -1308,7 +1316,8 @@ export class MeshPeer implements PeerCore {
     const out: DeliveredGrant[] = [];
     for (const { gid: _gid, ...g } of this.grantStore.list()) {
       if (candidates.includes(g.grantee)) out.push({ ...g, grantor: this.id });
-      else if (own) out.push({ ...g, grantor: this.id, delegated: true });
+      else if (own && this.cfg.delegateGrants !== false)
+        out.push({ ...g, grantor: this.id, delegated: true });
     }
     if (own)
       for (const g of this.receivedGrants())
@@ -1323,6 +1332,10 @@ export class MeshPeer implements PeerCore {
   /** Our grants changed: tell everyone it concerns, admit what is now covered,
    *  drop what no longer is. */
   private grantsChanged(): void {
+    // Re-project first: a subscriber whose grants no longer cover its
+    // subscription drops it on the grant delivery, and would then ignore the
+    // re-snapshot that retracts what it may no longer see.
+    this.resyncChangedGrants();
     for (const peer of this.links.keys()) this.deliverGrants(peer);
     this.sendRosters();
     this.admitPending();
@@ -1549,6 +1562,7 @@ export class MeshPeer implements PeerCore {
   private onPeerDisconnected(peerId: string): void {
     this.links.delete(peerId);
     this.inSubs.delete(peerId);
+    this.grantKeys.delete(peerId);
     this.pendingIn.delete(peerId);
     this.blocked.delete(peerId);
     this.res?.releaseWhere((h) => h.startsWith(inHolderPrefix(peerId)));
@@ -2017,7 +2031,20 @@ export class MeshPeer implements PeerCore {
     const list = this.inSubs.get(senderId) ?? [];
     list.push({ subId: msg.subId, sub: msg.sub });
     this.inSubs.set(senderId, list);
+    this.grantKeys.set(senderId, this.grantKey(senderId));
+    this.sendSnapshot(senderId, msg.subId, msg.sub, false);
+    return true;
+  }
 
+  /** Answer subscription `subId` with a snapshot of what it selects (projected
+   *  at egress). `resync`: a re-snapshot after the subscriber's grants changed. */
+  private sendSnapshot(
+    peerId: string,
+    subId: string,
+    sub: SubscriptionRequest,
+    resync: boolean
+  ): void {
+    const msg = { sub };
     const docs: SnapshotDoc[] = [];
     const tombstones: SnapshotTombstone[] = [];
     for (const [rtype, col] of this.collections) {
@@ -2049,19 +2076,41 @@ export class MeshPeer implements PeerCore {
         tombstones.push({ rtype, id: t.id, v: t.v });
       }
     }
-    this.sendTo(senderId, {
+    this.sendTo(peerId, {
       t: 'sub_ok',
-      subId: msg.subId,
+      subId,
       docs,
       tombstones,
       watermark: this.clock.tick(),
+      ...(resync ? { resync: true } : {}),
     });
-    return true;
+  }
+
+  /** Per subscriber: the grants it was last projected with (see
+   *  resyncChangedGrants). */
+  private readonly grantKeys = new Map<string, string>();
+
+  private grantKey(peerId: string): string {
+    return JSON.stringify(this.grantsFor(peerId));
+  }
+
+  /** A subscriber's grants changed: what it may see changed, but its
+   *  subscriptions only carry what is WRITTEN from now on. Re-snapshot each
+   *  of its subscriptions, so it receives what became visible and retracts
+   *  what no longer is. */
+  private resyncChangedGrants(): void {
+    for (const [peerId, subs] of this.inSubs) {
+      const key = this.grantKey(peerId);
+      if (this.grantKeys.get(peerId) === key) continue;
+      this.grantKeys.set(peerId, key);
+      for (const s of subs) this.sendSnapshot(peerId, s.subId, s.sub, true);
+    }
   }
 
   private handleSubOk(senderId: string, msg: SubOkMsg): void {
     const entry = this.outSubs.get(msg.subId);
-    if (!entry || entry.peer !== senderId || entry.status === 'active') return;
+    if (!entry || entry.peer !== senderId) return;
+    if (entry.status === 'active' && !msg.resync) return;
     clearTimeout(entry.timer);
     entry.status = 'active';
     if (senderId !== this.upstream) this.announceLinks();
@@ -2164,9 +2213,58 @@ export class MeshPeer implements PeerCore {
       }
     }
 
+    if (msg.resync) this.retractOutside(entry, msg, senderId);
+
     const interest = entry.interest;
     interest.resolve?.(interest.handle);
     interest.resolve = undefined;
+  }
+
+  /** After a resync snapshot: retract what the subscription selects but the
+   *  source no longer sends — documents it left out — and adopt the source's
+   *  copy where fields were withdrawn or newly granted. Only when this source is the subscription's only one: with
+   *  several, the others may still serve what this one withholds. */
+  private retractOutside(entry: OutSub, msg: SubOkMsg, senderId: string): void {
+    if (entry.interest.legs.size > 1) return;
+    const sent = new Map<string, SnapshotDoc>();
+    for (const d of msg.docs) sent.set(`${d.rtype}\u0000${d.id}`, d);
+    for (const [rtype, col] of this.collections) {
+      const ch = col.retainedChannel;
+      if (!ch) continue;
+      const meta = { origin: senderId, channel: ch };
+      for (const id of col.replica.ids()) {
+        if (
+          !subscriptionMatches(
+            entry.sub,
+            makeKey(rtype, id),
+            this.index.isDescendant
+          )
+        )
+          continue;
+        const d = sent.get(`${rtype}\u0000${id}`);
+        if (!d) {
+          col.retract(id, meta);
+          continue;
+        }
+        // The projected copy has a different SHAPE (fields we may no longer
+        // see, or fields we may now see, which per-path LWW won't bring in
+        // under stamps we already hold): take its copy. Value differences
+        // are left to LWW, so an in-flight local write isn't clobbered.
+        const local = col.replica.raw(id);
+        const absentIn = (doc: unknown, from: unknown): boolean =>
+          flattenToLeaves(from).some(
+            ([p]) => p !== '' && getPath(doc, p) === undefined
+          );
+        if (!absentIn(d.doc, local) && !absentIn(local, d.doc)) continue;
+        col.retract(id, meta);
+        const data = col.cfg.clockFields
+          ? this.localizeClocks(col, undefined, d.doc, senderId)
+          : d.doc;
+        col.applyOp('upsert', id, undefined, data, d.v ?? { t: 0, c: 0, n: senderId }, meta);
+        for (const [path, pv] of Object.entries(d.paths ?? {}))
+          col.applyOp('patch', id, path, getPath(data, path), pv, meta);
+      }
+    }
   }
 
   // --- acks --------------------------------------------------------------------------------

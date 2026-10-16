@@ -78,6 +78,11 @@ export interface SubOkMsg {
   tombstones: SnapshotTombstone[];
   /** authority clock at snapshot time. */
   watermark: HLC;
+  /** A re-snapshot of an already active subscription, sent because the
+   *  subscriber's grants changed: what it may now see, in full. The receiver
+   *  applies it and RETRACTS what in the subscription's scope it no longer
+   *  contains (whole documents, and fields absent from a projected one). */
+  resync?: boolean;
 }
 
 export interface SubErrMsg {
