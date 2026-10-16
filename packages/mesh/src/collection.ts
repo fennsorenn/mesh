@@ -305,6 +305,12 @@ export class Collection<T extends object> {
     return this.replica.clearTombstone(id);
   }
 
+  /** @internal Drop `id` from this replica silently (residency eviction):
+   *  no observers, no taps, no fan-out. The peer cleans up its index. */
+  forget(id: string): void {
+    this.replica.forget(id);
+  }
+
   // --- observation -------------------------------------------------------------
 
   observe(sel: Selector, cb: (change: AppliedChange<T>) => void): () => void {

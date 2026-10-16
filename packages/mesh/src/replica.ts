@@ -345,6 +345,19 @@ export class Replica<T extends object> {
     return this.tombs.delete(id);
   }
 
+  /** Drop every trace of `id` — doc, stamps, overlays, parked patches and
+   *  tombstone — without recording a deletion. Memory management (residency
+   *  eviction), not a write: the next load re-hydrates it from storage. */
+  forget(id: string): void {
+    this.docs.delete(id);
+    this.composed.delete(id);
+    this.rootStamps.delete(id);
+    this.pathStamps.delete(id);
+    this.overlays.delete(id);
+    this.parked.delete(id);
+    this.tombs.delete(id);
+  }
+
   applyTombstone(id: string, v: HLC, meta: ApplyMeta): AppliedChange<T> | null {
     return this.remove(id, v, meta);
   }
