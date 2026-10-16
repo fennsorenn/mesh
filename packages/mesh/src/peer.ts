@@ -1571,8 +1571,10 @@ export class MeshPeer implements PeerCore {
   private onMessage(senderId: string, msg: MeshMessage): void {
     // A subscription of this sender is waiting for its roots to load: keep
     // everything it sends after it in order behind it.
+    // (Clock pings aren't ordered state; answering them late would only skew
+    // the sender's offset estimate.)
     const blocked = this.blocked.get(senderId);
-    if (blocked) {
+    if (blocked && msg.t !== 'ping' && msg.t !== 'pong') {
       blocked.queue.push(msg);
       return;
     }
