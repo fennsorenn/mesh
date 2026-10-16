@@ -18,6 +18,7 @@ export type {
 export { Collection } from './collection.js';
 export type {
   CollectionConfig,
+  ModelDecl,
   RequestOutcome,
   Selector,
   WriteHandle,
