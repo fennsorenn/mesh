@@ -1,17 +1,36 @@
 {
-  "name": "@vspark/mesh-react",
+  "name": "@fennsorenn/mesh-react",
   "version": "0.1.0",
-  "private": true,
+  "description": "React hooks for @fennsorenn/mesh.",
   "type": "module",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fennsorenn/mesh.git",
+    "directory": "packages/mesh-react"
+  },
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
   },
   "scripts": {
-    "build": "tsc --noEmit",
-    "lint": "tsc --noEmit"
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm run build"
   },
   "dependencies": {
-    "@vspark/mesh": "workspace:*"
+    "@fennsorenn/mesh": "workspace:^"
   },
   "peerDependencies": {
     "react": ">=18"

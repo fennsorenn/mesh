@@ -1,5 +1,5 @@
 /**
- * @vspark/mesh-react — React bindings for the mesh store.
+ * @fennsorenn/mesh-react — React bindings for the mesh store.
  *
  * Thin hooks over `useSyncExternalStore`. Snapshots are referentially stable
  * between changes (the replica caches composed reads; selector hooks cache
@@ -31,7 +31,7 @@ import {
   type Selector,
   type WriteHandle,
   type WriteOpts,
-} from '@vspark/mesh';
+} from '@fennsorenn/mesh';
 
 function selKey(sel: Selector): string {
   if (sel === '**') return '**';

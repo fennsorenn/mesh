@@ -1,5 +1,5 @@
 /**
- * @vspark/mesh — schema-agnostic replicated store.
+ * @fennsorenn/mesh — schema-agnostic replicated store.
  *
  * In-memory replica + pub/sub on every peer; no durability in the package
  * (durable peers hydrate via `put` and persist via `onCommitted` taps).

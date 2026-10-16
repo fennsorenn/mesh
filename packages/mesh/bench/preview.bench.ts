@@ -14,7 +14,7 @@
  *          tab runs its full receive path (dedup, admission, overlay apply,
  *          observer notify).
  *
- * Run: pnpm --filter @vspark/mesh exec tsx bench/preview.bench.ts
+ * Run: pnpm --filter @fennsorenn/mesh exec tsx bench/preview.bench.ts
  */
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import { encode, type MeshMessage } from '../src/wire.js';

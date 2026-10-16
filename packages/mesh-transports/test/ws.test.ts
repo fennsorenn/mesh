@@ -9,7 +9,7 @@ import {
   makeClientParticipantId,
   type Collection,
   type MeshPeer,
-} from '@vspark/mesh';
+} from '@fennsorenn/mesh';
 import { WsServerTransport } from '../src/wsServer.js';
 import { WsBackendTransport } from '../src/wsClient.js';
 

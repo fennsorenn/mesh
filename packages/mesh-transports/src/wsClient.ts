@@ -21,7 +21,7 @@ import {
   type MeshTransport,
   type PeerLink,
   type TransportHandlers,
-} from '@vspark/mesh';
+} from '@fennsorenn/mesh';
 
 /** Close code the backend uses for a refused hello. */
 const UNAUTHENTICATED = 4401;

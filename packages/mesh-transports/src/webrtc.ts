@@ -19,7 +19,7 @@ import {
   type MeshTransport,
   type PeerDirectory,
   type TransportHandlers,
-} from '@vspark/mesh';
+} from '@fennsorenn/mesh';
 
 type Signal =
   | { kind: 'offer' | 'answer'; sdp: RTCSessionDescriptionInit }

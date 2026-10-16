@@ -35,7 +35,7 @@ import {
   type MeshTransport,
   type PeerLink,
   type TransportHandlers,
-} from '@vspark/mesh';
+} from '@fennsorenn/mesh';
 
 /** Close code for a refused hello (unknown or missing credentials). */
 export const UNAUTHENTICATED = 4401;

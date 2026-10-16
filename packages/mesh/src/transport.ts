@@ -1,7 +1,7 @@
 /**
  * Transport SPI. A transport discovers peers and hands the mesh a link per
  * peer; the mesh peer is transport-agnostic. Implementations live in
- * @vspark/mesh-transports (WebRTC backend↔backend, WebRTC to browser tabs,
+ * @fennsorenn/mesh-transports (WebRTC backend↔backend, WebRTC to browser tabs,
  * local-clients WS on the server, backend-link WS in the browser) — plus the
  * in-process loopback in this package for tests.
  */

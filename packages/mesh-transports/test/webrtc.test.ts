@@ -12,7 +12,7 @@ import {
   createLoopbackPair,
   createMeshPeer,
   type LoopbackPair,
-} from '@vspark/mesh';
+} from '@fennsorenn/mesh';
 import { WebRtcTransport } from '../src/webrtc.js';
 
 // --- a minimal in-memory RTCPeerConnection ------------------------------------
