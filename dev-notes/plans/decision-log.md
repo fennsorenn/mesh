@@ -20,3 +20,16 @@ it, so each can be reviewed and reverted.
 - **mesh-transports keeps its three subpath exports (`./wsServer`, `./wsClient`, `./webrtc`), no root export** — keeps `ws` (Node-only) out of browser bundles. (78d4c52)
 - **mesh.md imported verbatim, then trimmed in a separate commit** — so the trim is reviewable as a diff. (8c8adc0, 21674bf)
 - **README quick start is also a test (`test/readme.test.ts`)** — keeps the example honest. (9f699e4)
+
+## feature/svelte-bindings
+
+- **Exported `ModelDecl` from the mesh index** — consumers (and the svelte tests) need it to declare models; it was missing. (ab522cc)
+- **Naming: `useMeshX` → `meshX(...)` returning `{ current }`; context via `setMeshContext`/`getMesh`/`getCollection`/`getCanWrite`** — Svelte 5 idiom (`current` like `svelte/reactivity`'s `MediaQuery`); `use*` reads as React. (2cedce4)
+- **Reads via `createSubscriber` (svelte ≥5.7, so peer dep `^5.7.0` rather than `^5`)** — observer attached only while read reactively, auto-detached; no `$effect` needed inside the library, so selectors are plain `.ts`. (2cedce4)
+- **Plain arguments; reactive args by wrapping the binding in `$derived`** — avoids state mutation inside getters and gives fields a natural draft reset on id change. Rejected: getter arguments (`() => id`), which need resubscribe-on-change bookkeeping. (2cedce4)
+- **Field draft is `$state.raw`** — values must not be deep-proxied (they are written back into the replica). (2cedce4)
+- **Field input binding: `attrs()` spread + `value` setter (→ preview) for `bind:value`** — React's `bind()` name collides conceptually with Svelte's `bind:`. (2cedce4)
+- **`meshValue` returns `{ current (get/set), set }` instead of a tuple** — assignable `current` makes `bind:value` possible. (2cedce4)
+- **Built with plain `tsc`, not `@sveltejs/package`** — `.svelte.ts` → `.svelte.js` keeps runes for the consumer's compiler (verified with `compileModule`); no `.svelte` components are shipped. Added a `svelte` export condition. (2cedce4)
+- **Tests: vitest + `@sveltejs/vite-plugin-svelte@^6` (vite 7), jsdom for one mounted component** — `.svelte` test fixtures are not type-checked (no svelte-check dependency). (2cedce4)
+- **No undo-status binding** — mesh-react has none; kept to mirroring the existing surface. Trivial to add later (`peer.onUndoChange`). (2cedce4)
