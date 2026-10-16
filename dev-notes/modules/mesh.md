@@ -628,6 +628,30 @@ Tests: `residency.test.ts`.
   acked, never persisted).
 - `'*'` subscriptions don't trigger loads; they see what is resident.
 
+## Revision history (opt-in, per collection)
+
+`peer.collection(rtype, { history: { store, retention?, record? } })` records a
+`Revision` per committed change on that peer — the committed document after the
+change (overlay-free), `op`, `path`, `origin`, stamp (`rev` = sortable
+`revKey(v)`), `at`. Configure it on the peer that persists the collection
+(normally the deciding server); it is peer-local, not part of `ModelDecl`.
+Code: `history.ts`, `Collection.recordHistory`. Plan:
+[plans/versioning.md](../plans/versioning.md). Tests: `history.test.ts`.
+
+- **When:** inside `runTaps`, after every persistence tap returned — so
+  hydration, rolled-back writes and previews leave no revision. Committed
+  channel only (construction throws otherwise).
+- **Storage:** app-side `HistoryStore` (`append`, `list` newest-first with
+  `limit`/`before`, `get`, optional `prune(rtype, id, retention)` called after
+  each append). `memoryHistoryStore()` is the reference implementation. Store
+  failures are logged and never reject the write.
+- **Restore:** `collection.history.restore(id, rev)` writes the revision's whole
+  document (or removes, for a remove revision) as an ordinary committed write:
+  validated, acked, persisted, fanned out, on this peer's undo stack, and
+  recorded as a new revision. A client restores by writing `rev.doc` itself.
+- **Not built in:** reading history from clients (use app request/reply on
+  `control`, checking read grants), subtree restore, coalescing.
+
 ## Runtime state: the `runtime` channel
 
 State that is not a document edit and never touches storage (graph-driven
@@ -679,6 +703,7 @@ envelope bus (`SyncEnvelope`, `ResourceClass`, `SyncOp`, `SYNC_MESSAGE_KIND`,
 - `packages/mesh/src/grants.ts` — `GrantStore`, `readScope` / `projectValue` / `projectOp`.
 - `packages/mesh/src/channels.ts` — built-in channels.
 - `packages/mesh/src/residency.ts` — residency bookkeeping (loads, holders, idle eviction).
+- `packages/mesh/src/history.ts` — revision types, `HistoryStore`, `memoryHistoryStore`, `revKey`.
 - `packages/mesh/src/sync.ts`, `containment.ts`, `fracIndex.ts` — core model.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol, SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.

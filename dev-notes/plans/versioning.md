@@ -1,6 +1,6 @@
 # Plan: per-document revision history (versioning)
 
-> Branch: `feature/versioning` · Status: draft (autonomous session, 2026-10-16)
+> Branch: `feature/versioning` · Status: implemented (autonomous session, 2026-10-16)
 > This plan is the seed context for a cloud worker. It is a starting point, not an
 > airtight spec — the worker is interactive and may ask to refine it.
 
@@ -116,6 +116,9 @@ revision's `doc` itself (`col.set(id, '', rev.doc)`) — undoable on *its* stack
 which is usually what a UI wants. **Decided:** no built-in history protocol in
 this change: it needs a reserved rtype or a new message kind plus grant rules
 for history reads, a design worth the user's review. Recorded as follow-up.
+
+**Decided:** retention by age (`maxAgeMs`) is measured against the store's
+wall clock at prune time, and the newest revision always survives.
 
 ### 6. Reference store
 

@@ -47,3 +47,16 @@ Full design, decisions and friction: [on-demand-loading.md](on-demand-loading.md
 - **Explicit `evict` refused as `pending` re-arms the idle timer** — (ea16fc8)
 - **Clock ping/pong bypass the per-sender queue** — (d89bcbd)
 - **Tests use real timers with short (10–40ms) windows** — loopback delivery is timer-based; ran the suite 5× without flakes, but these are the tests to look at first if CI is slow. (ea16fc8)
+
+## feature/versioning
+
+Full design and decisions: [versioning.md](versioning.md).
+
+- **Snapshots (committed doc after each change), not an op log** — restore is "write this doc"; replaying patches against per-path LWW stamps would be lossy/complex. (9158719)
+- **Peer-local `CollectionConfig.history`, not `ModelDecl`** — only the persisting peer should record. (9158719)
+- **Recorded in `runTaps` after the persistence taps** — a throwing tap rolls the write back; recording first would leave phantom revisions. (9158719)
+- **Store failures are logged, never reject writes** — history is derived from the document, not the other way round. (9158719)
+- **Retention enforced by the store (`prune` called per doc after append); newest always kept; `maxAgeMs` against wall clock at prune** — the mesh can't see app storage. (9158719)
+- **Restore writes the whole document (`set(id, '', doc)`) or a remove** — normal write path ⇒ synced, persisted, undoable, itself recorded. Fields added since are dropped (that is what restore means). (9158719)
+- **No built-in client↔server history protocol, no coalescing, no subtree restore** — need a reserved rtype/message kind and grant rules worth the user's review; left as follow-ups. (9158719)
+- **Revision `op` is the change's `DocOp` (`upsert`/`patch`/`remove`), not created/modified** — the tap can't see the pre-state; honest over guessed. (9158719)
