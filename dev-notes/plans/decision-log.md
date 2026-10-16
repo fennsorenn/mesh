@@ -70,3 +70,9 @@ Full design and decisions: [versioning.md](versioning.md).
 - **Retraction skipped for multi-source subscriptions** — another source may still serve it.
 - **`grants.batch(fn)`** — recomputing a player's per-entity grants was O(grants) delivery rounds.
 - **`delegateGrants: false` option (default true)** — delegated grants tell every tab which entities other participants can see; only needed for direct links.
+
+## bugfix/retract-order-and-reparent (found while integrating rpg_manager)
+
+- **Resync retraction decides its scope before retracting** — retracting a parent dropped its index entry, so its children no longer matched the subtree and stayed.
+- **A guarded write cleared against the authority's grants before applying is sent to it whole** (`clearedWrites` checked in egress) — a reparent out of the granted subtree failed egress's post-apply check and was dropped silently, so the writer only saw a revert after the ack timeout instead of the authority's verdict.
+- **Rollbacks restore the containment index too (`Collection.restore`)** — a refused/timed-out reparent left the document filed under the parent it never got, which then denied the writer's next write to it.

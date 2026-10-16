@@ -173,3 +173,68 @@ describe('delegateGrants', () => {
     expect(await server(false)).toEqual([]);
   });
 });
+
+describe('retraction of a subtree', () => {
+  it('retracts children whose parent is retracted in the same resync', async () => {
+    const lb = createLoopbackPair('A', 'B');
+    const parentOf = (d: Doc) => (d.parent ? { rtype: 'doc', id: d.parent } : null);
+    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a], models: { doc: { parent: parentOf } } });
+    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b], models: { doc: { parent: parentOf } } });
+    const ca = a.collection<Doc>('doc');
+    const cb = b.collection<Doc>('doc', { authority: 'A' });
+    ca.create({ id: 'root' });
+    ca.create({ id: 'folder', parent: 'root' });
+    ca.create({ id: 'leaf', parent: 'folder' });
+    a.grants.grant(grant({ entityId: 'root', pathPrefix: 'id' }));
+    const gf = a.grants.grant(grant({ entityId: 'folder' }));
+    const gl = a.grants.grant(grant({ entityId: 'leaf' }));
+    await b.subscribe({ entityRtype: 'doc', entityId: 'root', includeDescendants: true, pathPrefix: '' });
+    expect(cb.get('leaf')).toBeDefined();
+    a.grants.batch(() => {
+      a.grants.revoke(gf);
+      a.grants.revoke(gl);
+    });
+    await lb.flush();
+    expect(cb.get('folder')).toBeUndefined();
+    expect(cb.get('leaf')).toBeUndefined();
+  });
+});
+
+describe('a write that moves a document out of the granted subtree', () => {
+  it("reaches the authority and gets its verdict (no silent drop → revert)", async () => {
+    const lb = createLoopbackPair('A', 'B');
+    const parentOf = (d: Doc) => (d.parent ? { rtype: 'doc', id: d.parent } : null);
+    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a], models: { doc: { parent: parentOf } } });
+    const b = createMeshPeer({
+      identity: { peerId: 'B' },
+      transports: [lb.b],
+      ackTimeoutMs: 5_000,
+      models: { doc: { parent: parentOf } },
+    });
+    let allowMove = false;
+    const ca = a.collection<Doc>('doc', {
+      validate: (doc) => {
+        const d = doc as Doc;
+        if (d.parent === 'elsewhere' && !allowMove) throw new Error('not there');
+        return d;
+      },
+    });
+    const cb = b.collection<Doc>('doc', { authority: 'A' });
+    ca.create({ id: 'mine' });
+    ca.create({ id: 'elsewhere' });
+    ca.create({ id: 'd', parent: 'mine' });
+    a.grants.grant(
+      grant({ entityId: 'mine', includeDescendants: true, rights: { read: true, update: true, create: true, delete: true } })
+    );
+    await b.subscribe({ entityRtype: 'doc', entityId: 'mine', includeDescendants: true, pathPrefix: '' });
+    const started = Date.now();
+    const refused = await cb.set('d', 'parent', 'elsewhere').ack;
+    expect(refused).toMatchObject({ status: 'rejected', reason: 'not there' });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(cb.get('d')?.parent).toBe('mine');
+    allowMove = true;
+    const moved = await cb.set('d', 'parent', 'elsewhere').ack;
+    expect(moved.status).toBe('acked');
+    expect(ca.get('d')?.parent).toBe('elsewhere');
+  });
+});
