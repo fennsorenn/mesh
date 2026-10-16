@@ -11,6 +11,7 @@ app's job: durable peers hydrate with `put` and persist from `onCommitted`.
 | `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels, grants, undo/redo, loopback transport, HLC/grant model, `ContainmentIndex`, fractional order keys |
 | `@fennsorenn/mesh-transports` | `./wsServer` (Node, `ws`), `./wsClient` (browser), `./webrtc` (tab↔tab) |
 | `@fennsorenn/mesh-react` | React hooks (`useMeshDoc`, `useMeshField`, …) |
+| `@fennsorenn/mesh-svelte` | Svelte 5 rune bindings (`meshDoc(...).current`, `meshField`, …) |
 
 ## Quick start
 

@@ -11,7 +11,7 @@ whitelist grants with projection at one egress point, and an authority-driven
 ack lifecycle. No durability in the package: durable peers hydrate from their
 own storage (`put` / `putTombstone`) and persist through `onCommitted` taps.
 
-Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings, when present).
+Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings).
 
 ## Core principles
 

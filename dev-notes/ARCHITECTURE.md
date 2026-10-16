@@ -11,7 +11,7 @@ GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspar
 | Core store (peer, collection, replica, channels, grants, undo, HLC/grant model, containment, fracIndex) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md) |
 | Transports: WS server/client, tab↔tab WebRTC | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#packages) |
 | React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
-| Svelte 5 bindings | `@fennsorenn/mesh-svelte` | planned | — |
+| Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
 | On-demand loading / eviction (server peer) | `@fennsorenn/mesh` | planned | — |
 | Per-document revision history | `@fennsorenn/mesh` | planned | — |
 
