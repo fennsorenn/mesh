@@ -43,7 +43,7 @@ import {
   type WriteOutcome,
 } from './collection.js';
 import { deepEqual, flattenToLeaves, getPath, setPath } from './paths.js';
-import type { DocState } from './replica.js';
+import type { ApplyMeta, DocState } from './replica.js';
 import type { MeshTransport, PeerDirectory, PeerLink } from './transport.js';
 import type {
   AckMsg,
@@ -165,6 +165,18 @@ interface PendingAck {
   undo?: UndoEntry;
   /** The action this write belongs to (see `MeshPeer.batch`). */
   undoGroup?: UndoGroup | null;
+  /** The write itself, to re-apply if the authority's ack arrives after the
+   *  timeout already rolled it back (see handleLateAck). */
+  write: { op: DocOp; path?: string; data: unknown; meta: ApplyMeta };
+}
+
+/** A timed-out write kept around in case its ack is only late, not lost. */
+interface ExpiredAck {
+  col: AnyCollection;
+  id: string;
+  stamp: HLC;
+  write: PendingAck['write'];
+  timer: ReturnType<typeof setTimeout>;
 }
 
 /** One `subscribe()` call: what the caller wants, served by every source
@@ -204,6 +216,8 @@ interface ClockState {
 }
 
 /** Connect-time convergence burst: N extra pings, this many ms apart. */
+/** How long (in ack timeouts) a timed-out write waits for a late ack. */
+const LATE_ACK_GRACE = 10;
 const CLOCK_BURST = 4;
 const CLOCK_BURST_MS = 250;
 /** Steady-state drift-tracking cadence. */
@@ -263,6 +277,7 @@ export class MeshPeer implements PeerCore {
     { to: string; id: string; timer: ReturnType<typeof setTimeout> }
   >();
   private readonly pendingAcks = new Map<string, PendingAck>();
+  private readonly expiredAcks = new Map<string, ExpiredAck>();
   private readonly statusObservers: ((s: MeshStatus) => void)[] = [];
   private readonly transports: MeshTransport[];
   /** Per-link clock-sync state (offset/rtt estimates + sampler timers). */
@@ -980,6 +995,8 @@ export class MeshPeer implements PeerCore {
     for (const t of this.transports) t.stop();
     for (const p of this.pendingAcks.values()) clearTimeout(p.timer);
     this.pendingAcks.clear();
+    for (const p of this.expiredAcks.values()) clearTimeout(p.timer);
+    this.expiredAcks.clear();
     for (const r of this.pendingRequests.values()) clearTimeout(r.timer);
     this.pendingRequests.clear();
     for (const peerId of [...this.clocks.keys()]) this.stopClockSync(peerId);
@@ -1531,6 +1548,7 @@ export class MeshPeer implements PeerCore {
         resolve,
         undo: undoEntry,
         undoGroup,
+        write: { op: w.op, path: w.path, data, meta },
       });
     });
     return { ack };
@@ -2328,7 +2346,7 @@ export class MeshPeer implements PeerCore {
       return;
     }
     const p = this.pendingAcks.get(msg.opId);
-    if (!p) return;
+    if (!p) return this.handleLateAck(senderId, msg);
     this.pendingAcks.delete(msg.opId);
     clearTimeout(p.timer);
 
@@ -2398,6 +2416,56 @@ export class MeshPeer implements PeerCore {
     this.pendingAcks.delete(opId);
     this.revertPending(p);
     p.resolve({ status: 'reverted' });
+    // The ack may only be late (slow authority, busy link): remember the write
+    // for a while so a late verdict can still converge us (handleLateAck).
+    const timer = setTimeout(
+      () => this.expiredAcks.delete(opId),
+      (this.cfg.ackTimeoutMs ?? 4000) * LATE_ACK_GRACE
+    );
+    this.expiredAcks.set(opId, {
+      col: p.col,
+      id: p.id,
+      stamp: p.stamp,
+      write: p.write,
+      timer,
+    });
+  }
+
+  /**
+   * An ack for a write whose timeout already rolled it back. The caller was told
+   * `reverted`; the replica must still end up where the authority is:
+   * - acked: the authority stored our write, so re-apply it under its original
+   *   stamp (per-field LWW keeps anything written on top since);
+   * - corrected / rejected: converge on the document the authority sent.
+   * The undo entry is not revived (its action group is long closed).
+   */
+  private handleLateAck(senderId: string, msg: AckMsg): void {
+    const e = this.expiredAcks.get(msg.opId);
+    if (!e) return;
+    this.expiredAcks.delete(msg.opId);
+    clearTimeout(e.timer);
+    if (msg.status === 'acked') {
+      const change = e.col.applyOp(
+        e.write.op,
+        e.id,
+        e.write.path,
+        e.write.data,
+        e.stamp,
+        e.write.meta
+      );
+      if (change) this.safeTaps(e.col, change);
+      return;
+    }
+    if (msg.value === undefined || !msg.v) return;
+    const value = e.col.cfg.clockFields
+      ? this.localizeClocks(e.col, undefined, msg.value, senderId)
+      : msg.value;
+    this.clock.observe(msg.v);
+    const change = e.col.applyOp('upsert', e.id, undefined, value, msg.v, {
+      origin: senderId,
+      channel: e.col.retainedChannel ?? 'committed',
+    });
+    if (change) this.safeTaps(e.col, change);
   }
 
   /** Recency gate: roll back only if our write is still the newest on the doc
