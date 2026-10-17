@@ -8,6 +8,7 @@ import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
+import type { MeshTransport } from '../src/transport.js';
 
 interface Node {
   id: string;
@@ -29,14 +30,34 @@ interface Rig {
   connect: () => void;
 }
 
+/** Delay the acks A sends (a slow authority), everything else unchanged. */
+function delayAcks(t: MeshTransport, ms: number): MeshTransport {
+  return {
+    start: (h) =>
+      t.start({
+        ...h,
+        peerConnected: (peerId, link) =>
+          h.peerConnected(peerId, {
+            ...link,
+            send: (msg) =>
+              msg.t === 'ack'
+                ? void setTimeout(() => link.send(msg), ms)
+                : link.send(msg),
+          }),
+      }),
+    stop: () => t.stop(),
+  };
+}
+
 function rig(opts?: {
   validateA?: (data: unknown) => Node;
   subChannels?: string[];
+  ackDelayMs?: number;
 }): Rig {
   const lb = createLoopbackPair('A', 'B');
   const a = createMeshPeer({
     identity: { peerId: 'A' },
-    transports: [lb.a],
+    transports: [opts?.ackDelayMs ? delayAcks(lb.a, opts.ackDelayMs) : lb.a],
     ackTimeoutMs: 60,
   });
   const b = createMeshPeer({
@@ -195,6 +216,34 @@ describe('mesh peer pair', () => {
     const outcome = await h.ack;
     expect(outcome.status).toBe('reverted');
     expect(r.nb.get('n1')?.name).toBe('before');
+  });
+
+  it('a late ack converges a write the timeout already reverted', async () => {
+    const r = rig({ ackDelayMs: 150 }); // acks take longer than B's 60 ms timeout
+    r.na.create({ id: 'n1', name: 'before' });
+    await r.b.subscribe(subAll());
+
+    const h = r.nb.update('n1', { name: 'slow' });
+    expect((await h.ack).status).toBe('reverted');
+    expect(r.nb.get('n1')?.name).toBe('before'); // rolled back…
+    expect(r.na.get('n1')?.name).toBe('slow'); // …but the authority took it
+    await new Promise((res) => setTimeout(res, 200));
+    expect(r.nb.get('n1')?.name).toBe('slow'); // the late ack converged B
+  });
+
+  it('a late ack does not clobber a newer value', async () => {
+    const r = rig({ ackDelayMs: 150 });
+    r.na.create({ id: 'n1', name: 'before' });
+    await r.b.subscribe(subAll());
+
+    const h = r.nb.update('n1', { name: 'slow' });
+    expect((await h.ack).status).toBe('reverted');
+    r.na.set('n1', 'name', 'newer-on-A'); // written after B's write
+    await r.flush();
+    expect(r.nb.get('n1')?.name).toBe('newer-on-A');
+    await new Promise((res) => setTimeout(res, 200));
+    expect(r.nb.get('n1')?.name).toBe('newer-on-A'); // per-field LWW keeps it
+    expect(r.na.get('n1')?.name).toBe('newer-on-A');
   });
 
   it('ephemeral channel: overlays flow, nothing persists, committed clears', async () => {
