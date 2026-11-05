@@ -13,6 +13,10 @@ export interface PeerLink {
   /** Lossy, latest-wins (drop on backpressure). Falls back to `send` when a
    *  transport has no lossy lane (plain WS). */
   sendLossy?(msg: MeshMessage): void;
+  /** What the transport knows about the path, if anything. `relayed`: the
+   *  bytes go through a relay server (WebRTC over TURN), so bulk traffic
+   *  gains nothing from this link over the mesh's own relay. */
+  info?(): { relayed?: boolean };
 }
 
 export interface TransportHandlers {

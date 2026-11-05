@@ -1,0 +1,358 @@
+/**
+ * Direct links between tabs of one server (siblings.ts).
+ *
+ * One server S with tabs S#a, S#b (and S#c). The tab↔server loopbacks carry a
+ * one-way delay, so the relay round trip a→S→b is measurable; `DirectNet`
+ * stands in for WebRTC: it links two tabs (with its own delay) while each has
+ * the other in `directory.wanted()`, and drops the link when either stops.
+ */
+import { afterEach, describe, expect, it } from 'vitest';
+import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
+import { createMeshPeer, type MeshPeer, type MeshPeerConfig } from '../src/peer.js';
+import type {
+  MeshTransport,
+  PeerDirectory,
+  PeerLink,
+  TransportHandlers,
+} from '../src/transport.js';
+import type { MeshMessage } from '../src/wire.js';
+
+interface Doc {
+  id: string;
+  n?: number;
+  [k: string]: unknown;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Fake WebRTC: links tabs that want each other. */
+class DirectNet {
+  private readonly tabs = new Map<
+    string,
+    { h: TransportHandlers; dir: PeerDirectory }
+  >();
+  private readonly up = new Set<string>();
+  private inFlight = 0;
+  /** Every message delivered over a direct link: [from, to, msg]. */
+  readonly seen: { from: string; to: string; msg: MeshMessage }[] = [];
+
+  constructor(
+    private readonly delayMs: number,
+    private readonly info?: () => { relayed?: boolean }
+  ) {}
+
+  transport(): MeshTransport {
+    let self = '';
+    return {
+      start: (h) => {
+        self = h.directory.self;
+        this.tabs.set(self, { h, dir: h.directory });
+        h.directory.onWanted(() => this.reconcile());
+        this.reconcile();
+      },
+      stop: () => {
+        this.tabs.delete(self);
+        this.reconcile();
+      },
+    };
+  }
+
+  linked(a: string, b: string): boolean {
+    return this.up.has(a < b ? `${a}\n${b}` : `${b}\n${a}`);
+  }
+
+  async flush(): Promise<void> {
+    while (this.inFlight > 0) await sleep(1);
+  }
+
+  private reconcile(): void {
+    const ids = [...this.tabs.keys()];
+    for (const a of ids)
+      for (const b of ids) {
+        if (a >= b) continue;
+        const k = `${a}\n${b}`;
+        const want =
+          this.tabs.get(a)!.dir.wanted().includes(b) &&
+          this.tabs.get(b)!.dir.wanted().includes(a);
+        if (want && !this.up.has(k)) {
+          this.up.add(k);
+          this.tabs.get(a)!.h.peerConnected(b, this.link(a, b, k));
+          this.tabs.get(b)!.h.peerConnected(a, this.link(b, a, k));
+        } else if (!want && this.up.has(k)) {
+          this.up.delete(k);
+          this.tabs.get(a)?.h.peerDisconnected(b);
+          this.tabs.get(b)?.h.peerDisconnected(a);
+        }
+      }
+    for (const k of [...this.up]) {
+      const [a, b] = k.split('\n');
+      if (this.tabs.has(a) && this.tabs.has(b)) continue;
+      this.up.delete(k);
+      this.tabs.get(a)?.h.peerDisconnected(b);
+      this.tabs.get(b)?.h.peerDisconnected(a);
+    }
+  }
+
+  private link(from: string, to: string, k: string): PeerLink {
+    return {
+      send: (msg) => {
+        if (!this.up.has(k)) return;
+        this.inFlight++;
+        setTimeout(() => {
+          this.inFlight--;
+          if (!this.up.has(k)) return;
+          this.seen.push({ from, to, msg });
+          this.tabs.get(to)?.h.message(from, msg);
+        }, this.delayMs);
+      },
+      ...(this.info && { info: this.info }),
+    };
+  }
+}
+
+const ALL = { read: true, update: true, create: true, delete: true };
+const models = { doc: { channels: ['committed', 'preview', 'control'] } };
+const peers: MeshPeer[] = [];
+afterEach(() => {
+  for (const p of peers.splice(0)) p.close();
+});
+
+function world(
+  opts: {
+    legMs?: number;
+    directMs?: number;
+    info?: () => { relayed?: boolean };
+    server?: Partial<MeshPeerConfig>;
+    tab?: Partial<MeshPeerConfig>;
+    tabB?: Partial<MeshPeerConfig>;
+  } = {}
+) {
+  const legs: LoopbackPair[] = [];
+  const net = new DirectNet(opts.directMs ?? 2, opts.info);
+  const s = createMeshPeer({ identity: { peerId: 'S' }, models, ...opts.server });
+  peers.push(s);
+  // As volleyball does: the server grants itself, which covers its tabs.
+  s.grants.grant({
+    grantee: 'S',
+    entityRtype: 'doc',
+    entityId: '*',
+    includeDescendants: false,
+    pathPrefix: '',
+    rights: ALL,
+  });
+  s.collection<Doc>('doc');
+  const tab = (name: string, extra?: Partial<MeshPeerConfig>) => {
+    const id = `S#${name}`;
+    const lb = createLoopbackPair('S', id, { delayMs: opts.legMs ?? 15 });
+    legs.push(lb);
+    s.addTransport(lb.a);
+    const p = createMeshPeer({
+      identity: { peerId: id },
+      models,
+      transports: [lb.b, net.transport()],
+      ...opts.tab,
+      ...extra,
+    });
+    peers.push(p);
+    return { peer: p, docs: p.collection<Doc>('doc') };
+  };
+  const a = tab('a');
+  const b = tab('b', opts.tabB);
+  const ready = Promise.all(
+    [a, b].map((t) =>
+      t.peer.subscribe({
+        entityRtype: 'doc',
+        entityId: '*',
+        includeDescendants: false,
+        pathPrefix: '',
+        channels: ['preview', 'control'],
+      })
+    )
+  );
+  const flush = async () => {
+    for (let i = 0; i < 4; i++) {
+      for (const l of legs) await l.flush();
+      await net.flush();
+    }
+  };
+  /** A sends `n` addressed control messages to B; resolves with how many B
+   *  got and over which link. */
+  const stream = async (n: number, prefer?: 'direct') => {
+    const got: string[] = [];
+    const off = b.docs.observe('**', (c) => {
+      if (c.channel === 'control') got.push(c.origin);
+    });
+    const before = net.seen.length;
+    for (let i = 0; i < n; i++) {
+      if (prefer)
+        void a.docs.request('m', { n: i }, { to: 'S#b', prefer, timeoutMs: 500 });
+      else a.docs.set('m', '', { id: 'm', n: i }, { channel: 'control', to: 'S#b' });
+    }
+    await flush();
+    off();
+    const direct = net.seen
+      .slice(before)
+      .filter((x) => x.from === 'S#a' && x.to === 'S#b' && x.msg.t === 'op').length;
+    return { got: got.length, direct };
+  };
+  const w = { s, a, b, net, flush, stream, tab, ready };
+  current = w;
+  return w;
+}
+
+/** Wait until both tabs subscribed and the clock samplers have RTTs. */
+let current: { ready: Promise<unknown> } | undefined;
+const measured = async () => {
+  await current?.ready;
+  await sleep(120);
+};
+/** Long enough for the connect burst (4 pings, 250 ms apart) on a new link. */
+const settled = () => sleep(1_300);
+
+describe('sibling direct links', () => {
+  it('a cheap relay never links siblings, however much traffic', async () => {
+    const t = world({ legMs: 0 });
+    await measured();
+    expect((await t.stream(20)).got).toBe(20);
+    await sleep(50);
+    expect(t.a.peer['wanted']()).toEqual([]);
+    expect(t.net.linked('S#a', 'S#b')).toBe(false);
+  });
+
+  it('a costly relay with a stream links the pair; addressed traffic then goes direct', async () => {
+    const t = world();
+    await measured();
+    const first = await t.stream(10);
+    expect(first.got).toBe(10);
+    expect(first.direct).toBe(0);
+    await t.flush();
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    await settled();
+    const next = await t.stream(5);
+    expect(next.got).toBe(5);
+    expect(next.direct).toBe(5);
+  });
+
+  it('a one-off command or a shared collection links nobody', async () => {
+    const t = world();
+    await measured();
+    await t.stream(2);
+    // Both subscribe to the same retained documents and write them.
+    await t.a.peer.subscribe({ entityRtype: 'doc', entityId: '*', includeDescendants: false, pathPrefix: '' });
+    await t.b.peer.subscribe({ entityRtype: 'doc', entityId: '*', includeDescendants: false, pathPrefix: '' });
+    for (let i = 0; i < 20; i++) t.a.docs.set('x', 'n', i);
+    await t.flush();
+    await sleep(50);
+    expect(t.net.linked('S#a', 'S#b')).toBe(false);
+  });
+
+  it("a subscriber is served by its sibling directly, and the server stops relaying the sibling's previews", async () => {
+    const t = world();
+    await measured();
+    const viaS = () =>
+      t.net.seen.length; // direct deliveries so far
+    // A streams previews; the server relays them to B and notices.
+    for (let i = 0; i < 10; i++) t.a.docs.set('p', 'n', i, { channel: 'preview' });
+    await t.flush();
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    await settled();
+    await t.flush();
+    const sources = t.b.peer.status().subscriptions[0].sources;
+    expect(sources).toContain('S#a');
+    expect(t.s.status().direct['S#b']).toContain('S#a');
+    const before = viaS();
+    let got = 0;
+    t.b.docs.observe('**', (c) => {
+      if (c.channel === 'preview') got++;
+    });
+    for (let i = 0; i < 5; i++) t.a.docs.set('p', 'n', 100 + i, { channel: 'preview' });
+    await t.flush();
+    expect(got).toBe(5);
+    expect(
+      t.net.seen.slice(before).filter((x) => x.from === 'S#a' && x.msg.t === 'op').length
+    ).toBe(5);
+  });
+
+  it('a link slower than the relay stays unused, except for bulk requests', async () => {
+    const t = world({ legMs: 10, directMs: 40 });
+    t.b.docs.observe('**', (c) => {
+      if (c.request) t.b.docs.reply(c, { ok: true });
+    });
+    await measured();
+    await t.stream(10);
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    await settled();
+    expect((await t.stream(4)).direct).toBe(0);
+    expect((await t.stream(4, 'direct')).direct).toBe(4);
+    // The reply mirrors the request's preference.
+    const replies = t.net.seen.filter(
+      (x) => x.from === 'S#b' && x.msg.t === 'op' && x.msg.re !== undefined
+    );
+    expect(replies.length).toBe(4);
+  });
+
+  it('bulk requests avoid a link that is itself relayed (TURN)', async () => {
+    const t = world({ directMs: 40, info: () => ({ relayed: true }) });
+    t.b.docs.observe('**', (c) => {
+      if (c.request) t.b.docs.reply(c, { ok: true });
+    });
+    await measured();
+    await t.stream(10);
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    await settled();
+    const r = await t.stream(4, 'direct');
+    expect(r.got).toBe(4);
+    expect(r.direct).toBe(0);
+  });
+
+  it('an idle link is dropped once the server has stopped relaying for the pair', async () => {
+    const t = world({ tab: { directSiblings: { idleMs: 400 } } });
+    await measured();
+    await t.stream(10);
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    // Stream window (5 s) + idle (0.4 s) + a roster tick.
+    await sleep(7_000);
+    expect(t.net.linked('S#a', 'S#b')).toBe(false);
+  }, 10_000);
+
+  it('traffic keeps the link while it lasts', async () => {
+    const t = world({ tab: { directSiblings: { idleMs: 1_500 } } });
+    await measured();
+    await t.stream(10);
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    for (let i = 0; i < 7; i++) {
+      await sleep(1_000);
+      await t.stream(1);
+    }
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+  }, 12_000);
+
+  it('a participant with allowDirect: false is offered to nobody', async () => {
+    const t = world({ tabB: { allowDirect: false } });
+    await measured();
+    expect((await t.stream(10)).got).toBe(10);
+    await sleep(50);
+    expect(t.a.peer['wanted']()).toEqual([]);
+    expect(t.net.linked('S#a', 'S#b')).toBe(false);
+  });
+
+  it('directSiblings: false on the server keeps every sibling on the relay', async () => {
+    const t = world({ server: { directSiblings: false } });
+    await measured();
+    expect((await t.stream(10)).got).toBe(10);
+    await sleep(50);
+    expect(t.net.linked('S#a', 'S#b')).toBe(false);
+  });
+
+  it('only the pair that streams links; a third tab stays on the relay', async () => {
+    const t = world();
+    const c = t.tab('c');
+    await measured();
+    await t.stream(10);
+    c.docs.set('m', '', { id: 'm' }, { channel: 'control', to: 'S#a' });
+    await t.flush();
+    expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    expect(t.net.linked('S#a', 'S#c')).toBe(false);
+    expect(t.net.linked('S#b', 'S#c')).toBe(false);
+  });
+});

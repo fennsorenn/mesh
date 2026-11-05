@@ -29,7 +29,7 @@ export interface ApplyMeta {
   /** local rollback of an unacked optimistic write — taps skip it too. */
   restored?: boolean;
   /** this op is a request: answer it with `Collection.reply(change, data)`. */
-  request?: { mid: string; from: string };
+  request?: { mid: string; from: string; prefer?: 'direct' };
 }
 
 export interface AppliedChange<T> {
@@ -51,7 +51,7 @@ export interface AppliedChange<T> {
    *  before the removal (a durable peer persists them with the tombstone). */
   ancestors?: string[];
   /** this op is a request: answer it with `Collection.reply(change, data)`. */
-  request?: { mid: string; from: string };
+  request?: { mid: string; from: string; prefer?: 'direct' };
 }
 
 interface ParkedPatch {
@@ -423,7 +423,7 @@ function metaFields(meta: ApplyMeta): {
   channel: string;
   hydrate?: boolean;
   restored?: boolean;
-  request?: { mid: string; from: string };
+  request?: { mid: string; from: string; prefer?: 'direct' };
 } {
   return {
     origin: meta.origin,
