@@ -429,6 +429,10 @@ second copy). Tests: `links.test.ts`.
 ### Direct links (tabs)
 
 A tab links over WebRTC to tabs of **other** servers through `WebRtcTransport`.
+
+> Planned (WIP on `feature/sibling-direct-links`): lazy, cost-gated links between
+> sibling tabs of the **same** server — see [plans/sibling-direct-links.md](../plans/sibling-direct-links.md).
+
 Once a link is up, the tab's existing subscriptions gain the other tab as a
 source if its server granted ours read.
 
