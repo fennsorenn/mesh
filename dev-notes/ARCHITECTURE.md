@@ -15,7 +15,7 @@ GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspar
 | On-demand loading / eviction (server peer) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#residency-on-demand-loading-and-eviction), [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history (opt-in) | `@fennsorenn/mesh` | implemented (no built-in client read protocol) | [modules/mesh.md](modules/mesh.md#revision-history-opt-in-per-collection), [plans/versioning.md](plans/versioning.md) |
 | Sibling direct links (lazy, cost-gated, on by default): same-server tabs link over WebRTC only after relayed traffic and when relay RTT ≥ `minGainMs`; per-message routing with hysteresis; tab-side idle close | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links), [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
-| Blob transfer (`BlobStore`): content-addressed (sha256), receiver-pulled chunks over `control`, prefers truly direct links | `@fennsorenn/mesh` | planned (`feature/blob-transfer`, after sibling links) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md#follow-up-featureblob-transfer) |
+| Blob transfer (`BlobStore`): content-addressed (sha256), receiver-pulled chunks over `control`, prefers truly direct links | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#blob-transfer), [plans/sibling-direct-links.md](plans/sibling-direct-links.md#follow-up-featureblob-transfer) |
 
 ## How it fits together
 

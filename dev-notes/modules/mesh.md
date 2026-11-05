@@ -168,6 +168,8 @@ server↔server). Server hops are a **fallback only**.
 - Sibling links (`siblings.ts`): `SiblingPairs` (server: which of its tabs
   should link), `DirectRoutes` (tab: which links carry traffic). See
   [Sibling links](#sibling-links).
+- Blob transfer (`blobs.ts`): `BlobStore`, content-addressed chunked
+  fetch over `control`. See [Blob transfer](#blob-transfer).
 - Transport SPI (`transport.ts`; optional `PeerLink.info?(): { relayed? }`
   reports a TURN-relayed path), wire protocol (`wire.ts`), loopback transport
   for tests (`loopback.ts`; `LoopbackOptions.delayMs` injects one-way latency,
@@ -554,6 +556,44 @@ measured offset to the **sending** peer (`toLocalTime(senderId, t)`): ops,
 snapshot docs, and documents carried by acks. Translation is per hop; local
 writes keep the writer's frame.
 
+## Blob transfer
+
+Code: `blobs.ts` (`BlobStore`, `BlobError`, `sha256Hex`). Tests:
+`blobs.test.ts` (tabs relayed through their server; routing is covered by
+`siblings.test.ts`).
+
+```ts
+const store = new BlobStore(peer, { rtype?: '_blob', maxBytes?: 64 MiB, chunkBytes?: 32 KiB,
+                                    inFlight?: 8, timeoutMs?: 10_000, cache?: BlobCache });
+await store.put(bytes)                         // → sha256 hex; kept and served from now on
+await store.get(hash) / store.has(hash)        // local only, no network
+await store.fetch(hash, { from, onProgress?, signal? })
+store.close()
+// BlobCache: { get(hash), put(hash, bytes) } (sync or async); in memory when absent
+// BlobError.code: 'missing' | 'too-large' | 'corrupt' | 'unreachable' | 'timeout' | 'aborted'
+```
+
+- **Content-addressed.** Blobs are keyed by sha256 (hex). The assembled bytes
+  are verified against the hash before anything accepts them, so fetching from
+  any participant is safe. `sha256Hex` uses WebCrypto when present and a plain
+  implementation otherwise (pages on plain-http LANs have no `crypto.subtle`).
+- **Receiver pulls.** One `meta` request (size, chunk size), then `chunk`
+  requests, `inFlight` at a time — that is the backpressure; nothing is pushed.
+  A chunk that times out is asked once more before the fetch fails.
+- **Plain mesh traffic.** Each request is a `Collection.request` on `control`
+  in the `rtype` collection with `prefer: 'direct'` (bulk routing: a direct
+  link unless TURN-relayed, else the servers in between — see
+  [Sibling links](#sibling-links), [Addressing](#addressing-and-requestreply)).
+  Chunks are base64 in the JSON wire (about +33 %); a binary lane is a possible
+  refinement.
+- **Fetch semantics.** Returns local bytes if present; concurrent fetches of
+  one hash share one transfer; fetched blobs are kept and served onward.
+  `maxBytes` is enforced on put, serve and fetch.
+- **Grants.** The app grants its participants rights on the blob `rtype` like
+  any addressed control traffic — e.g. a server grant to itself (grantee = the
+  server id) covering its tabs; the test's server also opens the `_blob`
+  collection on `control`.
+
 ## Grants
 
 Principle 9's whitelist (`grants.ts`, wired in `peer.ts`). Tests: `grants.test.ts`.
@@ -807,6 +847,7 @@ envelope bus (`SyncEnvelope`, `ResourceClass`, `SyncOp`, `SYNC_MESSAGE_KIND`,
 - `packages/mesh/src/residency.ts` — residency bookkeeping (loads, holders, idle eviction).
 - `packages/mesh/src/history.ts` — revision types, `HistoryStore`, `memoryHistoryStore`, `revKey`.
 - `packages/mesh/src/siblings.ts` — `SiblingPairs` (server gate), `DirectRoutes` (tab routing, idle).
+- `packages/mesh/src/blobs.ts` — `BlobStore`, `BlobError`, `sha256Hex` (WebCrypto + plain fallback).
 - `packages/mesh/src/sync.ts`, `containment.ts`, `fracIndex.ts` — core model.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol, SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.

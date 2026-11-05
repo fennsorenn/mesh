@@ -68,6 +68,8 @@ export type {
 export { createLoopbackPair } from './loopback.js';
 export type { LoopbackPair, LoopbackOptions } from './loopback.js';
 export type { DirectSiblingsConfig } from './siblings.js';
+export { BlobStore, BlobError, sha256Hex } from './blobs.js';
+export type { BlobCache, BlobStoreOptions, FetchOptions } from './blobs.js';
 export { deepEqual, flattenToLeaves, getPath, setPath } from './paths.js';
 // Core sync model: HLC, participants, addressing, grants, subscriptions.
 export {
