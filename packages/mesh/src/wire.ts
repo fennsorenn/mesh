@@ -39,6 +39,9 @@ export interface OpEnvelope {
   re?: string;
   /** Reply only: why the request could not be answered (e.g. 'unreachable'). */
   err?: string;
+  /** Bulk traffic: take any direct link that isn't relayed through TURN,
+   *  whatever its RTT (see siblings.ts). A reply mirrors its request's. */
+  pd?: 1;
 }
 
 /** Subscription interest + optional channel selection. Selecting an ephemeral
@@ -161,6 +164,12 @@ export interface PongMsg {
 export interface LinksMsg {
   t: 'links';
   peers: string[];
+  /** Siblings (same server) the sender still exchanges traffic with, over
+   *  any path: keeps an offered sibling pair linked (see siblings.ts). */
+  keep?: string[];
+  /** The sender takes no direct links at all (it keeps its address from
+   *  other participants): leave it out of every roster. */
+  noDirect?: true;
 }
 
 /** Who the recipient may open a direct link to (principle 8). A server tells
@@ -170,6 +179,10 @@ export interface LinksMsg {
 export interface RosterMsg {
   t: 'roster';
   peers: string[];
+  /** For siblings in `peers` (same server as the recipient): the server's
+   *  round trip to each, so the recipient can weigh a direct link against the
+   *  relay. Peers without an entry are cross-server. */
+  cost?: Record<string, number>;
 }
 
 /** Link-setup data (e.g. WebRTC offer/answer/ICE) for a participant we have

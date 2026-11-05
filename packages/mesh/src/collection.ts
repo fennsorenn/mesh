@@ -130,6 +130,8 @@ export interface LocalWrite {
   mid?: string;
   /** reply to request `re` (Collection.reply). */
   re?: string;
+  /** bulk: prefer a truly direct link (see Collection.request). */
+  prefer?: 'direct';
 }
 
 /** The slice of the peer a collection needs (implemented by MeshPeer). */
@@ -269,17 +271,24 @@ export class Collection<T extends object> {
 
   /** Send `data` to one participant on an unstamped channel (default
    *  `control`) and await its answer. The receiver sees the op with
-   *  `change.request` set and answers with {@link reply}. */
+   *  `change.request` set and answers with {@link reply}. `prefer: 'direct'`
+   *  marks bulk traffic (request and reply): it takes any direct link that
+   *  isn't relayed through TURN, even one slower than the server relay. */
   request(
     id: string,
     data: unknown,
-    opts: { to: string; channel?: string; timeoutMs?: number }
+    opts: {
+      to: string;
+      channel?: string;
+      timeoutMs?: number;
+      prefer?: 'direct';
+    }
   ): Promise<RequestOutcome> {
     const channel = opts.channel ?? 'control';
     this.requireUnstamped(channel, 'request');
     return this.peer.request(
       this,
-      { op: 'upsert', id, data, channel, to: opts.to },
+      { op: 'upsert', id, data, channel, to: opts.to, prefer: opts.prefer },
       opts.timeoutMs ?? 5000
     );
   }
@@ -295,6 +304,7 @@ export class Collection<T extends object> {
       channel: change.channel,
       to: change.request.from,
       re: change.request.mid,
+      prefer: change.request.prefer,
     });
   }
 

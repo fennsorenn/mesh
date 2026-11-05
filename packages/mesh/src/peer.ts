@@ -33,6 +33,12 @@ import {
 import { ChannelRegistry, type ChannelProps } from './channels.js';
 import { HlcClock } from './clock.js';
 import {
+  DirectRoutes,
+  SIBLING_DEFAULTS,
+  SiblingPairs,
+  type DirectSiblingsConfig,
+} from './siblings.js';
+import {
   Collection,
   type CollectionConfig,
   type ModelDecl,
@@ -51,7 +57,9 @@ import type {
   DocOp,
   MeshMessage,
   OpEnvelope,
+  LinksMsg,
   PongMsg,
+  RosterMsg,
   SignalMsg,
   SnapshotDoc,
   SnapshotTombstone,
@@ -95,6 +103,15 @@ export interface MeshPeerConfig {
    *  link (default true). Turn off when tabs never serve each other: it also
    *  tells every tab which entities other participants may see. */
   delegateGrants?: boolean;
+  /** Server: let its own participants link to each other directly when the
+   *  relay through it is costly and they exchange a stream of traffic
+   *  (default on; see siblings.ts). Local servers never open the cost gate.
+   *  `false` keeps every sibling on the relay. */
+  directSiblings?: boolean | DirectSiblingsConfig;
+  /** Participant: take direct links at all (default true). A direct link
+   *  shows the other side this peer's network address; `false` keeps all of
+   *  its traffic on its server. */
+  allowDirect?: boolean;
 }
 
 export type UndoPolicy = 'guarded' | 'naive';
@@ -224,6 +241,8 @@ const CLOCK_BURST_MS = 250;
 const CLOCK_INTERVAL_MS = 10_000;
 /** Sliding sample window for the minimum-delay filter. */
 const CLOCK_WINDOW = 8;
+/** How often sibling rosters and kept links are re-checked. */
+const SIBLING_TICK_MS = 1_000;
 
 const uuid = (): string => randomUUID();
 
@@ -294,6 +313,15 @@ export class MeshPeer implements PeerCore {
   >();
   /** Per participant whose home we are: who it reaches directly. */
   private readonly directLinks = new Map<string, Set<string>>();
+  /** Server: sibling pairs that should link (undefined when turned off). */
+  private readonly pairs: SiblingPairs | undefined;
+  /** Tab: which direct links carry traffic. */
+  private readonly routes: DirectRoutes;
+  private readonly siblingTimer: ReturnType<typeof setInterval>;
+  /** The last links message we sent home, so the timer resends only changes. */
+  private linksSent = '';
+  /** Server: own participants that take no direct links (LinksMsg.noDirect). */
+  private readonly noDirect = new Set<string>();
   /** Rosters delivered to us, by sender (see RosterMsg). */
   private readonly rosters = new Map<string, string[]>();
   /** What we last told each peer, so an unchanged roster isn't resent. */
@@ -350,6 +378,32 @@ export class MeshPeer implements PeerCore {
     for (const [name, props] of Object.entries(cfg.channels ?? {}))
       this.channels.define(name, props);
     this.grantStore.observe(() => this.grantsChanged());
+    const sib =
+      cfg.directSiblings === false
+        ? undefined
+        : {
+            ...SIBLING_DEFAULTS,
+            ...(typeof cfg.directSiblings === 'object' ? cfg.directSiblings : {}),
+          };
+    this.pairs =
+      sib && !this.upstream
+        ? new SiblingPairs(sib, (p) => this.clockRtt(p), this.now)
+        : undefined;
+    this.routes = new DirectRoutes(
+      (p) =>
+        !!this.upstream &&
+        p !== this.upstream &&
+        participantServer(p) === this.upstream,
+      sib?.idleMs ?? SIBLING_DEFAULTS.idleMs,
+      this.now
+    );
+    // Rosters age (streams stop, kept pairs lapse) and tabs' traffic goes
+    // idle without any message saying so: re-check both now and then.
+    this.siblingTimer = setInterval(() => {
+      if (this.pairs?.active()) this.sendRosters();
+      if (this.upstream) this.announceLinks();
+    }, SIBLING_TICK_MS);
+    (this.siblingTimer as { unref?: () => void }).unref?.();
     this.transports = [];
     for (const t of cfg.transports ?? []) this.addTransport(t);
   }
@@ -569,8 +623,8 @@ export class MeshPeer implements PeerCore {
 
   /** The linked peers that can serve `sub`: those that granted us read on any
    *  of it, and their own participants (who serve on their server's behalf
-   *  over a direct link). Never another tab of our own server: we meet those
-   *  through it. */
+   *  over a direct link). Another tab of our own server only while its direct
+   *  link beats the relay through that server (siblings.ts). */
   private sourcesFor(sub: SubscriptionRequest): Set<string> {
     const out = new Set<string>();
     const ownServer = participantServer(this.id);
@@ -582,7 +636,7 @@ export class MeshPeer implements PeerCore {
         if (peer === g.grantor) out.add(peer);
         else if (
           participantServer(peer) === g.grantor &&
-          participantServer(peer) !== ownServer
+          (participantServer(peer) !== ownServer || this.routes.prefers(peer))
         )
           out.add(peer);
       }
@@ -619,41 +673,86 @@ export class MeshPeer implements PeerCore {
   /** The roster `peer` gets from us: our own participants if it is a server
    *  we share with; everyone the servers we share with reported if it is one
    *  of our participants; nothing otherwise. */
-  private rosterFor(peer: string): string[] {
-    if (peer === this.id || this.upstream) return [];
+  private rosterFor(peer: string): RosterMsg {
+    if (peer === this.id || this.upstream) return { t: 'roster', peers: [] };
     if (participantServer(peer) === this.id) {
+      if (this.noDirect.has(peer)) return { t: 'roster', peers: [] };
       const out = new Set<string>();
       for (const [server, list] of this.rosters)
         if (this.links.has(server) && this.sharesWith(server))
           for (const p of list) if (participantServer(p) === server) out.add(p);
-      return [...out].sort();
+      // Siblings, when the relay through us costs enough (siblings.ts).
+      let cost: Record<string, number> | undefined;
+      if (this.pairs)
+        for (const q of this.pairs.wantedFor(
+          peer,
+          this.ownParticipants().filter((p) => !this.noDirect.has(p))
+        )) {
+          const c = this.pairs.legCost(q);
+          if (c === undefined) continue;
+          out.add(q);
+          (cost ??= {})[q] = c;
+        }
+      return { t: 'roster', peers: [...out].sort(), ...(cost && { cost }) };
     }
-    if (participantServer(peer) !== peer || !this.sharesWith(peer)) return [];
-    return [...this.links.keys()]
-      .filter((p) => p !== this.id && participantServer(p) === this.id)
-      .sort();
+    if (participantServer(peer) !== peer || !this.sharesWith(peer))
+      return { t: 'roster', peers: [] };
+    return {
+      t: 'roster',
+      peers: this.ownParticipants()
+        .filter((p) => !this.noDirect.has(p))
+        .sort(),
+    };
+  }
+
+  /** Our connected participants. */
+  private ownParticipants(): string[] {
+    return [...this.links.keys()].filter(
+      (p) => p !== this.id && participantServer(p) === this.id
+    );
   }
 
   private sendRosters(): void {
     for (const peer of this.links.keys()) {
-      const peers = this.rosterFor(peer);
-      const key = peers.join('\n');
+      const msg = this.rosterFor(peer);
+      const key = `${msg.peers.join('\n')}|${JSON.stringify(msg.cost ?? {})}`;
       if (this.rosterSent.get(peer) === key) continue;
       this.rosterSent.set(peer, key);
-      this.transmit(peer, { t: 'roster', peers });
+      this.transmit(peer, msg);
     }
   }
 
-  private handleRoster(senderId: string, peers: string[]): void {
-    this.rosters.set(senderId, peers);
-    if (senderId === this.upstream) this.notifyWanted();
-    else this.sendRosters();
+  private handleRoster(senderId: string, msg: RosterMsg): void {
+    this.rosters.set(senderId, msg.peers);
+    if (senderId === this.upstream) {
+      this.routes.setCosts(msg.cost);
+      this.reevaluateRoutes();
+      this.notifyWanted();
+    } else this.sendRosters();
   }
 
   /** Who we may link to directly: what our server reported. */
   private wanted(): string[] {
     const up = this.upstream;
-    return up ? (this.rosters.get(up) ?? []) : [];
+    if (!up || this.cfg.allowDirect === false) return [];
+    return this.rosters.get(up) ?? [];
+  }
+
+  /** Re-weigh every sibling link against the relay (after an RTT sample or
+   *  a new roster); a flipped choice moves subscriptions and link state. */
+  private reevaluateRoutes(only?: string): void {
+    const up = this.upstream;
+    if (!up) return;
+    let changed = false;
+    for (const peer of only ? [only] : this.links.keys()) {
+      if (peer === up || !this.routes.isSibling(peer)) continue;
+      if (this.routes.evaluate(peer, this.clockRtt(peer), this.clockRtt(up)))
+        changed = true;
+    }
+    if (!changed) return;
+    this.reconcileInterests();
+    this.announceLinks();
+    this.notifyStatus();
   }
 
   private notifyWanted(): void {
@@ -981,6 +1080,9 @@ export class MeshPeer implements PeerCore {
     for (const s of state.samples) if (s.rtt < best.rtt) best = s;
     state.offset = best.offset;
     state.rtt = best.rtt;
+    // A new RTT for a sibling link (or for the relay leg) may flip routing.
+    if (senderId === this.upstream) this.reevaluateRoutes();
+    else if (this.routes.isSibling(senderId)) this.reevaluateRoutes(senderId);
   }
 
   onStatus(cb: (s: MeshStatus) => void): () => void {
@@ -1000,6 +1102,7 @@ export class MeshPeer implements PeerCore {
     for (const r of this.pendingRequests.values()) clearTimeout(r.timer);
     this.pendingRequests.clear();
     for (const peerId of [...this.clocks.keys()]) this.stopClockSync(peerId);
+    clearInterval(this.siblingTimer);
     this.res?.close();
   }
 
@@ -1275,8 +1378,14 @@ export class MeshPeer implements PeerCore {
     const delegated = up ? this.received.get(up) : undefined;
     if (!delegated?.length) return own;
     const candidates = granteeCandidates(participant);
+    // A sibling is also covered by what our server granted to all of its
+    // participants (grantee: the server or '*'), which reached us as our own
+    // grants rather than delegated ones.
+    const sibling = this.routes.isSibling(participant);
     const extra = delegated.filter(
-      (g) => g.delegated && candidates.includes(g.grantee)
+      (g) =>
+        candidates.includes(g.grantee) &&
+        (g.delegated || (sibling && g.grantee !== this.id))
     );
     return extra.length ? [...own, ...extra] : own;
   }
@@ -1388,8 +1497,9 @@ export class MeshPeer implements PeerCore {
       env.q = ++this.seq;
       // Addressed: routed toward its one recipient, applied only there.
       if (w.to !== undefined && w.to !== this.id) {
-        const hop = this.nextHop(w.to);
+        const hop = this.nextHop(w.to, undefined, w.prefer === 'direct');
         if (!hop) return done({ status: 'rejected', reason: 'unreachable' });
+        this.noteSiblingTraffic(w.to);
         this.transmit(hop, env, ch.transport === 'lossy');
         return done({ status: 'unguarded' });
       }
@@ -1562,6 +1672,7 @@ export class MeshPeer implements PeerCore {
    *  callers subscribe once and keep their handle. */
   private onPeerConnected(peerId: string, link: PeerLink): void {
     this.links.set(peerId, link);
+    if (peerId === this.upstream) this.linksSent = '';
     this.startClockSync(peerId);
     this.deliverGrants(peerId);
     this.rosterSent.delete(peerId);
@@ -1583,7 +1694,14 @@ export class MeshPeer implements PeerCore {
     for (const s of this.outSubs.values())
       if (s.peer !== home && s.status === 'active' && this.links.has(s.peer))
         peers.add(s.peer);
-    this.transmit(home, { t: 'links', peers: [...peers] });
+    const msg: LinksMsg = { t: 'links', peers: [...peers].sort() };
+    const keep = this.routes.kept();
+    if (keep.length) msg.keep = keep;
+    if (this.cfg.allowDirect === false) msg.noDirect = true;
+    const key = JSON.stringify(msg);
+    if (key === this.linksSent) return;
+    this.linksSent = key;
+    this.transmit(home, msg);
   }
 
   private onPeerDisconnected(peerId: string): void {
@@ -1594,6 +1712,9 @@ export class MeshPeer implements PeerCore {
     this.blocked.delete(peerId);
     this.res?.releaseWhere((h) => h.startsWith(inHolderPrefix(peerId)));
     this.directLinks.delete(peerId);
+    this.pairs?.forget(peerId);
+    this.noDirect.delete(peerId);
+    this.routes.drop(peerId);
     this.rosterSent.delete(peerId);
     if (this.rosters.delete(peerId) && peerId === this.upstream)
       this.notifyWanted();
@@ -1620,13 +1741,22 @@ export class MeshPeer implements PeerCore {
       return;
     }
     switch (msg.t) {
-      case 'links':
+      case 'links': {
         this.directLinks.set(senderId, new Set(msg.peers));
+        if (participantServer(senderId) === this.id && senderId !== this.id) {
+          const off = msg.noDirect === true;
+          const flipped = off !== this.noDirect.has(senderId);
+          if (off) this.noDirect.add(senderId);
+          else this.noDirect.delete(senderId);
+          const kept = this.pairs?.setKept(senderId, msg.keep) ?? false;
+          if (flipped || kept) this.sendRosters();
+        }
         return;
+      }
       case 'grants':
         return this.handleGrants(senderId, msg.grants);
       case 'roster':
-        return this.handleRoster(senderId, msg.peers);
+        return this.handleRoster(senderId, msg);
       case 'signal':
         return this.routeSignal(msg, senderId);
       case 'sub_wait': {
@@ -1638,6 +1768,7 @@ export class MeshPeer implements PeerCore {
         return;
       }
       case 'op':
+        if (!msg.v) this.noteSiblingTraffic(msg.origin);
         return this.handleOp(senderId, msg);
       case 'sub':
         return this.handleSub(senderId, msg);
@@ -1740,7 +1871,8 @@ export class MeshPeer implements PeerCore {
 
     // Addressed to someone else: pass it on toward them, apply nothing here.
     if (env.to !== undefined && env.to !== this.id) {
-      const hop = this.nextHop(env.to, senderId);
+      const hop = this.nextHop(env.to, senderId, env.pd === 1);
+      if (hop === env.to) this.noteRelay(senderId, env.to);
       if (hop) this.transmit(hop, env, ch.transport === 'lossy');
       else if (env.mid !== undefined)
         this.transmit(
@@ -1769,7 +1901,11 @@ export class MeshPeer implements PeerCore {
           channel: env.ch,
           request:
             env.mid !== undefined
-              ? { mid: env.mid, from: env.origin }
+              ? {
+                  mid: env.mid,
+                  from: env.origin,
+                  ...(env.pd === 1 && { prefer: 'direct' as const }),
+                }
               : undefined,
         }
       );
@@ -2571,12 +2707,33 @@ export class MeshPeer implements PeerCore {
     if (this.channels.get(env.ch)?.transport === 'lossy')
       for (const t of [...targets])
         if (this.directLinks.get(t)?.has(env.origin)) targets.delete(t);
+    if (!env.v) for (const t of targets) this.noteRelay(env.origin, t);
     this.deliver(env, targets);
+  }
+
+  /** Server: we passed a message from `a` on to `b`; two of our own
+   *  participants streaming through us may be worth a direct link. */
+  private noteRelay(a: string, b: string): void {
+    if (!this.pairs) return;
+    if (participantServer(a) !== this.id || participantServer(b) !== this.id)
+      return;
+    if (a === this.id || b === this.id) return;
+    if (this.pairs.noteRelay(a, b)) this.sendRosters();
+  }
+
+  /** Tab: we exchanged traffic with `peer` (any path) — keeps a sibling
+   *  link from going idle. */
+  private noteSiblingTraffic(peer: string): void {
+    if (this.routes.isSibling(peer)) this.routes.noteTraffic(peer);
   }
 
   private deliver(env: OpEnvelope, targets: Set<string>): void {
     const lossy = this.channels.get(env.ch)?.transport === 'lossy';
-    for (const t of targets) if (t !== this.id) this.transmit(t, env, lossy);
+    for (const t of targets) {
+      if (t === this.id) continue;
+      if (!env.v) this.noteSiblingTraffic(t);
+      this.transmit(t, env, lossy);
+    }
   }
 
   // --- egress ---------------------------------------------------------------------------------
@@ -2705,6 +2862,7 @@ export class MeshPeer implements PeerCore {
       to: w.to,
       mid: w.mid,
       re: w.re,
+      ...(w.prefer === 'direct' && { pd: 1 as const }),
     };
   }
 
@@ -2714,10 +2872,26 @@ export class MeshPeer implements PeerCore {
   // link. Today that is the participant itself, else its server, else our
   // home; direct links (principle 8) slot in here without changing callers.
 
-  private nextHop(to: string, exclude?: string): string | undefined {
+  private nextHop(
+    to: string,
+    exclude?: string,
+    bulk = false
+  ): string | undefined {
     for (const c of [to, participantServer(to), this.upstream])
-      if (c && c !== exclude && c !== this.id && this.links.has(c)) return c;
+      if (c && c !== exclude && c !== this.id && this.links.has(c)) {
+        if (c === to && !this.usesDirect(to, bulk)) continue;
+        return c;
+      }
     return undefined;
+  }
+
+  /** Does traffic to `peer` take our direct link to it? Cross-server links
+   *  always; a sibling's while it beats the relay, or for bulk traffic while
+   *  it isn't itself relayed (TURN). */
+  private usesDirect(peer: string, bulk: boolean): boolean {
+    if (!this.routes.isSibling(peer)) return true;
+    if (bulk) return !this.links.get(peer)?.info?.()?.relayed;
+    return this.routes.prefers(peer);
   }
 
   /** Has this unstamped op already been applied (it came over another path)?

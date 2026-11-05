@@ -66,7 +66,8 @@ export type {
   SubscriptionRequest,
 } from './wire.js';
 export { createLoopbackPair } from './loopback.js';
-export type { LoopbackPair } from './loopback.js';
+export type { LoopbackPair, LoopbackOptions } from './loopback.js';
+export type { DirectSiblingsConfig } from './siblings.js';
 export { deepEqual, flattenToLeaves, getPath, setPath } from './paths.js';
 // Core sync model: HLC, participants, addressing, grants, subscriptions.
 export {

@@ -97,6 +97,17 @@ class FakePC {
     for (const ch of [...this.channels, ...remote.channels]) ch.open();
   }
   async addIceCandidate() {}
+  /** What getStats reports as the selected pair's local candidate type. */
+  static candidateType = 'host';
+  async getStats() {
+    const t = FakePC.candidateType;
+    return new Map<string, any>([
+      ['T', { id: 'T', type: 'transport', selectedCandidatePairId: 'P' }],
+      ['P', { id: 'P', type: 'candidate-pair', localCandidateId: 'L', remoteCandidateId: 'R' }],
+      ['L', { id: 'L', type: 'local-candidate', candidateType: t }],
+      ['R', { id: 'R', type: 'remote-candidate', candidateType: 'srflx' }],
+    ]);
+  }
   close(): void {
     if (this.connectionState === 'closed') return;
     this.connectionState = 'closed';
@@ -210,5 +221,97 @@ describe('WebRtcTransport', () => {
     await t.settle();
     expect(t.b.status().peers.map((p) => p.id)).toContain('S1#a');
     expect(configs.at(-1)).toEqual(t.ice.current);
+  });
+});
+
+// --- the transport on its own: link info and redial backoff --------------------
+
+/** Two WebRTC transports wanting each other, signaling through each other
+ *  directly; collects the links they announce. */
+function duo(opts: { PC?: unknown; redialMs?: number } = {}) {
+  const sig = new Map<string, (from: string, data: unknown) => void>();
+  const links = new Map<string, import('@fennsorenn/mesh').PeerLink>();
+  const make = (self: string, other: string) => {
+    const t = new WebRtcTransport({
+      RTCPeerConnection: (opts.PC ?? FakePC) as unknown as typeof RTCPeerConnection,
+      redialMs: opts.redialMs,
+    });
+    t.start({
+      peerConnected: (id, l) => links.set(`${self}>${id}`, l),
+      peerDisconnected: () => {},
+      message: () => {},
+      directory: {
+        self,
+        wanted: () => [other],
+        onWanted: () => () => {},
+        signal: (to, data) =>
+          setTimeout(() => sig.get(to)?.(self, data), 0),
+        onSignal: (cb) => {
+          sig.set(self, cb);
+          return () => sig.delete(self);
+        },
+      },
+    });
+    return t;
+  };
+  const a = make('A', 'B');
+  const b = make('B', 'A');
+  return { a, b, links };
+}
+
+describe('WebRtcTransport', () => {
+  it('reports whether the link goes through TURN', async () => {
+    for (const [type, relayed] of [['relay', true], ['host', false]] as const) {
+      FakePC.candidateType = type;
+      const { a, b, links } = duo();
+      for (let i = 0; i < 10; i++) await tick();
+      expect(links.get('A>B')?.info?.()).toEqual({ relayed });
+      a.stop();
+      b.stop();
+    }
+    FakePC.candidateType = 'host';
+  });
+
+  it('waits twice as long after each failed dial', async () => {
+    const dials: number[] = [];
+    class Failing extends FakePC {
+      async createOffer() {
+        dials.push(Date.now());
+        setTimeout(() => {
+          this.connectionState = 'failed';
+          this.onconnectionstatechange?.();
+        }, 0);
+        return super.createOffer();
+      }
+    }
+    const { a, b } = duo({ PC: Failing, redialMs: 20 });
+    await new Promise((r) => setTimeout(r, 330));
+    a.stop();
+    b.stop();
+    // Dials at ~0, 20, 60, 140, 300 ms: gaps double.
+    const gaps = dials.slice(1).map((t, i) => t - dials[i]);
+    expect(dials.length).toBe(5);
+    for (let i = 1; i < gaps.length; i++)
+      expect(gaps[i]).toBeGreaterThanOrEqual(gaps[i - 1] * 1.6);
+  });
+});
+
+describe('browserTransports', () => {
+  it('adds WebRTC only where the platform has it', async () => {
+    const { browserTransports } = await import('../src/browser.js');
+    const base = {
+      url: 'ws://x/mesh',
+      participantId: 'S#a',
+      serverPeerId: 'S',
+      token: () => 't',
+    };
+    expect(browserTransports(base)).toHaveLength(1);
+    const both = browserTransports({
+      ...base,
+      webrtc: { RTCPeerConnection: FakePC as unknown as typeof RTCPeerConnection },
+    });
+    expect(both).toHaveLength(2);
+    expect(both[1]).toBeInstanceOf(WebRtcTransport);
+    expect(browserTransports({ ...base, webrtc: false })).toHaveLength(1);
   });
 });
