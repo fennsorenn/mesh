@@ -254,10 +254,18 @@ function fromBase64(b64: string): Uint8Array {
 /** sha256 as hex: WebCrypto where there is one (secure contexts, Node), a
  *  plain implementation otherwise (a page served over plain http on a LAN). */
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const subtle = (globalThis as { crypto?: { subtle?: SubtleCrypto } }).crypto
-    ?.subtle;
+  // Typed by hand: the core builds without the DOM lib.
+  const subtle = (
+    globalThis as {
+      crypto?: {
+        subtle?: {
+          digest(alg: string, data: Uint8Array): Promise<ArrayBuffer>;
+        };
+      };
+    }
+  ).crypto?.subtle;
   const digest = subtle
-    ? new Uint8Array(await subtle.digest('SHA-256', bytes as BufferSource))
+    ? new Uint8Array(await subtle.digest('SHA-256', bytes))
     : sha256(bytes);
   let hex = '';
   for (const b of digest) hex += b.toString(16).padStart(2, '0');
