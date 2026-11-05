@@ -166,4 +166,20 @@ describe('BlobStore', () => {
     const again = new BlobStore(t.tab('c').peer, { cache });
     expect(await again.fetch(hash, { from: 'nobody' })).toEqual(bytes(100));
   });
+
+  it('reads a cached blob once while serving it chunk by chunk', async () => {
+    const t = world();
+    const disk = new Map<string, Uint8Array>();
+    let reads = 0;
+    const cache = {
+      get: (h: string) => (reads++, disk.get(h)),
+      put: (h: string, b: Uint8Array) => void disk.set(h, b),
+    };
+    const sa = new BlobStore(t.a.peer, { cache, chunkBytes: 100 });
+    const sb = new BlobStore(t.b.peer);
+    await t.flush();
+    const hash = await sa.put(bytes(2000));
+    await sb.fetch(hash, { from: 'S#a' });
+    expect(reads).toBe(1);
+  });
 });

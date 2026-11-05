@@ -52,6 +52,8 @@ export interface FetchOptions {
   signal?: AbortSignal;
 }
 
+const HOT_BLOBS = 2;
+
 type Req =
   | { op: 'meta'; hash: string }
   | { op: 'chunk'; hash: string; i: number };
@@ -79,6 +81,9 @@ export class BlobError extends Error {
 export class BlobStore {
   private readonly col: Collection<Record<string, unknown>>;
   private readonly memory = new Map<string, Uint8Array>();
+  /** With a cache: the blobs read from it most recently, so serving one
+   *  chunk by chunk reads it once, not once per chunk. */
+  private readonly hot = new Map<string, Uint8Array>();
   private readonly pending = new Map<string, Promise<Uint8Array>>();
   private readonly off: () => void;
   private readonly maxBytes: number;
@@ -117,7 +122,14 @@ export class BlobStore {
 
   /** The bytes, if this store has them (no network). */
   async get(hash: string): Promise<Uint8Array | undefined> {
-    return this.memory.get(hash) ?? (await this.opts.cache?.get(hash));
+    const mem = this.memory.get(hash) ?? this.hot.get(hash);
+    if (mem || !this.opts.cache) return mem;
+    const bytes = await this.opts.cache.get(hash);
+    if (bytes) {
+      this.hot.set(hash, bytes);
+      if (this.hot.size > HOT_BLOBS) this.hot.delete(this.hot.keys().next().value!);
+    }
+    return bytes;
   }
 
   async has(hash: string): Promise<boolean> {
