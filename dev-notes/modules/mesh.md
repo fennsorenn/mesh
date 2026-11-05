@@ -124,6 +124,12 @@ server↔server). Server hops are a **fallback only**.
 - A co-located server counts as direct.
 - Persisting servers subscribe to what they persist like any other participant.
 - When several subscribers sit behind one next hop, the op is sent once.
+- Sibling tabs (same server) link **lazily and by cost**: only once the server
+  relays a stream between them and the relay round trip is worth avoiding. In
+  vspark the servers are local and per user, so a sibling hop is ~1 ms and the
+  gate never opens; with a remote server (a public rendezvous) every relayed
+  message pays two internet legs, and siblings link. See
+  [Sibling links](#sibling-links).
 
 ### 9. Authenticated participants, whitelist grants
 
@@ -159,8 +165,13 @@ server↔server). Server hops are a **fallback only**.
   (`makeKey`/`parseKey`), `Grant`/`Subscription` and their matchers, clock-offset
   helpers. `ContainmentIndex` (`containment.ts`), fractional order keys
   (`fracIndex.ts`: `keyBetween`, `keyAfter`, `keyBefore`, `keysBetween`).
-- Transport SPI (`transport.ts`), wire protocol (`wire.ts`), loopback transport
-  for tests (`loopback.ts`).
+- Sibling links (`siblings.ts`): `SiblingPairs` (server: which of its tabs
+  should link), `DirectRoutes` (tab: which links carry traffic). See
+  [Sibling links](#sibling-links).
+- Transport SPI (`transport.ts`; optional `PeerLink.info?(): { relayed? }`
+  reports a TURN-relayed path), wire protocol (`wire.ts`), loopback transport
+  for tests (`loopback.ts`; `LoopbackOptions.delayMs` injects one-way latency,
+  `info` fakes `PeerLink.info`).
 
 **`@fennsorenn/mesh-react`** — React hooks (`useSyncExternalStore`), all in
 `packages/mesh-react/src/index.ts`:
@@ -183,7 +194,10 @@ server↔server). Server hops are a **fallback only**.
   write gating; sends the token in each hello and calls `onUnauthorized` on
   close code 4401.
 - `WebRtcTransport` (`./webrtc`) — tab↔tab direct links, dialing from the core
-  roster; see [Direct links](#direct-links-tabs).
+  roster; `info()` reports TURN; see [Direct links](#direct-links-tabs).
+- `browserTransports(opts)` (`./browser`) — a tab's transports in one call:
+  `WsBackendTransport`, plus `WebRtcTransport` when `RTCPeerConnection` exists
+  (`iceServers` from the server's welcome info; `webrtc: false` opts out).
 - Server↔server transports are app-provided (vspark wraps its own WebRTC mesh).
 
 ### Core invariants
@@ -365,12 +379,14 @@ peer's own server) and resolves `unguarded` (or `rejected: 'unreachable'`).
 Intermediate peers forward without applying.
 
 ```ts
-collection.request(id, data, { to, channel?: 'control', timeoutMs?: 5000 }): Promise<RequestOutcome>
+collection.request(id, data, { to, channel?: 'control', timeoutMs?: 5000, prefer?: 'direct' }): Promise<RequestOutcome>
 collection.reply(change, data): void   // change.request is set on the receiver
 // RequestOutcome: { status: 'replied', data } | 'timeout' | 'unreachable' | { status: 'error', reason }
 ```
 
-Delivery is at most once. Tests: `control.test.ts`.
+Delivery is at most once. `prefer: 'direct'` marks bulk traffic (wire
+`OpEnvelope.pd`; the reply mirrors it) — see [Sibling links](#sibling-links).
+Tests: `control.test.ts`.
 
 ### Subscriptions and grant delivery
 
@@ -424,14 +440,14 @@ entities others may see).
 A tab tells its server which participants it gets data from directly (`links`,
 `LinksMsg`). When relaying a **lossy** op, the server skips recipients that reach
 the op's origin directly. Reliable ops are still relayed (dedup/LWW absorbs the
-second copy). Tests: `links.test.ts`.
+second copy). `peers` lists only links the tab actually **uses** (a sibling
+link only while preferred), or the server would stop relaying lossy ops the
+tab still needs. Tests: `links.test.ts`.
 
 ### Direct links (tabs)
 
-A tab links over WebRTC to tabs of **other** servers through `WebRtcTransport`.
-
-> Planned (WIP on `feature/sibling-direct-links`): lazy, cost-gated links between
-> sibling tabs of the **same** server — see [plans/sibling-direct-links.md](../plans/sibling-direct-links.md).
+A tab links over WebRTC (`WebRtcTransport`) to tabs of other servers, and —
+lazily, by cost — to sibling tabs of its own server ([Sibling links](#sibling-links)).
 
 Once a link is up, the tab's existing subscriptions gain the other tab as a
 source if its server granted ours read.
@@ -444,14 +460,70 @@ source if its server granted ours read.
   `wanted()`, `onWanted(cb)`, `signal(to, data)`, `onSignal(cb)`.
 - **Signaling** is a core `signal` message routed by `nextHop`; a hop accepts it
   only from the participant in `from`, that participant's server, or its upstream.
-- **`WebRtcTransport`**: the smaller id dials; a failed dialer redials after
-  `redialMs` (2s) while still wanted. Two data channels per link: `mesh`
-  (reliable) and `mesh-lossy`. `iceServers` may be a function, read per
-  connection. Tests: `webrtc.test.ts`, `roster.test.ts`.
+- **`WebRtcTransport`**: the smaller id dials; a failed dialer redials while
+  still wanted, after `redialMs` (2s) doubling per failure in a row up to
+  `maxRedialMs` (60s), so a pair whose NATs never connect stops re-signaling
+  every 2 s. Two data channels per link: `mesh` (reliable) and `mesh-lossy`.
+  `iceServers` may be a function, read per connection. `info().relayed` comes
+  from `getStats()` (selected candidate pair has a `relay` candidate on either
+  side), read after connect and every 10 s. Tests: `webrtc.test.ts`,
+  `roster.test.ts`.
 - **Path reporting.** `MeshStatus.subscriptions` lists sources per subscription;
   `MeshStatus.direct` (on a server) maps participants to their direct sources.
 - A participant forwards nothing it receives; it admits a direct subscriber with
   the grants its server delegated to it.
+
+#### Sibling links
+
+Code: `siblings.ts` (`SiblingPairs` server side, `DirectRoutes` tab side), wired
+in `peer.ts`; re-checked on a 1 s timer. Tests: `siblings.test.ts`.
+
+- **Trigger.** The server counts messages it relays between two of its own
+  tabs: addressed forwarding either way, and fan-out of an origin's ops to a
+  sibling — unstamped ops only. A pair "streams" at ≥ 8 relayed messages within
+  5 s. A one-off command or a shared collection alone never links anyone (no N²
+  mesh in a lobby).
+- **Cost gate.** A streaming pair is offered (into each other's `roster`) only
+  while `rtt(S,A) + rtt(S,B) ≥ minGainMs`, from the clock-sync RTTs. The roster
+  carries each sibling's leg cost (`RosterMsg.cost`); cross-server peers carry
+  none.
+- **Routing.** A tab prefers a sibling link only while its RTT beats the relay
+  (`upstream RTT + cost`) by a 2 ms margin, and flips only after 3 consecutive
+  samples agree (losing the link flips at once). A slower link stays open but
+  unused; routing never tears links down. `nextHop`, `sourcesFor` and
+  `announceLinks` use a sibling link only while preferred. Cross-server links
+  are always preferred.
+- **Grants.** A tab serves a sibling with its server's grants: besides delegated
+  grants, `grantsFor` includes received grants from its upstream whose grantee
+  is the server itself or `'*'` (otherwise a server-wide grant would not let a
+  tab serve its siblings).
+- **Bulk + TURN.** `prefer: 'direct'` (`request`/`reply`, wire `pd`) takes any
+  direct link whatever its RTT, but never one whose `PeerLink.info().relayed`
+  is true (TURN), so bulk stays off small shared TURN quotas. Game-style
+  traffic may still use a TURN link when it measures faster.
+- **Idle close (tab-side).** The server can't see traffic that went direct, so
+  each tab reports in `LinksMsg.keep` the siblings it exchanged traffic with
+  (any path) within `idleMs`. An offered pair stays while either side keeps it;
+  once nobody keeps it and the server no longer relays a stream for it, it
+  drops out of both rosters and the transports close the link. Being kept
+  alone never offers a pair.
+- **Opt-outs.** Server: `directSiblings: false` keeps every sibling on the
+  relay. Participant: `allowDirect: false` takes no direct links at all
+  (`LinksMsg.noDirect`; the server leaves it out of every roster).
+- **Fallback.** No link (ICE failure, opt-out, gate closed) → traffic takes the
+  relay as before; nothing may depend on a direct link existing.
+- **IP exposure — behaviour change on upgrade.** A direct link reveals each
+  tab's public IP to the other. The feature is on by default, so consumers with
+  remote servers (e.g. rpg_manager) will start linking siblings that stream
+  through them; set `directSiblings: false` (server) or `allowDirect: false`
+  (participant, e.g. a "hide my IP" toggle) to keep the old behaviour.
+
+Config (`MeshPeerConfig`): `directSiblings?: boolean | { minGainMs?: number
+(10); idleMs?: number (120 000) }` (default on; the server reads it for the
+gate, tabs for `idleMs`); `allowDirect?: boolean` (default true). Wire (all
+optional, additive): `RosterMsg.cost`, `LinksMsg.keep`, `LinksMsg.noDirect`,
+`OpEnvelope.pd`. Internal constants (stream threshold, hysteresis) live at the
+top of `siblings.ts`.
 
 ### Snapshot & apply
 
@@ -734,7 +806,8 @@ envelope bus (`SyncEnvelope`, `ResourceClass`, `SyncOp`, `SYNC_MESSAGE_KIND`,
 - `packages/mesh/src/channels.ts` — built-in channels.
 - `packages/mesh/src/residency.ts` — residency bookkeeping (loads, holders, idle eviction).
 - `packages/mesh/src/history.ts` — revision types, `HistoryStore`, `memoryHistoryStore`, `revKey`.
+- `packages/mesh/src/siblings.ts` — `SiblingPairs` (server gate), `DirectRoutes` (tab routing, idle).
 - `packages/mesh/src/sync.ts`, `containment.ts`, `fracIndex.ts` — core model.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol, SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.
-- `packages/mesh-transports/src/` — `wsServer.ts`, `wsClient.ts`, `webrtc.ts`.
+- `packages/mesh-transports/src/` — `wsServer.ts`, `wsClient.ts`, `webrtc.ts`, `browser.ts` (`browserTransports`).
