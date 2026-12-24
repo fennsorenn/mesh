@@ -1,6 +1,6 @@
 {
   "name": "@fennsorenn/mesh-react",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "React hooks for @fennsorenn/mesh.",
   "type": "module",
   "license": "UNLICENSED",
