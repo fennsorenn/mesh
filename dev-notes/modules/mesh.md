@@ -1,149 +1,201 @@
 # Mesh — Replicated Store (`@fennsorenn/mesh`, `-react`, `-transports`)
 
-**Status:** implemented. Extracted from vspark (`dev` @ 936e1b9), where it is the
-only client↔server channel; see [vspark integration (historical)](#vspark-integration-historical).
-Tests: `packages/mesh/test/` (core), `packages/mesh-transports/test/` (WS pair,
-WebRTC with a fake `RTCPeerConnection`).
+**Status:** implemented. Since 4f4fa8b this repo carries vspark's redesigned mesh
+(vspark `feature/mesh-home-fixes` 18dffb28): homes and trees, (root, types,
+rights) grants with delegation chains, the home of a document's tree decides it,
+caches follow their subscriptions, share and mount documents, runtime patches in
+the writer's tree, the version check, and vspark's blob transfer. Tests:
+`packages/mesh/test/` (core), `packages/mesh-transports/test/` (WS pair, WebRTC
+with a fake `RTCPeerConnection`, binary pacing).
 
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
-whitelist grants with projection at one egress point, and an authority-driven
-ack lifecycle. No durability in the package: durable peers hydrate from their
-own storage (`put` / `putTombstone`) and persist through `onCommitted` taps.
+whitelist grants checked per document at one egress point, and an ack lifecycle
+driven by the peer that decides each document. No durability in the package:
+durable peers hydrate from their own storage (`put` / `putTombstone`) and persist
+through `onCommitted` taps.
 
-Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings).
+Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings). Planned:
+per-type lazy loading ([plans/lazy-types.md](../plans/lazy-types.md)).
+
+This document is the generic part of vspark's `dev-notes/modules/mesh.md`. Where
+a section says "phase N", it means a phase of vspark's
+`dev-notes/plans/mesh-home-tree.md`, which records the redesign and its open
+questions; vspark's wiring is summarized under [vspark
+integration](#vspark-integration). Examples name vspark types (scenes, nodes,
+projects) because vspark is where each rule came from.
 
 ## Core principles
 
-These are prescriptive (decided by the user while building vspark): they
-constrain what may be built, and reversing one needs the user's agreement.
-Everything else describes how the code behaves and may change. Examples below
-come from vspark, the first consumer.
+**Decided by the user, 2026-08-13** (while building vspark). These are
+prescriptive: they constrain what may be built, and reversing one needs the
+user's agreement. Everything else in this document describes how the code
+behaves today and may be changed by whoever has a reason to.
 
 ### 1. Sync the inputs, derive the outputs
 
-Stream only what cannot be computed — external sensor data, for instance.
-Anything derivable from documents is derived locally, on every peer, from the
-same inputs.
+Stream only what cannot be computed — external sensor data (in vspark: mocap
+pose, blendshapes, IK targets). Anything derivable from documents is derived
+locally, on every peer, from the same inputs.
 
-Worked example: animation playback does **not** stream evaluated transforms. The
-clip document and the playback state (`state`, `startEpoch`, `speed`) sync;
-every peer derives the playhead from `startEpoch` against the wall clock (see
-[Clock fields](#clock-fields)). A "peer that can't evaluate" is a peer that is
-missing an input — widen its grant, never reintroduce the stream.
+Worked example: animation clip playback does **not** stream evaluated
+transforms. The clip document and the playback state (`state`, `startEpoch`,
+`speed`) sync; every peer derives the playhead from `startEpoch` against the
+wall clock (see [Clock fields](#clock-fields)) and evaluates the clip itself. A
+"peer that can't evaluate" is a peer that is missing an input — widen its
+grant, never reintroduce the stream.
 
 ### 2. A document has exactly one truth
 
 Never deliberately different between clients. A document's content is the same
-everywhere, whoever is asking. It may be in flight, or divided across documents
-— it is never per-client.
+everywhere, whoever is asking. It may be in flight, or divided across
+documents — it is never per-client.
 
 If a client needs a diverging view, it takes a **local copy**, or writes a
 **local patch document merged at render time**. It does not rewrite the shared
-document's fields for itself. Per-peer relationships ("this tree is mounted into
-that project") belong *beside* the documents, never inside them.
+document's fields for itself.
+
+In the package this is held by [shares and mounts](#shares-and-mounts): a
+mounted subtree is a cache placed under a `share` document and kept untouched
+(the author's ids, the author's parent links); the per-peer relationship ("this
+subtree is mounted here") is a document beside it. A durable peer's `persists`
+predicate reads "this peer is the document's home, or the document is in a
+persisted cache" (`MeshPeer.isOwnHome`). `isOwnHome` also answers true for a
+document whose home this peer can't find at all (*inferred*: a set that
+applies a child before its parent still persists the child).
 
 ### 3. Mounting is rendering, not merging
 
 A shared tree stays whole and unmodified — the owner's ids, the owner's parent
-links. It is **not** spliced into the receiver's tree. Where a receiver needs to
-show it inside its own tree, it holds a container node and the renderer walks
-into the foreign tree at that point. The mesh transports trees; it does not merge
-them.
+links. It is **not** spliced into the receiver's tree. The receiver's tree holds
+a mount, and the renderer walks into the foreign tree at that point. Two trees,
+joined at display time.
 
-(In vspark this applies to read-only placed objects. Co-edited "collab scenes"
-deliberately do not take this shape: they are opened, not nested, under a one-way
-RUCD grant from the author.)
+The mesh transports trees; it does not merge them.
+
+> **Decided by the user, 2026-12-23** (vspark `mesh-home-tree.md`, constraints
+> and design point 2; reverses vspark's 2026-08-15 decision that co-edited
+> collab scenes take no container): a mounted tree is a local document (home:
+> the mounting peer) that mounts a subtree of another home; read-only placed
+> objects work the same way. Deleting the mount ends it; undo recreates it.
+> Co-editing stays: the mount is a pointer, and the cached subtree under it is
+> still edited in place and decided by its author. See [Shares and
+> mounts](#shares-and-mounts).
 
 ### 4. A mount is not a reconnect
 
-Two distinct operations, and they must not be inferred from each other:
+The concern: a receiver's old delete records must not out-stamp the author's
+live tree. Mounting a tree whose ids you once deleted would otherwise let your
+tombstones win and the mount lands empty. A mount must still be an **explicit
+act** rather than inferred from "we hold no state for this": a dropped socket
+and a fresh mount look alike at the transport level.
 
-- **Reconnect** — peers with shared history, comparable clocks. Reconcile
-  normally through last-write-wins.
-- **Mount** — no shared history with the incoming tree. The mount records its
-  own timestamp as **local metadata**, and reconciliation compares against
-  `max(document write stamp, mount stamp)`.
+**The mechanism changed in phase 4** (user, 2026-12-23). The mount stamp that
+answered this (`MeshPeer.mount` / `unmount`, a stamp kept beside the document
+and compared as `max(write stamp, mount stamp)`) is removed, because caches no
+longer keep lasting delete records. The plan asked for a test of whether
+stamps were still needed, and for their removal only if it showed they were
+not; `packages/mesh/test/cacheRule.test.ts` showed they were not.
 
-Without this, mounting a tree whose ids you once deleted lets your tombstones
-out-stamp the author's live documents and the mount lands empty.
-
-**The mount stamp goes beside the document, never on it.** Re-stamping incoming
-documents would violate principle 2. Keeping it beside the document means
-nothing can leak back to the author (no receiver-authored stamps to re-publish,
-no wrong undo stack), and it expires by itself: once a document's own write stamp
-passes the mount stamp, `max` is the write stamp and ordinary LWW resumes.
-
-The mount must be an **explicit act** — a dropped socket and a fresh mount look
-alike at the transport level.
-
-**Implemented** as `MeshPeer.mount(rootId, v?)` / `unmount(rootId)`.
-`Collection.applyOp` raises an incoming op's stamp to the mount stamp when the
-document is in a mounted scope, on the way IN only — what the peer relays onward
-still carries the origin's stamp. Two details:
-
-- The scope is resolved from the containment index **and from the parent the
-  incoming document declares** — the receiver deleted this subtree, so the index
-  forgetting it is exactly what happened.
-- Re-mounting moves the stamp forward, deliberately: delete-then-mount is a
-  request for the tree to come back.
+What carries this principle now is the cache rule (see [Caches follow their
+subscriptions](#caches-follow-their-subscriptions)): a mounting peer's copy of
+the author's tree is a cache; its delete records for it are never lasting; and
+a snapshot from the author is complete for the tree, so it clears the
+receiver's tombstones there and replaces what the receiver holds. The mount is
+still an explicit act: it is the subscription (opened by a mount document), not
+something inferred from a reconnect. A reconnect renews the same subscription
+and is reconciled the same way.
 
 ### 5. An external API writes THROUGH the mesh
 
-A server's public API (REST etc.) for outside callers stays, but a write
-endpoint is a thin adapter: validate, then write the collection exactly as a
-client would. It does not touch storage directly and does not broadcast on its
-own — persistence and fan-out fall out of the mesh write. Such writes are
-authored by the server peer, so they land on no client's undo stack, which is
-correct: undo belongs to the peer that made the edit.
+A server's public API for outside callers (in vspark: REST, for stream tooling,
+automation, integrations) stays, but a write endpoint is a thin adapter:
+validate, then write the collection, exactly as a client would. It does not
+touch storage directly and does not broadcast on its own — persistence and
+fan-out both fall out of the mesh write.
+
+The one thing an external caller does not get is undo, and that is correct
+rather than a gap: such a write is authored by the SERVER, so it lands on no
+client's undo stack. Undo belongs to the peer that made the edit, and an HTTP
+client is not one.
+
+What does get deleted is bespoke machinery beside the mesh — in-memory state
+that duplicates a collection, messages that re-send what the mesh already fanned
+out, and snapshot-on-connect handlers that reimplement retention.
 
 ### 6. Seed at create
 
-"Set this only if nobody has set it" is a read-then-write, and LWW cannot protect
-the gap. Defaults are written **when the document is created**. Backfilling a
-field onto old documents is an ordinary update with a **single owning writer**.
+"Set this only if nobody has set it" is a read-then-write, and last-write-wins
+cannot protect the gap between the read and the write — two peers can both
+observe "absent" and both write. So defaults are written **when the document is
+created**, where there is no gap.
+
+If a field must be backfilled onto documents created before it existed, that is
+an ordinary update, and it gets a **single owning writer** so there is no race.
 
 ### 7. The mesh is the only client↔server channel
 
-The mesh abstracts shared-state handling entirely, so any other data stream
-between the app's clients and servers is a failure to use it. **A reason not to
-use the mesh is evidence of a missing mesh feature** — build the feature, don't
-route around it. Only traffic with outside services stays off the mesh; what
-they produce becomes mesh documents. New channel types are allowed when genuinely
-needed, but the lossy `preview` channel already exists for high-frequency data.
+**Decided by the user, 2026-10-04.**
+
+The mesh carries all communication between an app's clients and servers. Its
+point is to abstract away shared-state handling entirely, so every other data
+stream (an app WS kind, a frontend REST call) is a failure to use it properly.
+**A reason not to use the mesh is evidence of a missing mesh feature.** Build
+the feature, don't route around it.
+
+- Only traffic with **outside services** stays off the mesh. What they produce
+  becomes mesh documents.
+- **Files are a mesh matter.** A document that needs a file needs it on local
+  and remote peers alike, so bytes travel through the mesh too (see
+  [Blobs](#blobs)).
+- **New channel types are allowed** when genuinely needed, but the lossy
+  `preview` channel already exists for high-frequency data. If it is too heavy,
+  optimize it; don't bypass it.
+- Principle 5 still holds: an external API stays for outside callers and writes
+  through the mesh. Only the app's own clients stop using it.
 
 ### 8. Every subscription takes the most direct path
 
-A subscription is served over a direct link between the two participants when
-one can be established (browser↔browser, browser↔remote server,
-server↔server). Server hops are a **fallback only**.
+**Decided by the user** (an instruction from the start, first recorded in
+vspark's `plans/permissioned-sync-mesh.md` §1; restated 2026-10-04 after the
+implementation was found to have dropped it).
 
-- Relays are limited to the two endpoints' own servers (each client already
+A subscription is served over a direct WebRTC link between the two
+participants when one can be established: browser↔browser, browser↔remote
+server, server↔server. One or two server hops are a **fallback only**, used
+while the direct path is unavailable.
+
+- Relays are limited to the two endpoints' own servers. Each client already
   trusts its own server as its grant source of truth, so relayed traffic is not
-  end-to-end encrypted). A third server is never a relay.
-- A co-located server counts as direct.
-- Persisting servers subscribe to what they persist like any other participant.
+  end-to-end encrypted. A third server is never a relay.
+- A co-located server counts as direct (tabs on one machine meet through it).
+- Persisting servers subscribe to what they persist like any other participant;
+  guarded writes keep one deciding peer per document.
 - When several subscribers sit behind one next hop, the op is sent once.
-- Sibling tabs (same server) link **lazily and by cost**: only once the server
-  relays a stream between them and the relay round trip is worth avoiding. In
-  vspark the servers are local and per user, so a sibling hop is ~1 ms and the
-  gate never opens; with a remote server (a public rendezvous) every relayed
-  message pays two internet legs, and siblings link. See
-  [Sibling links](#sibling-links).
+
+What the code does today: tabs of **different** servers link directly (see
+[Direct links (tabs)](#direct-links-tabs)); tabs of the same server meet
+through it. The lazy, cost-gated sibling links this repo had before 4f4fa8b are
+not in the code (see [Not in the code](#not-in-the-code-since-4f4fa8b)).
 
 ### 9. Authenticated participants, whitelist grants
+
+**Decided by the user, 2026-10-04.**
 
 - Every participant authenticates; an unauthenticated connection is refused at
   the handshake.
 - Grants are a whitelist with no deny rules, granular to grantee (down to one
-  tab) × rtype × entity × path prefix × right. Read grants may be field-level;
-  every outgoing message is projected through the recipient's grants at one
-  egress point, and a peer with a partial view never overwrites what it cannot
-  see.
-- Nothing is reachable without a grant, and nothing stands in for one: no
-  collection-declared rights or exempt recipients. Even a server's own tabs get
-  their rights as (permissive) grants.
+  tab) × root node × list of types × right. They are per document: field-level
+  grants were cut (**Decided**, user, home-tree plan phase 2); every outgoing
+  message passes the recipient's grants at one egress point, which lets a
+  document through whole or not at all.
+- Nothing is reachable without a grant, and nothing stands in for one: there
+  are no collection-declared rights or exempt recipients. **Decided by the
+  user, 2026-10-04:** the mesh is project-agnostic, so even a server's own tabs
+  get their rights as (very permissive) grants, not as a blank check.
 - Grants for a direct link are delivered by the brokering server at link setup.
+- Blob grants are derived from the documents that reference the blob
+  (implemented as egress-derived access, see [Blobs](#blobs)).
 - Secrets are a grant pattern (own rtype, write-only, never granted to remote
   peers, encrypted at rest), not a separate channel.
 
@@ -152,101 +204,324 @@ server↔server). Server hops are a **fallback only**.
 ### Packages
 
 **`@fennsorenn/mesh`** — core replicated store (no framework, no IO, no DB):
-- `MeshPeer` (`peer.ts`) — identity, transport registry, subscriptions, grants,
-  authority, acks, undo/redo, rosters/signaling, clock sync.
-- `Collection<T>` (`collection.ts`) — typed id-keyed store with a parent-child
-  hierarchy, channel-tagged writes, read/write API, observe taps.
+- `MeshPeer` (`peer.ts`) — identity, transport registry, subscriptions, grant
+  delivery, deciding and routing, acks, undo/redo, shares, caches, rosters and
+  signaling, clock sync, the version check.
+- `Collection<T>` (`collection.ts`) — typed id-keyed store with parent-child
+  hierarchy (containment index), channel-tagged writes, read + write API,
+  observe taps for durability; `ModelDecl`, `ValidateContext`, `StoreView`.
 - `Replica` (`replica.ts`) — per-path HLC LWW storage, tombstones, ephemeral
-  overlays with a composed-read cache, snapshot + apply.
-- `ChannelRegistry` (`channels.ts`) — named delivery channels; four built in.
-- `GrantStore` + pure projection functions (`grants.ts`) — see [Grants](#grants).
-- Core sync model (`sync.ts`): `HLC`/`compareHLC`, participant ids
-  (`makeClientParticipantId`, `participantServer`), dotted-path addressing
-  (`makeKey`/`parseKey`), `Grant`/`Subscription` and their matchers, clock-offset
-  helpers. `ContainmentIndex` (`containment.ts`), fractional order keys
-  (`fracIndex.ts`: `keyBetween`, `keyAfter`, `keyBefore`, `keysBetween`).
-- Sibling links (`siblings.ts`): `SiblingPairs` (server: which of its tabs
-  should link), `DirectRoutes` (tab: which links carry traffic). See
-  [Sibling links](#sibling-links).
-- Blob transfer (`blobs.ts`): `BlobStore`, content-addressed chunked
-  fetch over `control`. See [Blob transfer](#blob-transfer).
-- Transport SPI (`transport.ts`; optional `PeerLink.info?(): { relayed? }`
-  reports a TURN-relayed path), wire protocol (`wire.ts`), loopback transport
-  for tests (`loopback.ts`; `LoopbackOptions.delayMs` injects one-way latency,
-  `info` fakes `PeerLink.info`).
+  overlays with composed-read cache, snapshot + apply mechanics.
+- `ChannelRegistry` (`channels.ts`) — named delivery channels with declared
+  semantics; four built in.
+- `GrantStore`, subscription overlap and delegation chains (`grants.ts`) — see
+  [Grants](#grants).
+- Built-in document types: `home` (`home.ts`) and `share` (`share.ts`).
+- Blob service (`blobs.ts`) — see [Blobs](#blobs).
+- Core sync model (`sync.ts`): `HLC` / `compareHLC`, participant ids
+  (`makeClientParticipantId`, `isClientParticipant`, `participantServer`),
+  dotted-path addressing (`makeKey` / `parseKey`), `Grant` / `GrantInput` /
+  `GrantOffer` / `Subscription` and their matchers (`grantAllows`,
+  `granteeCandidates`, `grantNarrows`, `subscriptionMatches`, `shareIdFor`),
+  clock-offset helpers, `randomUUID`. `ContainmentIndex` (`containment.ts`).
+  Fractional order keys (`fracIndex.ts`: `keyBetween`, `keyAfter`,
+  `keyBefore`, `keysBetween`, `compareOrderKey`, `compareByOrder`). In vspark
+  these lived in `@vspark/shared/sync`; the package carries them itself,
+  without vspark's legacy envelope bus.
+- Transport SPI (`transport.ts`), wire protocol (`wire.ts`, `MESH_PROTOCOL`),
+  loopback transport for tests (`loopback.ts`), path helpers (`paths.ts`),
+  HLC clock (`clock.ts`).
 
 **`@fennsorenn/mesh-react`** — React hooks (`useSyncExternalStore`), all in
 `packages/mesh-react/src/index.ts`:
-- `MeshProvider`, `useMesh()`, `useCollection(rtype)`.
+- `MeshProvider` (`<MeshProvider peer>`), `useMesh()`, `useCollection(rtype)` —
+  provide the app's peer once, reach any collection by name.
 - `useMeshDoc(collection, id)` — one document (overlay-aware).
-- `useMeshSubtree`, `useMeshChildren`, `useMeshAll`.
+- `useMeshSubtree(collection, rootId)`, `useMeshChildren(collection, parentId)`,
+  `useMeshAll(collection)`.
 - `useMeshValue(collection, id, path)` — `[value, setValue]`.
-- `useMeshSelector(collection, selector, compute, opts?)` — the core helper;
-  serves a referentially stable derived value; `opts.skip(change)` ignores
-  changes the value does not depend on.
-- `useMeshField(collection, id, path, fallback, opts)` — bind one control to one
-  field: draft while editing, throttled `preview` writes (default 33ms), one
-  commit on release; `livePreview: false` keeps the draft local until commit.
-- `useMeshStatus(peer)`, `useCanWrite(peer, collection)`, `useMeshCanWrite(collection)`.
+- `useMeshSelector(collection, selector, compute, opts?)` — the core helper the
+  others are built on; serves a referentially stable derived value.
+  `opts.skip(change)` ignores changes the value does not depend on.
+  `opts.deps` lists the values `compute` captures besides the collection (an
+  id, a kind; strings / numbers / booleans / null); they are part of the cache
+  key, so a selector closing over an argument recomputes when the argument
+  changes. Before `opts.deps` the key was `rtype|selector` only, so a hook
+  under `'**'` kept serving the previously selected argument's value (vspark
+  audit bug #3). A hook whose `compute` captures an argument passes it in
+  `deps`.
+- `useMeshField(collection, id, path, fallback, opts)` — bind one control to
+  one field: draft while editing, throttled `preview` writes (default 33ms,
+  `previewIntervalMs`), one commit on release; `livePreview: false` keeps the
+  draft local until commit.
+- `useMeshStatus(peer)`, `useCanWrite(peer, collection)`,
+  `useMeshCanWrite(collection)` — connection/ack status and reachability of
+  the deciding peer.
 
-**`@fennsorenn/mesh-transports`**:
+**`@fennsorenn/mesh-transports`** — transport implementations, one subpath
+export each (no root export, so `ws` stays out of browser bundles):
 - `WsServerTransport` (`./wsServer`) — server side of the client socket:
-  authenticated hello handshake, participant id `${serverPeerId}#${tabUuid}`.
+  authenticated hello handshake, participant id `${serverPeerId}#${tabUuid}`;
+  see [Client authentication](#client-authentication-ws-transport).
 - `WsBackendTransport` (`./wsClient`) — browser side, auto-reconnect, offline
   write gating; sends the token in each hello and calls `onUnauthorized` on
-  close code 4401.
+  close code 4401; server info frames go to `onInfo`.
 - `WebRtcTransport` (`./webrtc`) — tab↔tab direct links, dialing from the core
-  roster; `info()` reports TURN; see [Direct links](#direct-links-tabs).
-- `browserTransports(opts)` (`./browser`) — a tab's transports in one call:
-  `WsBackendTransport`, plus `WebRtcTransport` when `RTCPeerConnection` exists
-  (`iceServers` from the server's welcome info; `webrtc: false` opts out).
-- Server↔server transports are app-provided (vspark wraps its own WebRTC mesh).
+  roster; see [Direct links (tabs)](#direct-links-tabs).
+- `browserTransports(opts)` (`./browser`) — a tab's transports in one call;
+  see [Direct links (tabs)](#direct-links-tabs).
+- `BinaryPacer` (`./pacing`) — paces binary frames on a data channel's
+  `bufferedAmount`; see [Blobs](#blobs).
+- Server↔server transports are app-provided (vspark wraps its own WebRTC
+  mesh, `ServerMesh`).
 
 ### Core invariants
 
 **One retained channel per collection.** Retained = what the replica stores,
 snapshots serialize, acks guard, durable peers persist. Ephemeral channels are
-transient per-key overlays (never snapshotted, acked or persisted).
+transient per-key overlays (e.g. preview drag frames; never snapshotted, never
+acked, never persisted).
 
-**Subscribing to ephemeral auto-includes retained.** Preview subscribers always
-also get the base state.
+**Subscribing to ephemeral auto-includes retained.** Opting out of model updates
+is never the intent — preview subscribers always also get the base state.
 
 **Channels are delivery semantics, not data layers.** A channel declares
-reliability, HLC stamping, retention and ack requirements. Composing several
-sources into one value happens via app conventions on sub-paths, not channels.
-But the channel a write arrived on *is* the authoritative statement of what the
-write means — see [Committed vs preview](#committed-vs-preview--the-channel-is-the-discriminator).
+transport reliability, HLC stamping, retention, and ack requirements.
+Composition of multiple sources driving one value (e.g. base / clip-override /
+runtime-override) happens via app-level conventions on sub-paths with a shared
+deterministic resolver, not via channels. But the channel a write arrived on
+*is* the authoritative statement of what the write means — see [Committed vs
+preview](#committed-vs-preview--the-channel-is-the-discriminator).
 
-**One authority per document**, gated while reachable, with three-outcome acks:
-- `acked` — applied + persisted by the authority.
-- `corrected` — the authority applied a normalized value; it supersedes everywhere.
-- `rejected` — refused; the current value is included in the nack.
+**One deciding peer per document**, gated while reachable, with three-outcome
+acks (who it is: [Authority](#authority)):
+- `acked` — applied + persisted by the deciding peer.
+- `corrected` — it applied a normalized/clamped value; the corrected value
+  supersedes everywhere.
+- `rejected` — it refused; the current value is included in the nack so no
+  refetch round-trip is needed.
 
-**Rollbacks restore the containment index too** (`Collection.restore`), and a
-guarded write that was cleared against its authority's grants before applying
-is sent to the authority whole even if it moved the document out of the granted
-subtree — the authority's validator gives the verdict.
-
-**Recency-gated revert on ack timeout.** Authority unreachable mid-flight: a write
-is reverted *only if the current value still carries its HLC stamp*. Revert is
-local-only; reconnect reconciliation from the authority is the real repair.
+**Recency-gated revert on ack timeout.** Deciding peer unreachable mid-flight: a
+write is reverted *only if the current value still carries the write's HLC
+stamp* — a read-only check that's safe under concurrent writes. Revert is
+*local-only* (no compensating broadcast); reconciliation from the deciding peer
+is the real repair. A timed-out write is kept for 10 ack timeouts: a late ack
+re-applies it under its original stamp, and a late correction or rejection
+converges on the decider's document (vspark 18dffb28). Brief divergence among
+other peers during an outage is accepted.
 
 ### Authority
 
-Who decides — acks, corrects or refuses — a committed write, in order
-(`MeshPeer.authorityFor`):
-1. the collection's `authority`, if configured (an override);
-2. for a participant (a tab), its own server;
-3. whoever granted this peer a write on the document — a space shared with us is
-   the sharer's to decide;
-4. otherwise this peer.
+Who decides a committed write to a document (acks, corrects or refuses it) is
+the **home of the document's tree** (`MeshPeer.deciderFor`; **Decided**, user,
+phase 3). This replaced `authorityFor`'s four steps: the collection's
+`authority` override, then a tab's own server, then whoever granted this peer
+the write, then this peer. The `authority` field of `CollectionConfig` is gone
+with them. Nothing is configured per peer: the answer follows from where the
+document sits.
 
-A server that holds a write for a document someone else decides applies it,
-passes it on, and carries their ack back to the writer (`forwardAck`). A refused
-write that came through a forwarder is restated by the deciding peer — the
-current document, or its removal, under a fresh stamp — to every subscriber
-(`issueCanonical`). While the deciding peer is unreachable the write is rejected
-(`authority-offline`). Tests: `sharedSpace.test.ts`.
+- **Finding the home** (`MeshPeer.homeOf(rtype, id)`). The peer walks the
+  containment index up from the document. The walk ends at a `home` document,
+  or at a parent this peer doesn't hold but whose declared rtype is `home`. For
+  that second case the peer keeps the rtype each document names for its parent
+  (`parentTypes`, next to the index). An example: a tab's top-level documents
+  name its server's home, which the tab doesn't hold. The walk finds no home at
+  a root that isn't a home, at a parent the peer doesn't hold that isn't a
+  home, at a document the index lacks, or on a cycle. It does not take the hop
+  from a participant to its server that grant coverage takes (`outerParent`,
+  see [Grants](#grants)).
+- **A tab's home** (short-lived, `<server>#<tab>`) is decided by the tab
+  itself, like any other home (since phase 4). Its server holds a cache of it
+  while the tab is linked (see [Presence documents](#presence-documents)).
+- **A subtree cached from another home**, such as a mounted shared scene. The
+  receiving peer places the shared root under its share document in its own
+  index (see [Shares and mounts](#shares-and-mounts)), so the walk stops at the
+  share document and the home is the share's `home` field (**Decided**, user,
+  design point 2). A tab holds its server's share documents and walks the same
+  way. When two homes share the same root, the share held first places it and
+  so names who decides; the other is listed and never placed, and a warning is
+  logged once (*inferred*, phase 5). Whether this peer may make the write at
+  all is still the grant check (`grantorOfWrite`): a write to a read-only cache
+  is `denied`.
+- **No home found** (many test collections hang off nothing), and
+  `canWrite()` without an id: a participant's server, else this peer.
+
+In the two-server case (A authors scene S in its project P, B mounts S, T is
+B's tab, TA is A's tab; tests in `packages/mesh/test/homeDecides.test.ts`):
+
+| peer | walk from a node of S | decider |
+|---|---|---|
+| A | node → S → P → home A (held) | A itself |
+| TA | node → S → P → `home A` (not held, parent rtype `home`) | A |
+| B, T | node → S → share `share:A:S` (held; S placed under it locally) | A, the share's `home` |
+| B / T, a node of B's own | … → project → home B | B |
+| B / T, a document under `home B#t` | → home `B#t` (a tab's home) | the tab `B#t` (on T: itself) |
+
+**Routing is separate from deciding.** The decider is often not a link: a tab
+never links to another server. A write travels hop by hop toward its decider
+(`hopToward` → `nextHop`: the decider if linked, else its server, else this
+peer's upstream), and each hop applies it optimistically. A server on the way
+passes it on and carries the decider's ack back to the writer (`forwardAck`).
+When a refused write came through such a forwarder, the deciding peer restates
+the current document, or its removal, under a fresh stamp to every subscriber
+(`issueCanonical`), so the forwarder and its tabs converge too. A correction
+reaches the forwarder with the ack and goes on to its subscribers.
+
+While no hop reaches the decider:
+
+- A local guarded write is rejected where it is made (`authority-offline`).
+  `Collection.canWrite(id?)` reports this ahead of time (`peer.reachable`), so
+  a shared space is read-only on the other side.
+- A server whose tab made the write refuses it as soon as it arrives
+  (`authority-offline`), with nothing applied. *Inferred; open question Q3 of
+  phase 3.*
+- Any other peer that receives the write applies it without acking it. It got
+  the write as a subscriber, so it never nacks a write the home may still
+  accept.
+
+Tests: `packages/mesh/test/homeDecides.test.ts` (share-based deciders, the
+two-issuer rule), `sharedSpace.test.ts`, `shares.test.ts`.
+
+## Homes and the tree
+
+Phase 1 (design points 1, 4, 5). **Decided** (user, 2026-12-23): every peer has
+a home document matching its peer address, and every document is a child of its
+home or a descendant of it — directly, or through a document its content
+belongs to (in vspark: a project).
+
+**The built-in `home` type** (`packages/mesh/src/home.ts`: `HOME_RTYPE`,
+`HomeDoc`, `HOME_MODEL`, exported from `@fennsorenn/mesh`):
+
+- **Id** = the peer's address (`MeshPeer.id`); that is the "peer id" standard
+  field, so there is no separate `peerId` field (*inferred*).
+- **`kind`**: `'server'` for a peer with no upstream, `'client'` for a
+  participant of a server (id `<server>#<tab>`). Vocabulary chosen to match
+  `makeClientParticipantId` (*inferred*).
+- **`displayName`**: from `MeshPeerConfig.identity.displayName` when given.
+- **Channel** `runtime`: retained and stamped, not acked, never persisted.
+  Parent: none — a home is a tree root.
+- **`validate`**: a home op is accepted only from the peer it names
+  (`id === origin`) and with a known `kind`.
+- The `MeshPeer` constructor opens the collection itself (`collection()` uses
+  `HOME_MODEL` for `rtype === 'home'`) and puts the peer's own home, stamped
+  with `clock.tick()`, before any transport starts. An app that declares
+  `home` in its models gets a constructor error. Accessors: `peer.homeId`
+  (= `peer.id`) and `peer.home()`.
+- **Lifetime and travel.** A server's home reaches no other peer while no grant
+  names the `home` type (in vspark none does). A tab's home (short-lived) travels to its server:
+  the tab grants its server read on its home tree itself (`issueHomeGrant`,
+  grant id `home:<tab id>`, types `home` plus every retained type the tab has
+  opened, issued again as it opens more), and the server caches that tree
+  while the tab is linked (see [Presence documents](#presence-documents)).
+  `HOME_MODEL.validate` (`id === origin`) still holds on the cache, since a
+  relayed op keeps its origin. The tab's home document reaches its server and
+  not the server's other tabs. Tests: `packages/mesh/test/home.test.ts`,
+  `homePresence.test.ts`.
+- "Home" in `peer.ts` / `wire.ts` means only this document; code about a
+  participant's upstream server (`directLinks`, `announceLinks`, `nextHop`,
+  `LinksMsg`) says server or upstream.
+
+**Child types.** An app hangs a type off a home by declaring
+`parent: (d) => ({ rtype: 'home', id: <peer id> })`, and can add its own child
+types the same way (see the [README](../../README.md) quick start). The mesh
+reads the parent's `id` for containment and its rtype to recognise a home it
+doesn't hold (see [Authority](#authority)). A document may name a parent this
+peer doesn't hold; the index allows a dangling parent. Design point 4
+(**decided**, user, for vspark): commands sit in the tree of the peer that
+receives them. vspark's table of where each of its models hangs is in its own
+mesh doc.
+
+A type with no parent sits outside every tree; who decides it falls back as
+under [Authority](#authority) ("no home found").
+
+## Shares and mounts
+
+Phase 5 (design point 2, **Decided**, user, 2026-12-23, unless marked
+*inferred*). Code: `packages/mesh/src/share.ts` and the "shares and mounts"
+block of `peer.ts`; tests `packages/mesh/test/shares.test.ts`,
+`homeDecides.test.ts`, `cacheRule.test.ts`.
+
+```
+Server B (receiving peer)                         Server A (author, home of S)
+home(B)
+ ├─ project L (B's)                               home(A)
+ │   └─ node M  ◄── mount (mountOf → {A, S})       └─ project P
+ │                                                     └─ node S (shared root)
+ │                                                          └─ … content
+ └─ share  "share:A:S"   ◄── cache root (built-in, B's own)
+      home: A, root: node S, grants, link
+      └─ (B's index only) S  ── cached subtree, content untouched (S still names P)
+```
+
+**Share documents** (`SHARE_RTYPE = 'share'`, `ShareDoc`, `SHARE_MODEL`,
+exported with `shareIdFor` and `GrantOffer`):
+
+- **What makes one.** A grant delivered from another server is an offer. A
+  server keeps one share document per (issuing home, shared root): the mesh
+  creates it from grant delivery, updates it as the grants change and removes
+  it when they are withdrawn (`syncShares`). App code issues the grant and
+  reads the share documents; it writes none. Only `yours` grants count whose
+  issuer is the sender, that narrow nothing, and whose grantee is this server
+  or `'*'`. Tabs don't make shares; they read their server's.
+- **Fields.** `id` = `shareIdFor(home, rootId)` = `share:<home>:<rootId>`
+  (deterministic, so a mount can name its share before it exists); `holder`
+  (the receiving server; the share's parent is its home); `home` (the issuer:
+  who decides the cached subtree); `root`; `types` and `rights` (unions of the
+  grants'); `grants` (as delivered, sorted by id); `offer` (the first grant's
+  `offer`); `link` (`'up'` / `'down'`, kept current as the link to `home` comes
+  and goes).
+- **`Grant.offer`** (`sync.ts`, *inferred*): `{ name?, kind? }`, the app's
+  description of what a grant offers. The mesh copies it onto the share
+  document and never interprets it.
+- **Writes.** Committed channel, written by the mesh as one local set off the
+  undo stack. `validate` accepts a share only from its holder. An app model
+  named `share` is a constructor error, as for `home`.
+- **A link drop changes only `link`.** The grants and the share stay, as they
+  do for any delivered grant (see [Caches follow their
+  subscriptions](#caches-follow-their-subscriptions)).
+
+**The local graft.** The shared root still names its author-side parent
+(principle 2), but on the holder it is placed under its share document in the
+containment index (`indexUpsert`, `placeByParent`, and again when a share
+appears or goes). So:
+
+- **Who decides** a write to the cached subtree: `homeOf` / `homeKey` stop at
+  the share document and return its `home` (see [Authority](#authority)).
+- **Coverage through a share** counts only for a grant whose grantee is the
+  share's holder (`descFor` / `sharesBetween`): the holder's own tabs reach
+  the cache under their ordinary grant on the holder's home, and nothing that
+  was shared with a server is shared on (**Decided**, no re-sharing). The rule
+  is written against the holder rather than "this peer" so it holds on a tab
+  as well, where the tab grant names the server (*inferred* in the build). A
+  tab grant lists the `share` type for this.
+- **Two homes, one root.** The share held first places the root; another share
+  of the same root is listed, not placed, and a warning is logged once
+  (*inferred*).
+- **Index entries of other types.** A document with no parent that reuses
+  another type's id doesn't overwrite that type's index entry, and a
+  collection removes only index entries of its own type (`indexRemove(id,
+  rtype)`).
+
+**Mount documents.** A model declares `mountOf(doc) → { home, root } | null`
+(`ModelDecl`). A mount is a document of the mounting server's own home; one
+share may be mounted in several places. (vspark's `scene_node` reads
+`components.remoteRef`: a kind `'scene'` node is a mounted collab scene, a
+`remote_object` node a placed object.)
+
+**Lazy subscription.** On a server, `noteMount` (called from
+`Collection.applyOp`, `forgetLocal` and after rollbacks) counts the mounts of
+its own home per share. A share subscribes only while it is held and at least
+one mount points at it (`reconcileShare`, an internal interest not listed in
+`status()`). The interest opens or closes after the current set commits, so a
+refused set opens nothing. With no mount left the interest ends through the
+usual unsubscribe → `forgetDocs` → `DropMsg` path: the share stays listed and
+its cache goes.
+
+**Deleting a mount** is an ordinary delete of the mounting server's own
+document; undo recreates it, which subscribes again.
+
+**Unsharing** removes the grant, so the share document goes and its cache is
+forgotten (**Decided**, user, phase 4: no local copy is kept).
 
 ## Collection API
 
@@ -255,544 +530,1414 @@ current document, or its removal, under a fresh stamp — to every subscriber
 ```ts
 collection.get(id)          // T | undefined (retained + ephemeral overlay)
 collection.all()            // Map<id, T>
-collection.children(id)     // immediate children (containment index)
-collection.subtree(rootId)  // [root, ...descendants]
+collection.children(id)     // immediate children (from containment index)
+collection.subtree(rootId)  // descendants + flat array [root, ...children]
 ```
 
-The containment index is maintained from the declared `parent(doc) → {rtype, id} | null`.
+The containment index is maintained automatically from the
+`parent?(doc) → {rtype, id} | null` function declared in the model.
+
+An unstored whole-document write (an unstamped `control` / `preview` op, path
+`''`) of an id the replica doesn't hold is placed in the index by the parent it
+carries (`Collection.applyOp`), so subtree subscriptions and grants match it.
+A preview over a stored document keeps the stored document's place. The writer
+places an *addressed* unstored write (`to`) the same way before transmitting it
+(`MeshPeer` local write path), since it isn't applied locally and the egress
+filter needs its place to let it through. Test:
+`packages/mesh/test/ephemeralPlacement.test.ts`.
+
+Placement rules (`placeByParent` and `dropUnstoredPlace` in `peer.ts`):
+
+- **No overwrite.** The index is keyed by bare id across every type. An
+  unstored document is placed only if the index has no entry for its id, or
+  the entry already belongs to its own rtype; an entry of another type with
+  the same id (e.g. the node a stream frame is about) is left alone. The same
+  check guards the provisional placement of an incoming op and the placement
+  of a `tx`'s creates, and a refused create's rollback removes only an entry
+  that create made.
+- **No lasting entry.** In a collection with no retained channel (command and
+  stream types), the entry placed for an unstored document exists only while
+  the op is routed: it is removed after `fanout` (local write), after
+  `transmit` (local addressed write), or once an incoming op has been
+  forwarded, answered as a reply, or applied and relayed — and only if that
+  write created it.
+- A reply to a request carries no parent of its own and is sent after the
+  request's entry has gone, so a grant scoped to a subtree would not carry
+  such a reply; in vspark every grant on a command type covers the whole home.
 
 ### Writes (apply local → fan out → ack lifecycle)
 
 ```ts
-collection.create(doc): WriteHandle
-collection.update(id, partial): WriteHandle      // path merge
-collection.set(id, path, value): WriteHandle     // single cell
-collection.remove(id): WriteHandle               // tombstone + broadcast
-collection.removeTree(id): WriteHandle[]         // cross-type subtree, one undo action
+collection.create(doc: T): WriteHandle       // new id, apply, broadcast
+collection.update(id, partial: Partial<T>): WriteHandle  // path merge
+collection.set(id, path: string, value): WriteHandle     // single cell
+collection.remove(id): WriteHandle           // tombstone + broadcast
+collection.removeTree(id): WriteHandle[]     // id + its cross-type containment subtree, one undo action
 ```
 
-`WriteOpts`: `channel`, `undo: false`, and `to` (addressed delivery — only on
-unstamped channels; a stamped write with `to` throws, because shared state is
-never per-recipient).
+`WriteOpts` (last argument of every write): `channel`, `undo: false` (see
+[Undo / redo](#undo--redo-per-peer)), and `to` — addressed delivery, see
+[Addressing and request/reply](#addressing-and-requestreply). `to` is only
+allowed on unstamped channels: a write with `to` on a stamped channel throws
+(`Collection.writeChannel` → `requireUnstamped`; covered in
+`control.test.ts`), because shared state is never per-recipient.
 
-All writes are subject to authority reachability gating (`canWrite()`), per-leaf
-write-grant checks on receive, and the ack lifecycle.
+All writes are subject to:
+- Reachability gating: if no link leads toward the peer that decides the write
+  (see [Authority](#authority)), a guarded write is rejected synchronously
+  (`authority-offline`); UIs consult `canWrite()`.
+- Write-grant checks, per document: a write needs the right on the whole
+  document (see [Grants](#grants)). A move (a new parent) needs `create` at
+  the new parent, checked by the decider (see [Grants](#grants)).
+- Ack lifecycle: the deciding peer applies, persists, and acks; timeout
+  triggers recency-gated revert. A `batch` is decided whole (see [Writes that
+  travel together](#writes-that-travel-together-tx)).
 
-**`removeTree(id)`** walks the containment index across rtypes and removes every
-document it holds, children first, inside one `batch`. Only document collections
-(retained channel with `ack: 'authority'`) take part. Ids the peer no longer holds
-are skipped, so a persistence tap can call it on a just-removed doc to sweep
-dependents. See [Structural writes](#structural-writes--a-subtree-delete-must-remove-descendants-explicitly).
+**`removeTree(id)`** (`MeshPeer.removeTree`, also on `Collection`) walks the
+peer's containment index from `id` — across rtypes — and removes every document
+it holds, children first, inside one `batch` (one undo action). Only document
+collections take part (retained channel with `ack: 'authority'`);
+runtime-channel state is left to its author. Ids the peer no longer holds are
+skipped, which is what lets a durable peer's persistence tap call it on a doc
+that was just removed to sweep its dependents. The removes travel as one `tx`.
+See [Structural writes](#structural-writes--a-subtree-delete-must-remove-descendants-explicitly).
 
-### Hydration (durable peers)
+### Hydration (durable peers, boot)
 
 ```ts
-collection.put(doc, { v: HLC })                       // LWW vs live replicas
-collection.putTombstone(id, v: HLC, ancestors?: string[])
+collection.put(doc: T, { v: HLC, paths? }): void   // apply with HLC stamp; LWW vs live replicas
+collection.putTombstone(id, v: HLC, ancestors?: string[]): void  // mark deleted
 ```
 
-These apply without broadcasting and never trigger acks. `ancestors` (nearest
-first) is the chain persisted from the remove's `AppliedChange.ancestors`; it
-restores where the deleted entity sat so subtree-scoped grants can still decide
-who may receive the tombstone (see [Tombstone ancestry](#tombstone-ancestry)).
+These apply without broadcasting and never trigger acks (the persistent store
+is already responsible for ordering). `paths` restores per-field stamps
+(`Replica.restorePathStamps`), which a durable peer needs when it stores a
+cached document with its field stamps.
+
+`ancestors` (nearest first) is the chain persisted from the remove's
+`AppliedChange.ancestors`; it restores where the deleted entity sat, so
+subtree-scoped grants can still decide who may receive the tombstone (see
+[Tombstone ancestry](#tombstone-ancestry)). Storing it is the app's job.
 
 ### Observation
 
 ```ts
 collection.observe(selector, callback): Unsubscribe
-//   selector: id | { subtree: id } | '**'
+//   selector: id | { subtree: id } | '**' (all changes)
+//   Change<T> = { op: 'upsert' | 'patch' | 'remove', id, path?, doc?, v?, origin, channel }
+
 collection.onCommitted(callback): Unsubscribe
-//   only remote-origin, retained-channel changes (persist taps)
+//   sugar: only remote-origin, retained-channel changes
+//   (for durable peers' persist taps)
+```
+
+A remove may carry `dropped: true` (the peer stopped holding the document, it
+was not deleted; see [Caches follow their
+subscriptions](#caches-follow-their-subscriptions)), `cached: true` (a remove
+of another home's document: store no lasting tombstone) or, on the taps only,
+`tombstoneCleared: true`.
+
+### Status & authority
+
+```ts
+collection.canWrite(id?): boolean  // false while no link leads toward whoever decides (see Authority)
+peer.status(): MeshStatus          // peers, incompatible, pendingAcks, subscriptions (+ sources), direct
 ```
 
 ### Config
 
 Document types are declared once and handed to every peer:
-`createMeshPeer({ models, channels })`. A `ModelDecl` (`collection.ts`) holds
-what every peer knows about a type: `parent`, `validate`, `channels`,
-`clockFields`. Share the declarations between server and client code so the two
-can't disagree on a parent or a channel list. `peer.collection(rtype, local)`
-opens a declared type; `local` adds what only this peer contributes (a local
-`validate` runs after the declared one, on its result; `authority` override).
-What other participants may do is not collection config: it is grants.
+`createMeshPeer({ models, channels })`. A `ModelDecl`
+(`packages/mesh/src/collection.ts`) holds what every peer knows about a type:
+`parent`, `validate`, `channels`, `clockFields`, and `mountOf` (a mount
+document names the subtree of another home it mounts; see [Shares and
+mounts](#shares-and-mounts)). Declaring them in code shared by every peer means
+the peers can't disagree on a parent or a channel list.
+`peer.collection(rtype, local)` opens a declared type, and `local` adds what
+only this peer contributes. A local `validate` runs after the declared one, on
+its result.
+
+`CollectionConfig` is a type alias of `ModelDecl`: its one peer-local field,
+`beforeTx`, went in phase 5 (see [Hooks and swallowing](#hooks-and-swallowing)).
+Who decides writes is not config: it is the home of the document's tree (see
+[Authority](#authority)). What other participants may do is not collection
+config at all: it is grants (see [Grants](#grants)).
+
+Peer-wide config (`MeshPeerConfig` in `peer.ts`): `identity { peerId,
+displayName? }`, `models`, `channels`, `transports`, `modelsVersion` (see
+[Compatibility check](#compatibility-check-version-message)), `ackTimeoutMs`,
+`subscribeTimeoutMs`, `clockHandshakeTimeoutMs` (see [Clock
+fields](#clock-fields)), `now` (the wall-clock source; it drives both the
+peer-clock sampler and the HLC write stamps, so a test can give a peer a skewed
+clock), `undo { depth, policy }`, `blobStore`, `maxBlobBytes`, `hasher` (see
+[Blobs](#blobs)), and `commitSet` (see [Sending a
+set](#sending-a-set-batch-txscope)).
 
 ## Undo / redo (per peer)
 
-Undo/redo is a **first-class primitive of the peer**, so any client that mutates
-through the mesh gets it, collaboration-safe by construction.
+Undo/redo is a **first-class primitive of the peer** (`MeshPeer`, in
+`packages/mesh/src/peer.ts`), so any client that mutates through the mesh gets
+it for free, collaboration-safe by construction.
 
-- **Logging.** Every committed (retained-channel, non-hydrate) write this peer
-  *authors* pushes `{ rtype, id, op, before, after }` (overlay-free reads around
-  the apply). **Preview writes are never logged**: the commit is the action
-  boundary. Remote-authority writes are logged only once confirmed; a rejected or
-  timed-out write leaves no entry. Depth-capped (default 100).
-- **Opting out.** `WriteOpts.undo: false` keeps a committed write off the stack
-  (e.g. transport controls: otherwise pressing Play makes the next Ctrl+Z
-  un-pause). Sharp edge: the guarded policy compares values, so an opted-out
-  write **guards the doc against its own earlier entries** (skip rather than
-  clobber). Pinned in `undo.test.ts` ("SHARP EDGE …").
-- **Replay.** `undo()` re-emits the inverse as a fresh committed write; `redo()`
-  re-applies the forward direction. Propagation, persistence and convergence fall
-  out of the standard path. A new committed write clears redo.
-- **Per-peer stacks.** Undo only replays *this peer's* own actions.
-- **Grouping (`peer.batch(fn)`).** Every committed write `fn` *issues* forms one
-  group, undone/redone as a unit; nested batches join the outer one.
-  - **Membership is bound at ISSUE time**, not at log time — so issue every write
-    inside the batch and await the acks afterwards.
-  - **A group reaches the stack on its first CONFIRMED write**; replay is
-    all-or-nothing in reverse issue order (parents come back first).
-- **Policy** (`MeshPeerConfig.undo.policy`): `guarded` (default) skips an inverse
-  when a collaborator changed the doc since; `naive` is last-writer-wins.
+- **Logging.** In `localWrite`, every committed (retained-channel, non-hydrate)
+  write this peer *authors* pushes a `{ rtype, id, op, before, after }` entry —
+  `before`/`after` read from the replica (`raw(id)`, overlay-free) around the
+  apply. **Preview/ephemeral writes are never logged**: the commit is the
+  action boundary, so gizmo-drag coalescing is a non-issue. Writes another peer
+  decides are logged only once it confirms (acked / corrected value); a
+  rejected or timed-out optimistic write leaves no entry. Depth-capped
+  (default 100).
+- **Opting out.** `WriteOpts.undo: false` keeps a committed write off the
+  stack. It suppresses the entry only — the write applies, replicates,
+  persists and acks like any other. For changes that are not document edits:
+  **Decided** (in vspark): transport controls (play / pause / stop, and
+  scrub-release) pass `undo: false`, because otherwise pressing Play makes the
+  next Ctrl+Z un-pause rather than undo the user's last edit.
+
+  Sharp edge worth knowing before using it on a doc users also edit: the
+  guarded policy skips an inverse when the doc changed since the entry was
+  logged, and it compares values — so it cannot tell a collaborator's edit
+  from a non-undoable one. An `undo: false` write therefore **guards the doc
+  against its own earlier entries**, and an undo that would otherwise apply is
+  skipped. That is the conservative direction (skip rather than clobber).
+  Pinned by "SHARP EDGE: an opted-out write blocks a later undo of the same
+  doc" in `packages/mesh/test/undo.test.ts`.
+- **Replay.** `peer.undo()` re-emits the inverse as a fresh committed write
+  (`created→remove`, `removed`/`modified`→restore prior doc); `redo()`
+  re-applies the forward direction. Because the inverse is a normal write,
+  propagation, persistence, and LWW convergence all fall out of the standard
+  path — no bespoke protocol. A new committed write clears redo.
+- **Per-peer stacks.** Undo only ever replays *this peer's* own actions.
+- **Grouping (`peer.batch`).** `batch(fn)` groups every committed write `fn`
+  *issues* into one `UndoGroup`, undone and redone as a unit; a write outside a
+  batch is its own group of one, and nested batches join the outer one. The
+  batch's writes also travel as one `tx` per recipient, and an undo or redo of
+  the group goes back the same way (see [Writes that travel
+  together](#writes-that-travel-together-tx)). Two properties matter and are
+  easy to break:
+  - **Membership is bound at ISSUE time, not at log time.** When another peer
+    decides, the entry is only pushed on ack, by which point the batch has
+    long since closed — so `localWrite` captures `this.currentGroup` alongside
+    the pending ack (`undoGroup`). The consequence for callers: **issue every
+    write inside the batch and await the acks afterwards.** Awaiting one
+    write's ack before issuing the next puts them in different actions.
+  - **A group reaches the stack on its first CONFIRMED write** (`pushUndo`),
+    so a batch whose writes are all rejected leaves no action behind, and
+    later confirmations append to the group already placed. Undo is
+    all-or-nothing across the group and replays entries in reverse issue order
+    (children were removed before their parent, so the parent must come back
+    first).
+- **Recorded steps (`peer.recordUndoStep({undo, redo})`, type `UndoStep`).**
+  For an action that is not a document write — e.g. a server-side file copy
+  over a control command — the caller records its own step. It joins the open
+  batch's undo group (or forms its own group outside a batch). Undo runs
+  recorded steps after the group's document inverses, in reverse order; redo
+  runs them in forward order. The guarded policy never checks them.
+  **Decided** (user, 2026-12-17): a custom undo step in mesh rather than
+  tab-authored asset docs. Tests: "recorded steps" in `undo.test.ts`.
+- **Concurrency policy** (`MeshPeerConfig.undo.policy`): `guarded` (default)
+  skips an inverse when the doc's current committed value diverged from what
+  this peer left it at (a collaborator edited it since); `naive` is
+  last-writer-wins.
 - **API:** `undo()`, `redo()`, `canUndo()`, `canRedo()`, `undoStatus()`,
-  `clearUndoHistory()`, `onUndoChange(cb)`.
+  `clearUndoHistory()`, `onUndoChange(cb)`, `recordUndoStep(step)`. Test
+  matrix in `packages/mesh/test/undo.test.ts`.
 
-**Who authors decides who can undo.** A UI write relayed through a server API is
-authored by the server and is undoable by nobody's tab. **Commit granularity is a
-UI decision**: every committed write is one undo step, so controls should preview
-while editing and commit once on release (`useMeshField`).
+**Who authors decides who can undo.** Undo logs on the peer that *authors* the
+committed write, and nowhere else. A UI write that travels over an external API
+is authored by the **server** peer — it lands on the server's stack and on
+nobody's tab stack, so the user cannot undo it.
+
+**Commit granularity is a UI decision, and it is part of the undo model.**
+Every committed write is one undo step, so a control that commits per keystroke
+makes undo useless. `useMeshField` (mesh-react) and `meshField` (mesh-svelte)
+own that split for bound controls: previews on the `preview` channel while
+editing, throttled to 33ms, one commit on release; `set()` for discrete
+controls that have no gesture.
 
 ## Channel mechanics
 
-Four channels are built in (`BUILTIN_CHANNELS`, `channels.ts`):
+A collection's channels come from its declaration (or the local config):
+
+```ts
+const mesh = createMeshPeer({ identity, models, transports });
+const nodes = mesh.collection<Node>('node', {
+  validate?: (doc: unknown, ctx: ValidateContext<Node>) => Node,  // runs after the declared one
+});
+// ModelDecl: { parent?, validate?, channels? (default ['committed', 'preview']), clockFields?, mountOf? }
+```
+
+Four channels are built in (`BUILTIN_CHANNELS` in
+`packages/mesh/src/channels.ts`), so every peer shares them without declaring
+anything:
 
 | channel | transport | stamped | retained | ack | used for |
 |---|---|---|---|---|---|
-| `committed` | reliable | yes | yes | `authority` | document state: persisted, acked, undoable |
+| `committed` | reliable | yes | yes | `authority` | document state: persisted by durable peers, acked, undoable |
 | `preview` | lossy | no | no | — | high-frequency latest-wins data (gestures, sensor streams) |
-| `runtime` | reliable | yes | yes | — | retained state that lives only while its author runs — see [Runtime state](#runtime-state-the-runtime-channel) |
+| `runtime` | reliable | yes | yes | — | retained state that lives only while its author runs (status, runtime overrides, published fields) — see [Runtime state](#runtime-state-the-runtime-channel). Kept like any cached document: a complete snapshot drops what it lacks |
 | `control` | reliable | no | no | — | commands: delivered once, never retained |
 
-`ChannelRegistry.define` accepts app channels. A write targets a channel via
-`set(id, path, value, { channel: 'preview' })`.
+`ChannelRegistry.define` still accepts app channels (`MeshPeerConfig.channels`).
+
+A write targets a channel via `set(id, path, value, { channel: 'preview' })`.
+Writes to the retained channel flow through the deciding peer; ephemeral writes
+always flow (no gating).
 
 ### Unstamped ops are applied once
 
-Unstamped ops carry an `(epoch, seq)` identity (`qe` / `q`): `epoch` per
-`MeshPeer` instance, `seq` counts up. A receiver keeps, per origin, the current
-epoch and a window of seen sequence numbers (`alreadySeen`; window 1024, at most
-4096 origins) and drops duplicates and older epochs — so the same op may arrive
-over more than one path.
+Unstamped ops (`preview`, `control`) carry no HLC, so LWW cannot discard a
+duplicate. Each one carries an `(epoch, seq)` identity instead (`qe` / `q` on
+the envelope): `epoch` is fixed per `MeshPeer` instance, `seq` counts up. A
+receiver keeps, per origin, the current epoch and a window of seen sequence
+numbers (`alreadySeen` in `peer.ts`; window 1024, at most 4096 origins tracked)
+and drops an op it has already applied or one from an older epoch of that
+origin. This is what lets the same op arrive over more than one path.
 
 ### Addressing and request/reply
 
-`WriteOpts.to` addresses an unstamped write to one participant; the author sends
-it to `nextHop(to)` (direct link, then the participant's server, then this
-peer's own server) and resolves `unguarded` (or `rejected: 'unreachable'`).
-Intermediate peers forward without applying.
+`WriteOpts.to` addresses an unstamped write to one participant. The author does
+not apply it; it sends it to `nextHop(to)` and resolves `unguarded` (or
+`rejected: 'unreachable'` when there is no hop). A peer that receives an op
+addressed to someone else forwards it to its own next hop and applies nothing;
+only the addressee applies it.
+
+`nextHop` is the **routing seam**: it picks the first linked candidate of the
+participant itself (a direct link), its server (`participantServer`), then this
+peer's own server when it is a participant (a tab).
+
+On top of addressing:
 
 ```ts
-collection.request(id, data, { to, channel?: 'control', timeoutMs?: 5000, prefer?: 'direct' }): Promise<RequestOutcome>
+collection.request(id, data, { to, channel?: 'control', timeoutMs?: 5000 }): Promise<RequestOutcome>
 collection.reply(change, data): void   // change.request is set on the receiver
 // RequestOutcome: { status: 'replied', data } | 'timeout' | 'unreachable' | { status: 'error', reason }
 ```
 
-Delivery is at most once. `prefer: 'direct'` marks bulk traffic (wire
-`OpEnvelope.pd`; the reply mirrors it) — see [Sibling links](#sibling-links).
-Tests: `control.test.ts`.
+`request` throws on a stamped channel. The receiver sees an applied change with
+`change.request = { mid, from }` and answers with `reply`. A hop that cannot
+forward a request answers `unreachable` on the addressee's behalf; any other
+reply is accepted only from the addressee. Delivery is at most once, so a lost
+request or reply ends in `timeout`. Tests: `packages/mesh/test/control.test.ts`.
 
 ### Subscriptions and grant delivery
 
 ```ts
-const sub = await mesh.subscribe({ entityRtype, entityId, includeDescendants, pathPrefix, channels? });
+const sub = await mesh.subscribe({ types, root?, channels? });
 sub.sources();      // the peers currently serving it
 sub.unsubscribe();
 ```
 
-A subscription names **what**, never **from whom**. The peer serves it from
-every linked peer that granted it read on any of it (`sourcesFor`), plus that
-grantor's own participants over a direct link. The set of sources follows grants
-and links as they change (`reconcileInterest`); the caller keeps one handle
-across reconnects. `subscribe()` resolves when the first source has sent its
-snapshot.
+A subscription names **what**, never **from whom**: documents of `types`, at
+or below `root` if one is given (`Subscription` in `sync.ts`;
+`subscriptionMatches`). Without a root it means every document of those types
+the source lets the subscriber read; the source filters each document at
+egress. The peer serves it from every linked peer that granted it read
+overlapping it (`sourcesFor`), plus that issuer's own participants over a
+direct link, who serve on their server's behalf. It never subscribes to another
+tab of its own server: those meet through the server. The set of sources
+follows grants and links as they change (`reconcileInterest`), and the caller
+keeps one handle throughout, across reconnects. `subscribe()` resolves when the
+first source has sent its snapshot. `subscribe(sub, { signal })` ends the
+interest when the `AbortSignal` aborts, also while it still waits for its first
+source (the handle only exists once the promise resolves): a snapshot that
+arrives later is not applied, and the promise resolves with the ended handle
+(`packages/mesh/test/subscribeSignal.test.ts`).
 
-**Grant delivery:** when a link comes up, and on every change, each peer sends
-the other a `grants` message (`GrantsMsg`) with the grants that concern it:
-grants it issued covering the recipient; to its own participants also the grants
-it *received* covering them, and the grants it issued to others marked
-`delegated` (so a tab can serve them over a direct link). Delivered grants
-outlive a dropped link; the next delivery replaces them.
+A peer learns its sources from **grant delivery**: when a link comes up, and on
+every change, each peer sends the other a `grants` message (`GrantsMsg` in
+`wire.ts`) with the grants that concern it, each with its `issuer` and a `kind`
+(`DeliveredGrant`):
+- `yours`: the grants it issued that cover the recipient (the recipient or its
+  server is the grantee); to its own participants (its tabs) also the grants
+  it *received* that cover them, so a tab knows that what another server
+  shared with its server is readable at that server;
+- `delegated`: to its own participants, the grants it issued to others, so a
+  tab can check and serve those peers on its server's behalf over a direct
+  link;
+- `chain`: to a server, the grants it issued its own tabs that narrow a grant
+  that server issued it (see [delegation chains](#delegation-chains)); to its
+  own participants, every chain grant it received, so a tab can check the
+  peers that write to it directly.
 
-A subscription that reaches a source before a grant covers it is **held**: the
-source answers `sub_wait` and admits it (`sub_ok` + snapshot) when a grant
-appears. Revoking a grant drops what it no longer covers.
+Only `yours` grants count as what others let this peer do (`receivedGrants`:
+sources, write grantors, rosters). A chain grant is accepted only from its
+issuer or from the peer's own server, which forwards it. On a server, the
+`yours` grants another server delivers also make its share documents
+(`syncShares`, see [Shares and mounts](#shares-and-mounts)).
 
-**Grant changes re-project live subscriptions.** When the grants covering a
-subscriber change (`grantsChanged` → `resyncChangedGrants`, compared per
-subscriber by a fingerprint of `grantsFor`), the source re-sends each of its
-admitted subscriptions as `sub_ok` with `resync: true`, *before* delivering the
-new grants. The subscriber applies it and then (`retractOutside`): retracts
-documents in the subscription's scope the resync left out
-(`Collection.retract`: replica + index entry dropped, observers get a `remove`
-with `retracted: true`; no tombstone, no taps), and adopts the source's copy of
-a document whose set of fields differs (fields withdrawn or newly granted).
-Without this, a newly granted document only arrived with its next write and a
-revoked one stayed in the subscriber's replica. Retraction is skipped when the
-subscription has more than one source; its scope is decided before anything is
-retracted (a retracted parent's children still count as in scope). Tests:
-`regrant.test.ts`.
+Delivered grants outlive a dropped link: a space someone shared with us stays
+theirs while they are away. The next delivery replaces them.
 
-`peer.grants.batch(fn)` applies several grant/revoke calls as one change (one
-delivery round, one re-projection). `MeshPeerConfig.delegateGrants: false` stops
-a server from delivering the grants it issued to other participants to its own
-tabs (needed only for tab↔tab direct links; otherwise it tells every tab which
-entities others may see).
+A subscription that reaches a source before the source's grant covers it is
+**held**, not refused: the source answers `sub_wait` and admits it (`sub_ok`
+with the snapshot) when a grant appears. When a subscriber's grants change, the
+source sends a fresh complete snapshot for each subscription they affect, so a
+widened grant delivers what it newly covers (vspark 18dffb28). Revoking a grant
+drops what it no longer covers: the source ends the subscription leg, and the
+subscriber forgets the documents no received grant covers any more (see
+[Caches follow their subscriptions](#caches-follow-their-subscriptions)).
 
 ### Link state
 
-A tab tells its server which participants it gets data from directly (`links`,
-`LinksMsg`). When relaying a **lossy** op, the server skips recipients that reach
-the op's origin directly. Reliable ops are still relayed (dedup/LWW absorbs the
-second copy). `peers` lists only links the tab actually **uses** (a sibling
-link only while preferred), or the server would stop relaying lossy ops the
-tab still needs. Tests: `links.test.ts`.
+A tab tells its own server which participants it gets data from directly: a
+`links` message (`LinksMsg` in `wire.ts`) listing the peers it holds an active
+subscription leg with. The server records it per sender (`directLinks`) and,
+when relaying a **lossy** op, skips recipients that reach the op's origin
+directly — they already have it first-hand. Reliable ops are still relayed, as
+the path that survives a direct link dropping silently; the receiver's dedup
+(or LWW, for a stamped op) absorbs the second copy. Tests:
+`packages/mesh/test/links.test.ts`.
+
+### Compatibility check (version message)
+
+**Decided** (user, 2026-12-23; design point 3): peers upgrade together, and
+compatibility is checked as a mesh concept. It replaced the `caps` capability
+negotiation (`tx`, `evict`) and the model types kept declared only for older
+peers.
+
+How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
+`packages/mesh/test/compat.test.ts`):
+
+- **Wire.** `VersionMsg { t: 'version', protocol: number, models: string }`.
+  `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
+  `6`: phases 1 to 5 bumped it; phase 4 replaced `EvictMsg` with `DropMsg` and
+  added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
+  `Grant.offer`); `models` is `MeshPeerConfig.modelsVersion` (string or
+  number, compared as a string, default `'0'`). The app passes its own models
+  version, declared next to its models.
+- **Link setup.** On a new link each side first sends its version message on
+  the raw link. The link enters `links` — and clock sync, grant delivery,
+  rosters, link state and interests start (`openLink`) — only once the other
+  side's message matches both versions. A version message that arrives before
+  the transport reports the link is kept (`earlyVersion`) and checked then.
+- **Refusal.** A mismatch, or any other message arriving before the version
+  message (an older peer that sends none), leaves the link unused
+  (`refuseLink`): a `console.warn` and an entry in
+  `MeshStatus.incompatible: MeshIncompatible[]` (`{ id, reason: 'protocol' |
+  'models', theirs? }`). The entry goes when the link drops; a reconnect runs
+  the check again. An app can watch `incompatible` for its own server and ask
+  the user to reload (vspark does).
+- **Bumping the models version.** Bump it whenever a change to the
+  declarations (a type, a parent, a channel, a document shape another peer
+  relies on) would be misread by a peer on the previous version. A hash of the
+  declarations was not used because it can't cover parent functions (design
+  point 3). Bump `MESH_PROTOCOL` (`wire.ts`) for a change in the mesh itself
+  (a wire message, a built-in type such as `home`, how ops are indexed or
+  routed), not for an app type.
 
 ### Direct links (tabs)
 
-A tab links over WebRTC (`WebRtcTransport`) to tabs of other servers, and —
-lazily, by cost — to sibling tabs of its own server ([Sibling links](#sibling-links)).
+A tab links over WebRTC to tabs of **other** servers through `WebRtcTransport`
+(`packages/mesh-transports/src/webrtc.ts`, export
+`@fennsorenn/mesh-transports/webrtc`), passed to the tab's peer next to the WS
+transport. Nothing in the app wires a link up: once it is there, the
+subscriptions the tab already holds gain the other tab as a source if its
+server granted ours read. All channels travel it, committed ones included,
+since the deciding peer restates what stands after a refusal.
 
-Once a link is up, the tab's existing subscriptions gain the other tab as a
-source if its server granted ours read.
+**Discovery (rosters).** **Decided (user, 2026-10-04):** discovery is a core
+mesh feature. A server sends each server it shares with (a grant in either
+direction, `sharesWith`) a `roster` message (`RosterMsg {t:'roster', peers}` in
+`wire.ts`) listing its connected participants, and sends its own participants
+the participants it heard about from those servers (`rosterFor`,
+`sendRosters`, `handleRoster`). A tab's `wanted()` is the roster its upstream
+server last sent.
 
-- **Discovery (rosters).** A server sends each server it shares with (a grant in
-  either direction) a `roster` (`RosterMsg`) of its connected participants, and
-  sends its own participants those it heard about. A tab's `wanted()` is the
-  roster its upstream last sent.
-- **Transport SPI hook.** `TransportHandlers.directory: PeerDirectory` — `self`,
-  `wanted()`, `onWanted(cb)`, `signal(to, data)`, `onSignal(cb)`.
-- **Signaling** is a core `signal` message routed by `nextHop`; a hop accepts it
-  only from the participant in `from`, that participant's server, or its upstream.
-- **`WebRtcTransport`**: the smaller id dials; a failed dialer redials while
-  still wanted, after `redialMs` (2s) doubling per failure in a row up to
-  `maxRedialMs` (60s), so a pair whose NATs never connect stops re-signaling
-  every 2 s. Two data channels per link: `mesh` (reliable) and `mesh-lossy`.
-  `iceServers` may be a function, read per connection. `info().relayed` comes
-  from `getStats()` (selected candidate pair has a `relay` candidate on either
-  side), read after connect and every 10 s. Tests: `webrtc.test.ts`,
-  `roster.test.ts`.
-- **Path reporting.** `MeshStatus.subscriptions` lists sources per subscription;
-  `MeshStatus.direct` (on a server) maps participants to their direct sources.
-- A participant forwards nothing it receives; it admits a direct subscriber with
-  the grants its server delegated to it.
+**Transport SPI hook.** `TransportHandlers` carries a `directory:
+PeerDirectory` (`transport.ts`): `self`, `wanted()`, `onWanted(cb)`,
+`signal(to, data)`, `onSignal(cb)`. A dialing transport dials and accepts only
+the peers in `wanted()`, and exchanges link-setup data through `signal`.
 
-#### Sibling links
+**Signaling.** Link setup travels as a core `signal` message
+(`SignalMsg {t:'signal', to, from, data}`), not as an op on a declared model
+(that would need write grants on a signaling rtype across servers — a call
+made in vspark's mesh-store-surface step 4, recorded for review).
+`routeSignal` forwards it by `nextHop`; a hop accepts it only from the
+participant named in `from`, that participant's own server, or (on a tab) its
+upstream.
 
-Code: `siblings.ts` (`SiblingPairs` server side, `DirectRoutes` tab side), wired
-in `peer.ts`; re-checked on a 1 s timer. Tests: `siblings.test.ts`.
+**`WebRtcTransport` behaviour** (current, recorded for review):
 
-- **Trigger.** The server counts messages it relays between two of its own
-  tabs: addressed forwarding either way, and fan-out of an origin's ops to a
-  sibling — unstamped ops only. A pair "streams" at ≥ 8 relayed messages within
-  5 s. A one-off command or a shared collection alone never links anyone (no N²
-  mesh in a lobby).
-- **Cost gate.** A streaming pair is offered (into each other's `roster`) only
-  while `rtt(S,A) + rtt(S,B) ≥ minGainMs`, from the clock-sync RTTs. The roster
-  carries each sibling's leg cost (`RosterMsg.cost`); cross-server peers carry
-  none.
-- **Routing.** A tab prefers a sibling link only while its RTT beats the relay
-  (`upstream RTT + cost`) by a 2 ms margin, and flips only after 3 consecutive
-  samples agree (losing the link flips at once). A slower link stays open but
-  unused; routing never tears links down. `nextHop`, `sourcesFor` and
-  `announceLinks` use a sibling link only while preferred. Cross-server links
-  are always preferred.
-- **Grants.** A tab serves a sibling with its server's grants: besides delegated
-  grants, `grantsFor` includes received grants from its upstream whose grantee
-  is the server itself or `'*'` (otherwise a server-wide grant would not let a
-  tab serve its siblings).
-- **Bulk + TURN.** `prefer: 'direct'` (`request`/`reply`, wire `pd`) takes any
-  direct link whatever its RTT, but never one whose `PeerLink.info().relayed`
-  is true (TURN), so bulk stays off small shared TURN quotas. Game-style
-  traffic may still use a TURN link when it measures faster.
-- **Idle close (tab-side).** The server can't see traffic that went direct, so
-  each tab reports in `LinksMsg.keep` the siblings it exchanged traffic with
-  (any path) within `idleMs`. An offered pair stays while either side keeps it;
-  once nobody keeps it and the server no longer relays a stream for it, it
-  drops out of both rosters and the transports close the link. Being kept
-  alone never offers a pair.
-- **Opt-outs.** Server: `directSiblings: false` keeps every sibling on the
-  relay. Participant: `allowDirect: false` takes no direct links at all
-  (`LinksMsg.noDirect`; the server leaves it out of every roster).
-- **Fallback.** No link (ICE failure, opt-out, gate closed) → traffic takes the
-  relay as before; nothing may depend on a direct link existing.
-- **IP exposure — behaviour change on upgrade.** A direct link reveals each
-  tab's public IP to the other. The feature is on by default, so consumers with
-  remote servers (e.g. rpg_manager) will start linking siblings that stream
-  through them; set `directSiblings: false` (server) or `allowDirect: false`
-  (participant, e.g. a "hide my IP" toggle) to keep the old behaviour.
+- The smaller id dials, the larger only answers.
+- **Redial backoff.** A dialer whose link fails while the peer is still wanted
+  dials again after `redialMs` (default 2000), doubling the wait for each
+  failure in a row, capped at `maxRedialMs` (default 60 000); the count resets
+  when a link comes up. So a pair whose networks never connect stops
+  re-signaling through the servers every 2 s. Ported from this repo's dev in
+  4f4fa8b. vspark caps it at 10 s (**decided**, user, 2026-12-24), which is
+  why the cap is an option. Test: "never waits longer than maxRedialMs" in
+  `packages/mesh-transports/test/webrtc.test.ts`.
+- Two data channels per link: `mesh` (reliable, ordered) and `mesh-lossy`
+  (unordered, no retransmits) for `sendLossy`, so a preview frame never waits
+  behind a lost one. Binary frames are paced (`BinaryPacer`, see
+  [Blobs](#blobs)).
+- `iceServers` may be an array or a function, read per connection, so a new
+  link always gets current (short-lived TURN) credentials; links already up
+  keep theirs. ICE arriving before the remote description is buffered.
+- ICE servers come from the tab's own server: `WsServerTransport` sends what
+  its `welcome()` option returns in the welcome, and `push(info)` sends
+  `{ t: 'info', ... }` frames to every authenticated tab later;
+  `WsBackendTransport` hands both to `onInfo`. Where the server gets them is
+  the app's business (vspark fetches STUN/TURN from its rendezvous).
 
-Config (`MeshPeerConfig`): `directSiblings?: boolean | { minGainMs?: number
-(10); idleMs?: number (120 000) }` (default on; the server reads it for the
-gate, tabs for `idleMs`); `allowDirect?: boolean` (default true). Wire (all
-optional, additive): `RosterMsg.cost`, `LinksMsg.keep`, `LinksMsg.noDirect`,
-`OpEnvelope.pd`. Internal constants (stream threshold, hysteresis) live at the
-top of `siblings.ts`.
+**`browserTransports(opts)`** (`packages/mesh-transports/src/browser.ts`,
+export `@fennsorenn/mesh-transports/browser`): a tab's transports in one call.
+It returns a `WsBackendTransport` built from `opts` (the `WsBackendTransport`
+options), whose `onInfo` keeps the latest `iceServers` from the server (and
+still calls the caller's `onInfo`), plus a `WebRtcTransport` reading those ICE
+servers when `RTCPeerConnection` exists (`opts.webrtc.RTCPeerConnection`, else
+`globalThis`). `webrtc: false` gives the server socket only; an object passes
+`WebRtcTransportOptions` (its own `iceServers`, `redialMs`, `maxRedialMs`
+override the defaults). Whether a direct link ever forms is still the mesh's
+call (rosters). Ported from this repo's dev in 4f4fa8b; vspark builds the same
+pair by hand.
+
+**Path reporting.** `MeshStatus.subscriptions` lists each subscription with the
+peers serving it (its path); `MeshStatus.direct` (on a server) maps each of its
+participants to whom it gets data from first-hand (from `links` messages).
+
+- A participant (a tab) is an endpoint: it forwards nothing it receives, so a
+  direct subscriber gets from it only what it authored.
+- It admits a direct subscriber with the grants its server delegated to it,
+  and a revoke at the server reaches it as the next delivery.
+- **Asymmetry:** with a space shared one way, the author's tabs serve the
+  mounting server's tabs directly, but not the other way round — the mounting
+  server granted the author nothing. Previews from a mounting tab reach the
+  author's tabs through the two servers. Rosters are symmetric, so both tabs
+  still link; only the mounting side's tab uses the link as a source.
+
+Tests: `packages/mesh-transports/test/webrtc.test.ts` (fake
+`RTCPeerConnection`), `packages/mesh/test/roster.test.ts`.
 
 ### Snapshot & apply
 
-On subscription admission the subscriber receives a snapshot of the retained
-channel (entries + per-field HLC stamps + tombstones), then live ops. Applying a
-remote op checks the origin's write grants, translates clock fields, and runs
-`validate`. Snapshot and later ops are projected through the subscriber's read
-grants on the way out.
+On subscription with a matching grant, the subscriber receives:
+1. Snapshot of the retained channel's current state (all entries + their
+   per-field HLC stamps).
+2. A watermark (HLC timestamp) bounding the snapshot's consistency.
+3. Live ops after the watermark.
+
+Applying a remote op checks the origin's write grants ([Grants](#grants)),
+translates declared clock fields, and runs the collection's `validate` before
+touching the replica. The snapshot and every later op pass the subscriber's
+read grants on the way out, document by document.
+
+What the receiver does with what the snapshot lacks, and with its own
+tombstones there, depends on whether the sender answers for that part
+completely: see the next section.
+
+### Caches follow their subscriptions
+
+**Decided** (user, 2026-12-23; phase 4, from the review notes' "everywhere else
+the replica is a cache"):
+
+1. A peer holds a document if it is the document's home or a subscription
+   covers it.
+2. A snapshot from the home, or from a cache whose subscription to the home is
+   current, is complete for its scope. What it lacks is dropped locally, with
+   no delete record, except this peer's own pending writes. A snapshot over a
+   direct link (tab to tab) is never complete. (*Inferred* in the build:
+   except for the sending tab's own home, which that tab is the home of.)
+3. Unsubscribing, or losing a grant, drops what nothing else covers.
+4. A cache keeps no lasting delete records for documents of other homes.
+5. `persists` is "this peer is the home, or the document is in a persisted
+   cache" (see principle 2 above).
+6. A cache of a short-lived home (a tab's) goes when the link to that tab
+   drops (see [Presence documents](#presence-documents)).
+
+*History:* this replaced vspark's "Resubscribe drops runtime documents"
+(**Decided**, user, 2026-12-22, audit round 2), where a tab dropped *runtime*
+documents a resubscribe snapshot lacked under seven conditions, and committed
+documents were only ever upserted and tombstoned. The rule now covers every
+retained channel, committed included. The goal of that decision still holds
+and is met by rule 2: after a server restart an open tab keeps no stale
+runtime state, because the restarted server is the home of that state and its
+snapshot is complete.
+
+How it is built (`packages/mesh/src/peer.ts`, the "caches" block, and
+`wire.ts`; tests `packages/mesh/test/cacheRule.test.ts`,
+`homePresence.test.ts`):
+
+**Wire.** `SubOkMsg.complete: SnapshotScope[]`, with `SnapshotScope { home,
+root }`: the parts of the snapshot the sender answers for completely, where
+every document it holds is in `docs`. `root: null` means the whole tree of
+`home`. `SubOkMsg.tombstones` lists only documents outside every complete
+scope: inside one, a document's absence says enough. `DropMsg { t: 'drop',
+docs: {rtype, id}[] }` tells a subscriber that the sender stopped holding those
+documents (they are not deleted). It replaced `EvictMsg`.
+
+**Sender side** (`completeScopes`). Every peer lists its own home
+(`{ home: this.id, root: null }`). On a server that scope also covers its
+participants' homes, which it caches while they are linked. A server also
+lists `{ home: H, root: R }` for each subscription of its own rooted at `R`
+whose leg to `R`'s home `H` is active (a mounted subtree). While that leg is
+not active (the author is offline), the server vouches for nothing there, and
+its tabs keep what they hold. A tab lists only its own home: it relays
+nothing, so it never vouches for the caches it holds.
+
+**Receiver side** (`handleSubOk`). `acceptedScopes` takes a whole-home scope
+only from that home itself, and a rooted scope from whoever sends it. A held
+document is *inside* a scope when it sits at or below the scope's root (also
+by its tombstone ancestry), or, for a whole-home scope, when its home
+(`homeKey`) is that home or a participant of it. Then, in order:
+
+1. Tombstones this peer holds inside a complete scope (and the leg's
+   subscription) are forgotten (`forgetDocs`): the snapshot answers for those
+   documents.
+2. The snapshot's documents apply (clocks localized, `validate` with
+   `decides: false`, upsert, then field patches). Where a held copy inside a
+   complete scope is stamped newer than the snapshot's (the sender restarted
+   with its clock behind), its stamps are forgotten (`Replica.forgetStamps`)
+   so the snapshot's copy applies; a server first sends its own subscribers a
+   `DropMsg` for that document, so their newer copies don't block the relayed
+   one.
+3. Tombstones outside the complete scopes apply as before.
+4. Held documents inside a complete scope that the snapshot lacks are
+   forgotten.
+
+A document is **kept** whatever the snapshot says when:
+
+- this peer is its home (`isKept`, via `homeKey`);
+- a write of ours to it awaits its decider's ack: our own (`pendingAcks`) or
+  one this server forwarded for a tab (`forwardedAcks`);
+- it changed here after the leg's `sub` went out (`OutSub.touched`): every
+  change applied here (local write, op, drop) is noted on each leg that is not
+  active yet (`noteTouched`), and the set clears when the leg becomes active.
+  This covers relayed ops in flight and an op that arrived over a direct link
+  before the server's older snapshot.
+
+There is no runtime exception (since phase 6). A home's complete snapshot
+governs everything under that home, runtime documents included. Runtime state
+a server writes about another home's documents is in its own tree (see
+[Runtime patches in the writer's
+tree](#runtime-patches-in-the-writers-tree)), so the first rule keeps it.
+Under the home of one of the server's own tabs the tab decides, and the
+server's cache of its home takes the tab's snapshot as it is.
+
+A write that places a document provisionally (`placeByParent`: a create not
+applied yet, an unstored command) leaves a removed document's recorded place
+(`tombChains`, `tombHomes`) alone; applying the write clears it. Otherwise a
+write that loses to a tombstone (a hydrate `put` older than the delete record)
+would take the tombstone out of its scope, and a complete snapshot could no
+longer reset it. A write that does clear them and is then rolled back (a
+refused set, a reverted pending write) puts them back: `SetEntry` and
+`PendingAck` record the tombstone's prior chain and home, and `restoreEntry` /
+`revertPending` restore them and place or un-place the index entry again.
+
+**Finding the home for these decisions** (`homeKey`). It walks like `homeOf`
+and stops at a share document, returning its `home`. For a removed document,
+the home recorded at the removal (`tombHomes`) or found from its tombstone
+ancestry; when no ancestor in the chain is held, the top of the chain is taken
+as the home (*inferred*, phase 5: needed for hydrated tombstones).
+
+**One local drop** (`forgetDocs`, private). Each document (or bare tombstone)
+is forgotten, children before parents: `Collection.forgetLocal` →
+`Replica.forget` removes the document, its stamps, overlays, parked patches and
+its tombstone, and the index and tombstone-chain entries go. It writes no
+tombstone and sends nothing toward the home. Observers get a `remove` with
+`dropped: true`, `origin` = the peer that caused it, no `v`. The persistence
+taps run too, so a durable peer deletes its stored copy. When only a tombstone
+was held, observers see nothing and the taps get `{ op: 'remove',
+tombstoneCleared: true }` (documented on `Collection.onCommitted`). Before
+forgetting, a server sends each subscriber that its subscription served and
+that may read the document a `DropMsg` (`announceDrops`); a tab sends none.
+Undo history is left alone.
+
+**Receiving a drop** (`handleDrop`). Accepted only from a peer this peer has a
+subscription leg to. Each listed document that a leg to that peer selects is
+forgotten, and relayed on by the same path, unless this peer keeps it (own
+home, pending write) or an active leg to the document's home itself still
+serves it. A document already gone still has its tombstone cleared.
+
+**Unsubscribe** (`forgetUncovered`). When an interest ends, what it selected
+is forgotten unless this peer keeps it or another interest selects it and a
+received read grant covers it. It forgets exactly what the subscription
+selected; it doesn't expand to subtrees (*inferred*).
+
+**Grant loss** (`handleGrants` → `forgetUnreadable`). On a grant delivery over
+a live link, the documents that were readable through that peer's old grants
+and that no received read grant covers any more are forgotten (keeping own
+home and pending writes). This runs before the share documents are brought in
+line (`syncShares`), so tabs get the `DropMsg` while the share document still
+places the cache. Narrowing counts: what the narrower grant no longer covers
+goes. *Inferred:* a link drop is not a grant loss: the delivered grants and
+the caches they cover stay until the next delivery or snapshot, so a persisted
+cache survives its author's restart. The short-lived home is the exception
+(rule 6).
+
+**Delete records only for this peer's home** (rule 4). A remove change of a
+document whose home is another peer carries `AppliedChange.cached: true`. Its
+in-memory tombstone stays, so LWW is right against ops still in flight, but it
+is not lasting: a restart forgets it, a complete snapshot for its scope clears
+it, and so does a drop. A durable peer's persistence tap stores a tombstone
+only for a change without `cached`.
+
+vspark's per-collection assessment of what an open tab sees after its server
+restarts (spawns, runtime overrides, data fields, statuses, routes, plugins)
+is in its own mesh doc.
+
+### Runtime patches in the writer's tree
+
+Phase 6. **Decided** (user, 2026-12-23): runtime documents a peer writes about
+another home's documents live in the writer's own tree, as a local patch merged
+at render time (principle 2: diverging views are local copies or local patch
+documents). The writer decides and keeps them; the author restarting does not
+touch them.
+
+The mesh itself is unchanged by this (no wire change, `MESH_PROTOCOL` 6): it is
+a modelling pattern, and the home rule does the rest. How vspark builds it
+(*inferred*, the spec's choices, refinable):
+
+- **Parent.** A patch hangs off the writer's home document: it carries the
+  writer's peer id in a field, and its model's parent checks that field first.
+  Not the mount document (one share can be mounted several times) and not the
+  share document (its children resolve to the author's home in `homeKey`).
+- **Target by field.** Mounted content keeps the author's ids, so a patch names
+  its target in a field. Readers merge every patch on a target whatever mount
+  shows it.
+- **Ids** never collide with the author's own document for the same target
+  (vspark prefixes the writer: `~<writer>:<scope>:<field>`).
+- **Kept** by the home rule (`isKept`, `homeKey === this.id`), with no
+  exception. The writer's tabs read them through their ordinary grant on the
+  writer's home.
+- **Cleanup** is the app's: when the target leaves the writer's replica (the
+  author deletes it, or the cache is dropped), `onCommitted` reports
+  `op: 'remove'` (`dropped: true` for a forget) and the app ends its patches of
+  that target. When the writer restarts, its runtime documents are gone, and
+  its peers forget them from its complete snapshot.
+- **Visibility.** Only the writer and its tabs hold the patches; the author,
+  its tabs and other mounters don't (open question Q1 in the plan).
+
+A runtime write into another home's tree is still routed (pinned by
+`homeDecides.test.ts`, "runtime writes beside a set"), but it is a cached
+document like any other and the home's snapshot decides it. Tests:
+`packages/mesh/test/cacheRule.test.ts` ("runtime state in the writer's own tree
+survives the author's restart", "runtime state this server wrote into the home
+gives way to its snapshot").
 
 ### Validation: one check, on the composed document
 
-`validate(doc, { origin, prev })` always receives the **whole document a
-committed write would leave behind** (`MeshPeer.composeCandidate`), whatever the
-write's shape, so a check can't be bypassed by editing one field. It runs on
-every peer for local writes, incoming ops and snapshot documents. Previews aren't
-checked.
+`validate(doc, ctx)` always receives the **whole document a committed write
+would leave behind**, whatever shape the write had: a create, a whole-document
+upsert, a merge-patch or a single-path `set`. The peer composes the patch onto
+its current copy first (`MeshPeer.composeCandidate`), so a check can't be
+bypassed by editing one field. It runs on every peer, for local writes (fail
+fast), incoming ops and snapshot documents. Previews aren't checked. The
+context (`ValidateContext`: `origin`, `prev`, `decides`, `store`,
+`afterCommit`) is described under [Validate in a
+set](#validate-in-a-set-store-decides-aftercommit).
 
-- Throwing rejects (on the authority this nacks the author, who rolls back).
-- Returning a different document corrects (issued with a fresh stamp; the
-  `corrected` ack carries the whole document).
-- A patch to a document not held yet isn't checked: the replica parks it.
+- Throwing rejects. On the deciding peer this nacks the author, who rolls back.
+- Returning a different document corrects. A corrected write is applied as an
+  upsert of the corrected document; on the deciding peer it is issued with a
+  fresh stamp as its own write, and the `corrected` ack carries the whole
+  document, which the author applies in place of its write.
+- A patch to a document this peer doesn't hold yet isn't checked: the replica
+  parks it until the document arrives.
 
 ### Clock fields
 
-`clockFields` lists top-level wall-clock timestamps (ms) a writer sets on its own
-clock. Each peer translates them onto its own clock as data arrives, using the
-measured offset to the **sending** peer (`toLocalTime(senderId, t)`): ops,
-snapshot docs, and documents carried by acks. Translation is per hop; local
-writes keep the writer's frame.
+A declaration's `clockFields` lists top-level wall-clock timestamps (ms) that a
+writer sets on its own clock (e.g. `startEpoch`). Each peer translates them onto
+its own clock as data arrives, using the measured offset to the peer that
+**sent** it (`toLocalTime(senderId, t)`): ops, snapshot documents, and the
+documents carried by correction and rejection acks. Translation is per hop, so
+data on a link is always on its sender's clock, and a relay forwards it already
+translated. Local writes keep the writer's frame. A browser tab translates too:
+it reads `startEpoch` against its own `Date.now()`, whatever the clock of the
+machine its server runs on.
 
-## Blob transfer
+**Connect handshake.** A new link subscribes only after its first clock sample
+has landed (`ClockState.ready` in `peer.ts`; `sourcesFor` skips links that are
+not ready), or after `clockHandshakeTimeoutMs` (default 1000 ms) for a peer
+that never answers pings. So the clock fields in the first snapshot over a link
+are translated with a measured offset, not a 0 fallback. After that, a document
+already delivered is not translated again when the offset estimate moves.
+Re-translating documents when a link's offset estimate jumps is a possible
+later follow-up, not built.
 
-Code: `blobs.ts` (`BlobStore`, `BlobError`, `sha256Hex`). Tests:
-`blobs.test.ts` (tabs relayed through their server; routing is covered by
-`siblings.test.ts`).
+### Presence documents
 
-```ts
-const store = new BlobStore(peer, { rtype?: '_blob', maxBytes?: 64 MiB, chunkBytes?: 32 KiB,
-                                    inFlight?: 8, timeoutMs?: 10_000, cache?: BlobCache });
-await store.put(bytes)                         // → sha256 hex; kept and served from now on
-await store.get(hash) / store.has(hash)        // local only, no network
-await store.fetch(hash, { from, onProgress?, signal? })
-store.close()
-// BlobCache: { get(hash), put(hash, bytes) } (sync or async); in memory when absent
-// BlobError.code: 'missing' | 'too-large' | 'corrupt' | 'unreachable' | 'timeout' | 'aborted'
-```
+**Decided** (user, design point 5): presence is a document in the tree of the
+page's own home. There is no presence mechanism of its own: per-participant
+state that lasts only while its writer is connected is a cache of a
+short-lived home (rule 6 of [Caches follow their
+subscriptions](#caches-follow-their-subscriptions)). Tests:
+`packages/mesh/test/homePresence.test.ts`.
 
-- **Content-addressed.** Blobs are keyed by sha256 (hex). The assembled bytes
-  are verified against the hash before anything accepts them, so fetching from
-  any participant is safe. `sha256Hex` uses WebCrypto when present and a plain
-  implementation otherwise (pages on plain-http LANs have no `crypto.subtle`).
-- **Receiver pulls.** One `meta` request (size, chunk size), then `chunk`
-  requests, `inFlight` at a time — that is the backpressure; nothing is pushed.
-  A chunk that times out is asked once more before the fetch fails.
-- **Plain mesh traffic.** Each request is a `Collection.request` on `control`
-  in the `rtype` collection with `prefer: 'direct'` (bulk routing: a direct
-  link unless TURN-relayed, else the servers in between — see
-  [Sibling links](#sibling-links), [Addressing](#addressing-and-requestreply)).
-  Chunks are base64 in the JSON wire (about +33 %); a binary lane is a possible
-  refinement.
-- **Fetch semantics.** Returns local bytes if present; concurrent fetches of
-  one hash share one transfer; fetched blobs are kept and served onward.
-  `maxBytes` is enforced on put, serve and fetch.
-- **Grants.** The app grants its participants rights on the blob `rtype` like
-  any addressed control traffic — e.g. a server grant to itself (grantee = the
-  server id) covering its tabs; the test's server also opens the `_blob`
-  collection on `control`.
+- **The tab decides it.** A document under a tab's home (`<server>#<tab>`) is
+  decided by the tab (see [Authority](#authority)), which applies it locally.
+- **The server caches it.** Each tab grants its server read on its home tree
+  (`issueHomeGrant`, see [Homes and the tree](#homes-and-the-tree)). For each
+  linked tab with such a grant the server keeps an internal interest rooted at
+  that tab's home (`tabHomes`, `syncTabHome`), in the grant's types that the
+  server has open. That interest has no handle and is not listed in
+  `status().subscriptions` (*inferred*). The tab's writes fan out to it, and
+  the server relays them to its own subscribers under its grants, so a sibling
+  tab sees them through the server. *Inferred:* the tab's home grant is not
+  passed on to the server's other tabs, and the server's own subscriptions add
+  no legs to tabs because of it; it serves only the tab-home interest.
+- **The cache goes with the link.** When a link to a participant drops
+  (`onPeerDisconnected` → `forgetShortLivedHome`), its server ends the
+  tab-home interest and forgets that tab's whole home tree, with no tombstone,
+  and tells its subscribers in a `DropMsg`. Any other peer holding it (a
+  direct-link tab) forgets what no active subscription to someone else still
+  serves, and waits for that peer's `DropMsg` for the rest (*inferred*).
+- **Server restart.** The new server subscribes to each tab's home when the tab
+  links again, and the tab's snapshot (complete for its own home) brings the
+  presence back. Nothing republishes, and no clock move is needed, since the
+  server holds no lasting tombstone for it.
+
+*History:* until phase 4 a model declared `presence: true`
+(`ModelDecl.presence`); the deciding server removed a writer's presence
+documents with a real, tombstoned remove when its link dropped, and the writer
+published them again after each reconnect. All of it is deleted. vspark's user
+is `viewer_presence`.
 
 ## Grants
 
-Principle 9's whitelist (`grants.ts`, wired in `peer.ts`). Tests: `grants.test.ts`.
+Implements principle 9's whitelist (`packages/mesh/src/grants.ts`, wired in
+`peer.ts`). Tests: `packages/mesh/test/grants.test.ts` (core),
+`rootRule.test.ts`, `links.test.ts` (delegation chains). Plan: vspark
+`mesh-home-tree.md` phase 2.
 
-**Shape.** A `Grant` gives one `grantee` rights (`read`/`update`/`create`/
-`delete`) on `entityRtype × entityId` (optionally `includeDescendants` through
-the containment index) `× pathPrefix`. Access is the union of every grant naming
-the participant, its server (`participantServer`) or `'*'`
-(`granteeCandidates`). API: `peer.grants.grant(g) → gid`, `revoke(gid)`,
-`list()`, `observe(cb)`.
+**Shape.** A `Grant` (`sync.ts`) is `{ id, issuer, grantee, root, types,
+rights, narrows?, offer? }`: `grantee` may do `rights` (`read` / `update` /
+`create` / `delete`) on documents of `types` at or below the node `root`. The
+root may be any node of the tree, a [home](#homes-and-the-tree) included;
+`types` is an explicit list, the root's own type included when the root is to
+be covered. There is no "any id" and no "any type": grants are explicit
+whitelists (**Decided**, user, plan design points). `id` is unique per issuer;
+issuing a grant with an id already issued replaces it, so callers that others
+refer to (a `narrows`, a stored share) pass deterministic ids. A participant's
+access is the union of every grant that names it or its server
+(`granteeCandidates`: itself, for a tab its server, and `'*'`). A `'*'`
+grantee is a grant to everyone (vspark's object share "Everyone connected"
+stores one). It reaches every participant directly, not through delegation
+chains. *Inferred* (open question for the user): phase 2 keeps it as it was;
+whether it stays, or becomes per-contact grants, is not decided. There are no
+deny rules.
 
-**Reads are projected at one egress point.** Every message goes through
-`MeshPeer.transmit` → `egress`: `readScope` (`all` / `none` / readable path
-prefixes), `projectValue`, `projectOp`. Ops, snapshots and ack values all pass
-through it; nacks too. Field-level read grants depend on nothing bypassing
-`transmit`.
+API: `peer.grants.grant(input) → id` (`GrantInput`: the grant without
+`issuer`, id optional), `revoke(id)` (re-checks admitted subscriptions and
+drops those no grant overlaps any more), `list()`, `observe(cb)`. Grants reach
+the participants they concern by [grant
+delivery](#subscriptions-and-grant-delivery).
 
-**Writes go to whoever granted them** (`grantorOfWrite`), whole; whether each
-leaf is allowed is the grantor's check. A write no grant allows fails fast with
-`rejected: 'denied'`.
+```ts
+server.grants.grant({
+  grantee: 'srv',                       // the server: covers its tabs (srv#…)
+  root: { rtype: 'home', id: 'srv' },   // any node; here the server's home
+  types: ['note'],                      // explicit list
+  rights: { read: true, update: true, create: true, delete: true },
+});
+```
 
-**Subscription admission** when any read grant *overlaps* it
-(`grantOverlapsSubscription`); delivery is the union of allowed paths.
+**The root rule** (**Decided**, user, phase 2): `read` and `update` cover the
+root itself and everything below it; `create` covers children of the root and
+anything below it; `delete` covers everything below the root and never the
+root itself. There is no flag for it (`grantAllows` in `sync.ts`). So a grant
+on a shared scene lets the mounting peer edit everything in it and create and
+delete inside it, but not delete the scene. The root match compares ids: a
+document of another type that reuses its node's id counts as at the node, so
+it can be read and updated but not deleted under a grant rooted at that node.
 
-**Writes are checked per leaf** (`admitOp`). A source's ops (grantor of a read
-grant we hold, or one of its participants — `isSourceFor`) are accepted as
-already projected. Anything else must pass the origin's write grants: remove →
-`delete`; upsert of an unknown id → `create`; patch → `update` on its path
-(merge-patch: every leaf). An upsert of an existing doc without whole-doc
-`update` is applied as a merge-patch of the writable leaves.
+**A participant's home sits under its server's home.** For coverage only, a
+containment walk that reaches a participant address (`<server>#<tab>`) the
+index does not hold, or holds as a root, goes on at the server's address
+(`ContainmentIndex.outerParent`, set by `MeshPeer`). So a grant rooted at a
+server's home covers documents hanging off its tabs' homes. *Inferred* (spec
+for phase 2, open question): a pure function of the address, so every peer
+applies it the same way. The walk that finds who decides a write (`homeOf`)
+doesn't take this hop: it ends at the tab's home.
+
+**Per document.** There are no field-level grants (**Decided**, user, phase 2:
+cut; restricted fields move into a child document of a more restrictive type).
+Every message a peer sends goes through `MeshPeer.transmit` → `egress`, which
+passes a document whole or not at all (`readable`: a read right on the
+document). Ops, the docs and tombstones of subscription snapshots (`sub_ok`)
+and ack values all pass through it; a `tx` goes out with the ops the recipient
+may read. A nack's `value` is kept only for a recipient that may read the
+document, so a rejected writer does not learn a value it cannot read. A reply
+to a request sits in no tree: it passes egress toward its addressee (to it, its
+server, or the sender's own server) without a grant. A guarded write on its way
+to its decider passes whole (vspark 18dffb28).
+
+**Writes go to whoever granted them.** A write may go, whole, to a peer that
+granted us a write on the document (`grantorOfWrite`): a tab's write to its
+server, a mounting server's write to the author. Whether the write is allowed
+is the grantor's check. A write no grant allows fails fast with
+`rejected: 'denied'` and never leaves the peer.
+
+**Subscription admission.** A subscription is admitted when any read grant
+*overlaps* it (`grantOverlapsSubscription`: the types intersect, and the roots
+are nested either way), not only when one covers it. A subscription rooted at a
+document the peer doesn't hold yet can't be placed, so a read grant on its
+types admits it; egress decides per document as always. What it receives is
+what its grants let it read, document by document. One that no grant covers
+yet is held until one does.
+
+**Admission of writes.** `admitOp` accepts what a **source** sends: the issuer
+of a read grant we hold on the document, or one of its own participants
+(`isSourceFor`). Anything else must pass the origin's grants on the whole
+document: a remove needs `delete`; an upsert of an unknown id needs `create`;
+any other write (an upsert of an existing document, a patch, a merge-patch)
+needs `update`. A new document is placed provisionally by the parent it
+declares before admission, which is what makes `create` cover "children of the
+root and below". A write that gives a document a new parent also needs
+`create` at the new parent, as for a new child, so a grantee can't move a
+document out of its root, nor the root itself (vspark 18dffb28). A refused
+guarded write is nacked with `reason: 'denied'`. Replies to requests are
+handled before admission: they never touch the replica, and the requester
+accepts only its addressee's answer.
+
+<a id="delegation-chains"></a>
+**Delegation chains** (**Decided**, user, design point 7). A grant to a server
+covers its participants, but what each of them may do at the issuer goes
+through the grants the server issued them under it. A grant names the grant it
+narrows (`narrows`). A server delivers to the issuer of a grant it holds the
+grants it issued its own tabs under that grant (`chain`), over their link; the
+issuer checks each chain (`applyChains` in `grants.ts`, from `grantsFor`): a
+chain grant counts for a participant when its issuer is the participant's
+server, its grantee covers the participant, the grant it names is one this
+peer applies for the participant, and it is at or inside that grant in root,
+types and rights (`grantNarrows`). The grant to the server is then replaced,
+for that participant, by the valid chain grants naming it; invalid ones are
+ignored. Trust comes from the connection: there are no signatures. There is no
+re-sharing (**Decided**, user, design point 7): a chain grant to a participant
+of another server is ignored, and coverage through a share document counts
+only for a grant to the share's holder (see [Shares and
+mounts](#shares-and-mounts)). A peer's own tabs receive the chain grants it
+received, so a tab checks a direct writer the same way.
+
+So that a grant to a server still covers its tabs without app code doing
+anything, a server keeps, for each grant another server issued it, a grant of
+the same scope to its own tabs that narrows it: id `via:<issuer>:<grant id>`,
+grantee the server itself (`narrowForTabs` in `peer.ts`). It is revoked when
+the grant it narrows goes. What these grants are for is the issuer's chain
+check: the author checks a tab's write into the shared subtree through them.
+What the server's tabs may *read* of the cache there they reach under their
+ordinary grant on the server's home, through the share document (*inferred*,
+design point 2, confirmed while building phase 5). *Inferred* (spec for phase
+2): when app code issues its own grant naming a received grant in `narrows`,
+the server decides for its tabs itself and keeps no `via:` grant for that
+grant.
+
+**Where grants come from** is app code. A server typically grants its own id
+(which covers its tabs) grants rooted at its home, per type list, and grants
+another server a subtree it shares (with `offer: { name, kind }` for the
+receiving server's share document). vspark's bindings are listed in its own
+mesh doc.
 
 <a id="tombstone-ancestry"></a>
-**Tombstone ancestry.** The peer keeps each removed id's ancestor chain
-(`tombChains`, `isDescendantOrWas`); `AppliedChange.ancestors` carries it to
-observers so durable peers can persist it and rehydrate via
-`putTombstone(id, v, ancestors)`. Snapshot tombstones are filtered by
-subscription scope with it, then by egress. Tombstones without a chain reach
-only rtype-wide grants.
+**Tombstone ancestry.** Whether a rooted grant covers a deleted document
+depends on where it sat, which the containment index forgets on removal. The
+peer keeps each removed id's chain (`tombChains`, consulted by
+`isDescendantOrWas`, also for a document placed under a parent removed in the
+same set), `AppliedChange.ancestors` carries it to observers, a durable peer
+persists it with the tombstone and rehydrates it via `putTombstone(id, v,
+ancestors)`. Snapshot tombstones are filtered by subscription scope with it,
+then by egress. A tombstone with a partial chain (one written before its
+ancestors were all parented) matches only grants rooted at or below an id the
+chain holds; with no type-wide grants left, a tombstone without a chain reaches
+nobody (*inferred*). Only documents of this peer's own home get a
+lasting tombstone (see [Caches follow their
+subscriptions](#caches-follow-their-subscriptions)), so ancestry matters for
+the tombstones a peer sends of its own home's documents.
+
+Blob access is not a stored grant: it is derived from the documents that
+reference the blob, at egress — see [Blobs](#blobs).
+
+## Blobs
+
+Code: `packages/mesh/src/blobs.ts` (`BlobService`), wired into `MeshPeer`
+(`peer.ts`) and the wire (`wire.ts`). This is vspark's blob transfer (taken in
+4f4fa8b; this repo's own earlier `BlobStore` transfer is not in the code), with
+caller cancellation ported from this repo's dev.
+
+Content-addressed bytes on the mesh links. A document references bytes with a
+**`BlobRef`** value anywhere in its body: `{ $blob: <sha256 lowercase hex>,
+mime, size }` (`isBlobRef`, `collectBlobRefs`).
+
+```ts
+peer.blobs.put(bytes, mime, { ttlMs })             // async: hashes → BlobRef (small blobs)
+peer.blobs.putHashed(hash, bytes, mime, { ttlMs })  // sync: caller already hashed (e.g. node:crypto)
+peer.blobs.putStream(source, mime, { ttlMs, onProgress }) // large: reads `source` in ranges, hashes as it goes
+peer.blobs.ensure(ref | hash, { onProgress, signal }): Promise<BlobStat> // stream into the local store
+peer.blobs.fetch(ref | hash): Promise<StoredBlob>   // whole bytes, ≤ 256 MB (MAX_INLINE_BLOB_BYTES)
+peer.blobs.stat(hash): BlobStat | undefined         // local only
+peer.blobs.read(hash, offset, length): Promise<Uint8Array> // a range of a local blob
+```
+
+`blobSource(Blob)` / `bytesSource(Uint8Array)` build a `BlobSource`.
+
+**`ensure` options** (`EnsureOptions`): `onProgress(received, size)` is called
+as bytes arrive (not when the blob is already held). `signal` (an
+`AbortSignal`) stops waiting: the returned promise rejects with a `cancelled`
+`BlobError`. The transfer itself stops (a `blob_cancel` goes to the source)
+only once every caller waiting for the same blob has cancelled; a caller
+without a signal never does, nor does serving the blob on to another peer.
+Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
+
+**Access — derived at egress.** **Decided (user, 2026-12-07).** In
+`MeshPeer.transmit`, after the egress filter, a non-lossy message whose content
+references a blob grants the recipient fetch access to it (`noteEgress`):
+- a document on a **retained** channel: for as long as the recipient can still
+  read that document, or is the document's write grantor (writes go to it
+  whole);
+- an **unretained** (`control`) message: for 10 minutes
+  (`UNRETAINED_ACCESS_MS`).
+
+**Routing.** Sources are noted at ingress (`noteIngress`, on `op` and
+`sub_ok`): a peer fetches a hash from the peers that sent it a reference, most
+recent first, then from its upstream. A peer asked for a blob it doesn't hold
+fetches it in its own name and serves it from its cache (**pull-through**), so
+bytes only pass the two endpoints' servers (principle 8). The hash is verified
+before caching. Idle timeout per source 15 s (`BLOB_IDLE_TIMEOUT_MS`), then the
+next source. Pull-through fetches a blob fully before serving it (not
+progressive).
+
+**Hashing.** Incremental SHA-256 (`createSha256`, `@noble/hashes`, a dependency
+of `@fennsorenn/mesh`), updated chunk by chunk; injectable via
+`MeshPeerConfig.hasher` (a Node host may pass `node:crypto`).
+
+**Stores.** `BlobStore` is ranged: `stat` / `read(offset, len)` / `put` (small)
+/ `writer(size, mime)` → `BlobWriter` (`write` / `commit` / `abort`). Bytes are
+written as they arrive, never preallocated. `LruStore` is the exported base
+(TTL per entry, default 10 min `DEFAULT_BLOB_TTL_MS`, LRU cap, `dropped()`
+hook). Pluggable via `MeshPeerConfig.blobStore`.
+- `MemoryBlobStore` — default, 256 MB cap.
+- `BlobObjectStore` — holds `Blob` / `File` objects (the browser keeps big
+  Blobs on disk itself); `putBlob`, `blobOf`.
+- A disk-backed store is the host's (vspark's backend has one).
+
+**Limits.** `MAX_BLOB_BYTES` 4 GiB, configurable (`MeshPeerConfig.maxBlobBytes`).
+A store without room throws `too_large` from `writer()`; that fetch does not
+retry other sources.
+
+**Decided (user, 2026-12-13)** (vspark `plans/project-export-import.md`): a
+ranged / streaming `BlobStore`, a disk store on the server, browser blobs as
+`Blob` / `File` objects (not OPFS), incremental hashing via `@noble/hashes`
+(Node may use `node:crypto`), windowed flow control, a 4 GB configurable cap
+with a free-space check before receiving.
+
+**Wire.** JSON `blob_get {rid, hash, offset, window}` / `blob_more {rid, upTo}`
+/ `blob_cancel {rid}` / `blob_err {rid, reason}` plus binary frames
+`[u32 BE header length][JSON header {t:'blob_chunk', rid, i, n, size, mime}][payload]`
+(`encodeFrame` / `decodeFrame`), 32 KB chunks (`BLOB_CHUNK_BYTES`, under the
+WebRTC 64 KB message limit).
+
+**Flow control.** The receiver grants a window of chunks (`BLOB_WINDOW_CHUNKS`
+= 64, 2 MB) and re-grants credit with `blob_more` after half a window is
+written, so the sender never queues the whole blob. `offset` lets a fetch
+resume from where it stopped. A `blob_get` without `window` gets every chunk at
+once.
+
+**Transport SPI.** `PeerLink.sendBinary?(frame)` and
+`TransportHandlers.binary?(peerId, frame)` (`transport.ts`). Implemented in the
+loopback transport, `WsServerTransport` / `WsBackendTransport` (ws binary
+frames, `binaryType = 'arraybuffer'`) and `WebRtcTransport` (paced by
+`BinaryPacer` on `bufferedAmount`, `packages/mesh-transports/src/pacing.ts`,
+export `@fennsorenn/mesh-transports/pacing`). Binary frames are not ordered
+relative to JSON messages (the pacer may hold them); the blob protocol doesn't
+depend on that ordering.
+
+Tests: `packages/mesh/test/blobs.test.ts` (incl. streaming, flow control,
+compat, cancellation), `packages/mesh-transports/test/{ws,webrtc,pacing}.test.ts`.
 
 ## Client authentication (WS transport)
 
-- **Handshake** (`mesh-transports`): the client sends
-  `{ t: 'hello', participantId, token }`; the server answers `{ t: 'welcome' }`
-  or closes with **4401**. No mesh message is handled before the welcome.
-  The server's `authenticate` callback is app-provided.
-- One socket per participant: a hello for a connected id replaces the older
-  socket (closed with 4409, which does not reconnect). Mint a fresh participant
-  id per page load — never persist it in sessionStorage (duplicated tabs would
-  share it).
-- Credentials, enrollment and token storage are app concerns.
+Every tab authenticates before it joins its server's mesh (principle 9).
+
+- **Handshake** (`mesh-transports`): the tab sends
+  `{ t: 'hello', participantId, token }`; the server answers
+  `{ t: 'welcome', ...welcome() }` or closes with code **4401**
+  (`UNAUTHENTICATED`). No mesh message is handled before the welcome, and the
+  client announces the server as a peer only after it. `WsServerTransport`'s
+  `authenticate` option is required: there is no unauthenticated mode.
+- **One socket per participant.** A hello for a connected id replaces the
+  older socket, closed with **4409** (`REPLACED`), and a client closed that way
+  does not reconnect. **Decided (user, 2026-10-04, in vspark):** the
+  participant id (`${serverPeerId}#${tabUuid}`) is new on every page load and
+  never stored. It used to live in sessionStorage to survive reloads, but
+  browsers copy sessionStorage into a duplicated tab, and two tabs under one id
+  shared one server link (the newer tab got the older one's acks, so the older
+  one's writes reverted).
+- **Credentials**, enrollment and token storage are app concerns.
+  `WsBackendTransport` reads the token fresh on every connect (`token()`), and
+  a refused hello calls `onUnauthorized`, which the next connect waits for
+  (typically: enroll again and store the new token). vspark's credentials and
+  pairing codes are described in its own mesh doc.
+- Servers authenticate to each other through whatever server↔server transport
+  the app provides.
 
 ## Committed vs preview — the channel is the discriminator
+
+Every user-visible edit exists in two forms and they ride two different
+channels. Getting the split right is what makes gestures smooth *and* keeps a
+cold page load from animating.
 
 | | `committed` | `preview` |
 |---|---|---|
 | transport / stamping | reliable, HLC-stamped | lossy, unstamped |
 | replica | retained: stored, snapshotted, tombstoned | per-key **overlay** composed over the retained doc |
-| authority | guarded — ack / correct / nack | ungated |
-| durability | persisted by durable `onCommitted` taps | never |
-| undo | one entry on the authoring peer | never |
+| deciding peer | guarded — ack / correct / nack | ungated, always flows |
+| durability | persisted by durable peers' `onCommitted` taps | never persisted |
+| undo | one entry on the authoring peer | never logged |
 | meaning | model state | an in-flight gesture |
 
-**Do not re-derive intent from the payload.** A change handed to `observe()`
-carries `op` and `channel`; an `op === 'ephemeral'` change from another peer
-*is* an in-flight gesture (route it into smoothing), a retained op is model
-state. Consequences:
+**The channel is the discriminator — do not re-derive intent from the
+payload.** `Replica.get()` composes overlays over the retained doc, and the
+change handed to `observe()` carries its `op` and `channel`. So an
+`op === 'ephemeral'` change from another peer *is* an in-flight gesture by
+construction, and an app that smooths remote gestures routes exactly those into
+its tween, while a retained op is model state and is shown straight from the
+replica. Two things fall out of that for free:
 
-- **A cold load cannot animate** — snapshots carry retained channels only.
-- **Overlays are cleared by the committed write itself** (`Replica.upsert` drops
-  the doc's overlays): committing ends a gesture.
-- Smooth remote gestures by playing back from a short buffer of preview samples
-  rather than restarting a tween per sample; mid-gesture, the committed value
-  retargets the running playback (the last preview may never have landed).
+- **A cold page load cannot animate.** Snapshots only carry retained channels
+  (`Replica` / `peer.ts` skip collections with no retained channel on both the
+  send and apply side), so nothing arriving at mount can be mistaken for a
+  gesture.
+- **Mid-gesture, a committed value can retarget a running tween** rather than
+  snap (vspark does this), because the preview channel is lossy and the last
+  preview frame may never have landed.
+
+**Overlays are cleared by the committed write itself.** A retained upsert
+deletes the doc's overlay map (`Replica.upsert` → `overlays.delete(id)`), so a
+gesture needs no explicit "clear preview" message: committing ends it.
 
 ### One overlay per field
 
-An ephemeral write with an **empty path is a ROOT overlay**: the composed read
-returns that value *instead of* the retained doc. So write previews one overlay
-per field:
+An ephemeral write with an **empty path is a ROOT overlay**:
+`Replica.ephemeral` clears every per-path overlay for that id and the composed
+read then returns the root value *instead of* the retained doc — not merged
+with it. So a pathless preview of `{x: 400}` composes to a doc that is only
+`{x: 400}`, losing the `id` and everything else with it.
+
+Therefore: **write previews one overlay per field**:
 
 ```ts
 for (const [field, value] of Object.entries(patch))
   col.set(id, field, value, { channel: 'preview' });
 ```
 
-The root form is only right for pure-stream collections where each frame
-replaces the last.
+The root form is only correct when the whole document really is the unit being
+previewed (a pure-stream collection, where each frame replaces the last).
+
+## Writes that travel together (`tx`)
+
+**Decided** (user, 2026-12-22; vspark audit P#1, option 3): multi-document
+writes made inside one `peer.batch()` travel as ONE wire message, a `tx` is
+checked and applied all or nothing, and the deciding peer sees the whole set
+before applying or relaying anything. *(Originally peers that didn't support
+`tx` got single ops; that fallback went with the `caps` negotiation when the
+version check replaced it.)*
+
+**Decided** (user, phase 3, accepted as direction): a batch goes to its home as
+one message and is decided whole by it; a batch across two homes is refused
+when it is written. Before phase 3, all or nothing held only per deciding peer.
+
+How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
+`packages/mesh/test/tx.test.ts` and `homeDecides.test.ts`):
+
+- **Wire.** `TxMsg { t: 'tx', ops: OpEnvelope[] }`. Each op keeps its own
+  `ack`, so every write still has its own `WriteHandle` and outcome; app code
+  calls `batch` / `removeTree` as before. A tx's guarded writes have one home,
+  which decides the set whole and gives every op the same verdict.
+- **No capability gate.** Every linked peer is sent `tx` messages; a link is
+  only used once both sides run the same protocol and models version (see
+  [Compatibility check](#compatibility-check-version-message)).
+- **What a set is** (`OpenSet` in `peer.ts`). A set is what one `batch` issues
+  (also `removeTree`, an undo or a redo), one incoming `tx`, or a single
+  committed write, which is a set of one. Only guarded writes take part in the
+  decision: a retained channel with `ack: 'authority'`, and not hydration.
+  *Inferred:* runtime-channel writes, hydration and unstamped ops (previews,
+  commands) in a batch are routed op by op and go out as they are issued. A
+  refusal of the set neither refuses them nor rolls them back. Their
+  `afterCommit` callbacks run at once.
+
+### Sending a set (`batch`, `txScope`)
+
+- **Holding the ops.** `batch` opens a set inside a tx scope (nested batches
+  join the outer one). Writes still apply locally as they are issued. The
+  stamped ops they send are held per recipient (`deliver`) and go out when the
+  scope closes: as one `tx` when a recipient gets several, as single ops
+  otherwise. Unstamped ops go out at once. Only what `fn` issues synchronously
+  is held: a write after an `await` inside the batch is a set of its own.
+  Egress filters each op of a `tx` as it would filter it alone and drops the
+  ops the recipient may not see.
+- **One home.** The set's first guarded write fixes its decider (`deciderFor`,
+  see [Authority](#authority)). A later write whose decider differs refuses
+  the set at once (`cross-home`):
+  - every write of the set applied so far is rolled back here, newest first
+    (`restoreState`, observers notified);
+  - its pending acks are dropped;
+  - what it queued in `txOut` is taken back out, so nothing stamped of it is
+    sent;
+  - every handle of it settles `rejected` with that reason.
+
+  Later writes in the same set are rejected at once and not applied. Unstamped
+  ops of the set that were already sent can't be recalled.
+- **Any refusal refuses the set.** *Inferred* (the spec named only
+  `cross-home` and tap failures): the same roll-back follows any refusal of
+  one of the set's guarded writes on this peer. That covers a `validate`
+  throw, `denied`, `authority-offline`, and a tap throw where this peer
+  decides.
+- **Where this peer decides** (a server's own documents, an external API
+  write):
+  1. `MeshPeerConfig.commitSet(apply)` wraps the whole set, and the taps
+     (persistence) run as each write applies. A host runs `apply` inside a
+     store transaction (savepoints, since sets nest).
+  2. A tap that throws refuses the set. The throw out of `apply` rolls back
+     the host's store transaction, and `batch` catches it.
+  3. When the set closes, the handles settle together (`acked` /
+     `corrected`) and the undo entries are logged.
+  4. Then the `afterCommit` callbacks run.
+- **Where another home decides** (a tab's writes, a mounted subtree):
+  1. The writes are applied optimistically, with one pending ack per op.
+  2. The set goes out toward the home as one `tx`.
+  3. The home acks or refuses every op of it with one verdict.
+- **`fn` throws.** What it issued before the throw is committed as a set, then
+  the error is rethrown.
+- **Writes issued while a set commits.**
+  - Writes a tap issues while a set this peer decides is committing join that
+    set (e.g. a persistence tap's `removeTree` of a removed document's
+    dependents). They are rolled back with the set and settle with it.
+  - On a peer that doesn't decide the set, a tap's writes are sets of their
+    own (*inferred*).
+  - Writes from an `afterCommit` callback are a set of their own: the set that
+    queued the callback is already in.
+
+### Receiving a set (`handleTx` → `applySet` → `applyTx`)
+
+Only a set of stamped, retained-channel, unaddressed ops is taken as a `tx`;
+anything else in one is handled op by op. A stamped op that arrives alone
+takes the same path as a set of one (`handleOp` → `applySet`). Then:
+
+1. *Who decides.* This is worked out before anything is applied, because a
+   remove's place in the index is gone afterwards. Creates are placed in the
+   containment index by the parent they declare, so who decides them and the
+   subtree grants can see where they sit. The guarded ops must share one
+   decider, else the whole set is refused (`cross-home`). *Inferred:* the
+   guarded ops here are the ones that carry an ack.
+2. *Check.* For every op in order, the peer runs:
+   - admission (grants, `admitOp`);
+   - clock fields;
+   - `validate` on the document the **earlier ops of the set** leave behind.
+     A field edit of a document the same set creates is checked on the
+     composed document. `ctx.store` shows the set's earlier ops, and
+     `ctx.decides` is true only where this peer decides.
+3. *Not ours to decide.* The set is passed on toward its decider
+   (`hopToward`).
+   - If this peer is the writer's own server and no link leads toward the
+     decider, it refuses the whole set (`authority-offline`) with nothing
+     applied. *Inferred; open question Q3* (see [Authority](#authority)).
+   - Otherwise every op is applied optimistically and its taps run. A tap
+     failure is logged: a peer that doesn't decide can't nack. The acks are
+     forwarded, and what is passed on goes out as a `tx` again.
+4. *Ours to decide.* The set commits inside `commitSet`: each op is applied
+   and its taps run.
+   - If a tap of a guarded op (or `commitSet` itself) throws, every applied op
+     is restored in reverse order and the whole set is refused with that
+     reason.
+   - On success every op is acked (`acked` / `corrected`) and the set is
+     relayed.
+
+A refusal at any step (a denied op, a `validate` or tap throw, `cross-home`,
+`authority-offline`) nacks every op of the set with one reason. Where a
+forwarder may already hold the set, the deciding peer restates what stands for
+each document (`issueCanonical`). Observers are notified once the whole set is
+in (`notifyLater`). The `afterCommit` callbacks run after the set has gone out
+and observers have been notified.
+
+### Validate in a set: store, decides, afterCommit
+
+`ValidateContext` (`collection.ts`) is `{ origin, prev, decides, store,
+afterCommit }`.
+
+- **`store`** (`StoreView { get(rtype, id), descendants(rootId, rtype?) }`) is
+  the store as the write finds it. A check that looks up another document reads
+  it here, for example whether a child's parent exists.
+  - On a local write it is the replica. The earlier writes of a local set are
+    already applied there.
+  - In an incoming set, `get` returns the set's staged documents over the
+    replica (undefined for a document the set removes). `descendants` reads
+    the containment index, which includes the set's creates (placed
+    provisionally) and leaves out its removes.
+  - `get` returns the committed document, not the one with previews composed
+    over it (*inferred*).
+  - `MeshPeer.store()` gives code outside `validate` the same view of the
+    replica.
+
+  Nothing of an incoming set is stored while it is checked. So a check that
+  read only the replica (or the host's database) would refuse a set that
+  creates a parent and its children together, the way the undo of a subtree
+  delete does.
+- **`decides`** is true where this peer decides the write. Checks that only the
+  home makes test it. Corrections every peer applies don't. Snapshot documents
+  are validated with `decides: false` (*inferred*).
+- **`afterCommit(fn)`** runs `fn` once the write has committed on this peer
+  (for a set: once all of it is in). It is dropped when the write or its set is
+  refused, or when the write loses last-write-wins.
+  - It also runs on a peer that doesn't decide the write, where "commit" means
+    the local apply and its taps.
+  - A hydration write runs it right after the apply.
+  - `MeshPeer.afterCommit(fn)` does the same for code outside `validate`, such
+    as a persistence tap: it queues `fn` on the set being committed, or runs
+    it at once outside a set.
+
+**Decided** (user, phase 3): `validate` only checks and corrects, and side
+effects go after commit. (vspark keeps one rewrite, localizing a file path,
+until documents reference blobs by hash.)
+
+### Hooks and swallowing
+
+Removed in phase 5: `CollectionConfig.beforeTx`, `TxOp`, `TxVerdict` and its
+`swallow`, with all the plumbing that acked swallowed writes. Their last user
+(in vspark) turned a delete of a mounted root into a local unlink. A mount is
+now a document of the mounting peer's own home, so removing it is an ordinary
+delete this peer decides, and the share's subscription ends when no mount
+points at it (see [Shares and mounts](#shares-and-mounts)).
+
+### Current behaviour worth knowing (descriptive, not decided)
+
+- A correction is the deciding peer's own, newer write. A correction in the
+  middle of a set wins over the later ops of the set on the same document — as
+  it does when the ops arrive one by one.
+- A `tx` refused by a peer that doesn't decide it (a check fails there) is
+  dropped whole there.
+- On a refusal a forwarder may already have applied the creates of the set.
+  The deciding peer places every create of a refused set in the containment
+  index (not only those checked before the failing op), so the restated
+  removal reaches every subtree subscriber.
+- A set refused for `cross-home` can come from app actions that touch two homes
+  in one batch (e.g. a multi-edit across a mounted subtree and an own one).
+  Such an action is refused whole. Whether it should split into one batch per
+  home is open (question Q2 of phase 3).
+
+<a id="evicting-a-subtree-meshpeerevict"></a>
+## Dropping a subtree (formerly `MeshPeer.evict`)
+
+`MeshPeer.evict`, `Replica.evict`, `AppliedChange.evicted` and `EvictMsg` were
+removed in phase 4. A peer stops holding a subtree when nothing covers it any
+more: an unsubscribe, a lost grant, a complete snapshot that lacks it, a
+`DropMsg` from its source, or the link to its short-lived home dropping. All of
+these go through one private primitive, `forgetDocs`, described under [Caches
+follow their subscriptions](#caches-follow-their-subscriptions). Observers and
+taps see a `remove` with `dropped: true`.
+
+Neither of the old eviction's two known limits has a test of its own under the
+cache rule: a write from the home already on its way when the subscription
+ended, and a tab not linked at the moment of the drop. *Inferred* from the
+code: a tab that is disconnected while its server forgets a cache, and that
+reconnects while that cache's author is offline (or after the server stopped
+caching it), gets no complete scope for those documents from its server and
+keeps its copy until a later snapshot or drop covers it.
 
 ## Structural writes — a subtree delete must remove descendants explicitly
 
-Deleting a document with children is **not** one write: use `removeTree(id)`,
-which removes each contained document (each with its own tombstone) before its
-parent, as one undo action:
+**Decided** (user, 2026-12-24): subtree deletes stay with the application,
+since the mesh does no persistence. The mesh offers `removeTree`; what to
+delete, and how storage deletes unloaded parts, is the app's call (see also
+[plans/lazy-types.md](../plans/lazy-types.md), point 8).
+
+Deleting a document that has children is **not** one write.
+`col.removeTree(id)` (see [Collection
+API](#writes-apply-local--fan-out--ack-lifecycle)) removes every document in
+the cross-type containment subtree, each before its own parent, as one undo
+action:
 
 ```ts
 const outcomes = await Promise.all(col.removeTree(id).map((h) => h.ack));
 ```
 
-Durable servers should call `peer.removeTree(c.id)` from their persist tap on
-every committed remove, before deleting the row, so deletes from any source sweep
-dependents through their collections. Leaving children to an SQL cascade *looks*
-correct but gives only the root a tombstone and an undo entry. "Delete but keep
-children": reparent the children, then remove, in one batch.
+A durable server can follow the same rule: calling `peer.removeTree(c.id)` from
+its persistence tap on every committed remove, before deleting the row, sweeps
+dependents through their collections (each with a tombstone), whichever peer
+made the delete. A tab's subtree delete reaches its server as one `tx`.
+
+Leaving the children to an SQL foreign-key cascade **looks** correct — the rows
+do disappear — but only the root gets a `col.remove`, so only the root gets a
+tombstone and only the root gets an undo entry. Undo would then restore a
+parent whose children are gone from the database for good, and gone from every
+other peer's replica with no tombstone to explain it. The same holds for the
+"delete but keep children" variant: reparent the children, then remove the
+doc, all in one batch so the reparents don't unwind separately.
+
+Ordering matters in both directions: depth-first preorder puts a parent ahead
+of its descendants, so *reversing* it gives the bottom-up removal order, and
+undo — which replays a group in reverse — restores parents first.
 
 ## Data shapes
 
-```ts
-const nodes = mesh.collection<Node>('node', {
-  parent: (doc) => (doc.parentId ? { rtype: 'node', id: doc.parentId } : null),
-  channels: ['committed', 'preview'],
-}); // normally declared once in `models`
+### Document collection
 
-nodes.create({ name, ... });
+```ts
+const models = {
+  node: {
+    parent: (d) => (d.parentId ? { rtype: 'node', id: d.parentId } : { rtype: 'home', id: 'srv' }),
+    channels: ['committed', 'preview'],
+  },
+};
+const nodes = mesh.collection<Node>('node'); // declared once in `models`
+
+nodes.create({ id, name });
 nodes.update(id, { name: 'new' });
 nodes.remove(id);
 nodes.observe('**', (change) => console.log(change));
+
+// React hooks
+const node = useMeshDoc(nodes, id);
+const tree = useMeshSubtree(nodes, rootId);
+const [pos, setPos] = useMeshValue(nodes, id, 'transform.position');
 ```
 
-Pure stream collection: `channels: ['preview']` (no retention); write
-`set(key, '', frame, { channel: 'preview' })`.
+### Stream collection
+
+A collection with only an ephemeral channel keeps nothing: `channels:
+['preview']`; write `set(key, '', frame, { channel: 'preview' })` and observe
+the changes.
+
+## Registering a type
+
+**Failures that don't announce themselves:**
+
+- An rtype registered on only ONE peer: the receiving side drops the op and
+  sends no ack, so the write reverts after the ack timeout with nothing logged.
+  The models version exists to catch this between versions (see
+  [Compatibility check](#compatibility-check-version-message)).
+- A collection a client opens but never subscribes to stays empty: the panel
+  renders nothing, not an error.
+- A type with no parent sits outside every tree: no grant rooted at a home
+  covers it (*inferred* from the root rule), and who decides it falls back
+  (see [Authority](#authority)).
+  Declare a `parent` for every type — the entity it describes, else the
+  document its content belongs to, else the home of the peer it belongs to.
+
+**Bump the models version** when adding a type, or changing a parent, channel
+or document shape another peer relies on.
+
+**Gate it** with a test asserting the collection exists after init, a
+committed write reaches storage, and the containment parent is what you
+intended. Those three catch every wiring break above; behaviour tests do not.
 
 ### Three constraints on the doc shape
 
 - **A list of things is a keyed map, never an array.** An array field is ONE
-  path, so concurrent edits to different elements clobber each other. Key by id
+  path, so two peers editing different elements write the same path and LWW
+  throws one edit away whole. Key by id and each element is its own path
   (`lanes.<laneId>.keyframes.<kfId>`). A deleted element is present as `null`
-  (`set` writes a key, it cannot remove one), and a map has no order — order
-  comes from the data or a fractional index field (`keyBetween`).
-- **Ids are globally unique across rtypes.** The containment index keys by id
-  alone; carry a parent as a field, never reuse its id.
-- **Sibling order is a fractional key** (`fracIndex.ts`), sorted
-  `(orderKey, id)`: a move writes ONE field, so concurrent moves commute under
-  LWW. Renumbering integer orders does not.
-
-### Registering a type — failures that don't announce themselves
-
-- An rtype registered on only ONE peer: the receiver drops the op and sends no
-  ack, so the write reverts after the ack timeout with nothing logged.
-- A collection a client opens but never subscribes to stays empty.
-- Gate a new type with a test asserting the collection exists after init, a
-  committed write reaches storage, and the containment parent is as intended.
-
-## Residency: on-demand loading and eviction
-
-A durable server with many independent spaces (campaigns) need not hold them
-all. With `createMeshPeer({ residency: { load, rootsFor?, idleEvictMs? } })` the
-peer loads a **root** (an id and its containment subtree) when something needs
-it and drops it from memory when nothing has for `idleEvictMs`. Code:
-`residency.ts` (bookkeeping) + `MeshPeer` (`handleSub`/`blockFor`, `evictRoot`).
-Plan and decisions: [plans/on-demand-loading.md](../plans/on-demand-loading.md).
-Tests: `residency.test.ts`.
-
-- **Loading.** An incoming `sub` resolves its roots (`rootsFor`, default
-  `[sub.entityId]`, `[]` for `'*'`). Missing roots are loaded by the app's
-  `load(root, ctx)`, which hydrates with `put` / `putTombstone` (pass tombstone
-  `ancestors`). Meanwhile the subscriber gets `sub_wait` and every later message
-  from that sender is queued, so per-link order holds; then the sub is admitted
-  as usual. Load failure → `sub_err`. Loads are deduplicated per root and
-  LWW-safe to repeat.
-- **Holders** keep a root resident: incoming subscriptions (admitted or held;
-  released on `unsub`, disconnect, revocation), this peer's own `subscribe()`
-  interests (which also load from local storage), and
-  `peer.residency.retain(root)` handles for server-side code.
-- **Eviction** (`peer.residency.evict(root)` or idle timer) is memory
-  management, not deletion: docs, tombstones (placed by their ancestor chain),
-  overlays and parked patches are forgotten with no tombstone, tap, fan-out or
-  observer event; `onEvict(root, ids)` reports it. Refused while held or
-  loading; postponed while a pending or forwarded ack concerns the subtree.
-  This peer's undo/redo actions touching the subtree are dropped. Mount stamps
-  stay.
-- **Writes don't load.** Server code must `retain` before writing. A
-  residency-enabled authority rejects a patch to a document it neither holds
-  nor has tombstoned with `not-resident` (otherwise it would be parked and
-  acked, never persisted).
-- `'*'` subscriptions don't trigger loads; they see what is resident.
-
-## Revision history (opt-in, per collection)
-
-`peer.collection(rtype, { history: { store, retention?, record? } })` records a
-`Revision` per committed change on that peer — the committed document after the
-change (overlay-free), `op`, `path`, `origin`, stamp (`rev` = sortable
-`revKey(v)`), `at`. Configure it on the peer that persists the collection
-(normally the deciding server); it is peer-local, not part of `ModelDecl`.
-Code: `history.ts`, `Collection.recordHistory`. Plan:
-[plans/versioning.md](../plans/versioning.md). Tests: `history.test.ts`.
-
-- **When:** inside `runTaps`, after every persistence tap returned — so
-  hydration, rolled-back writes and previews leave no revision. Committed
-  channel only (construction throws otherwise).
-- **Storage:** app-side `HistoryStore` (`append`, `list` newest-first with
-  `limit`/`before`, `get`, optional `prune(rtype, id, retention)` called after
-  each append). `memoryHistoryStore()` is the reference implementation. Store
-  failures are logged and never reject the write.
-- **Restore:** `collection.history.restore(id, rev)` writes the revision's whole
-  document (or removes, for a remove revision) as an ordinary committed write:
-  validated, acked, persisted, fanned out, on this peer's undo stack, and
-  recorded as a new revision. A client restores by writing `rev.doc` itself.
-- **Not built in:** reading history from clients (use app request/reply on
-  `control`, checking read grants), subtree restore, coalescing.
+  (`set` writes a key, it cannot remove one), and a map has no order, so order
+  must come from the data or a field (a fractional index).
+- **Ids are globally unique across rtypes.** The `ContainmentIndex`
+  (`packages/mesh/src/containment.ts`) keys by id alone, so a doc must not
+  reuse its parent's id — carry the parent as a field instead.
+- **Sibling order is a fractional key** (`fracIndex.ts`: `keyBetween` etc.,
+  compared with `compareOrderKey` / `compareByOrder`), sorted `(orderKey, id)`.
+  This is a convergence property, not a UI detail: a move writes ONE field, so
+  concurrent moves commute under LWW. An integer scheme renumbers every sibling
+  per drag, which LWW merges into an order neither peer asked for.
 
 ## Runtime state: the `runtime` channel
 
@@ -803,52 +1948,101 @@ overrides, published data fields, server status):
 runtime : reliable, stamped, retained, NO ack
 ```
 
-- **retained** — a late joiner sees the current value in its snapshot.
-- **no `ack`** — only `ack: 'authority'` writes are logged for undo, so frequent
-  runtime writes stay off the undo stack.
+Both halves are load-bearing:
 
-Parent runtime docs to the entity they describe so subtree grants route them.
-**Commands are the counter-example:** events stay on `control` — retaining them
-would replay every past command to a new joiner.
+- **retained** — a client that connects an hour later must see the current
+  value, so the subscription snapshot carries it. The `control` channel is
+  `retained: false` and would drop that guarantee silently.
+- **no `ack`** — only `ack: 'authority'` writes are logged for undo, so an
+  unacked channel keeps frequent runtime writes off the authoring peer's undo
+  stack. That is a deliberate use of the ack flag, not a default.
+
+Parent runtime documents to the entity they describe (where there is one) so
+subtree grants route them cross-type, and key them one document per value (one
+per overridden path, one per published field), so two writers of different
+values cannot clobber each other. A clear is a `remove`. Runtime state about
+another home's documents goes in the writer's own tree (see [Runtime patches in
+the writer's tree](#runtime-patches-in-the-writers-tree)).
+
+**One-shot commands are the counter-example.** They are events, so they stay on
+the unretained `control` channel. Retaining them would replay every past
+command to each new client — the opposite of what a late joiner wants.
 
 ## Write outcomes are visible
 
-A committed write is optimistic; a refusal makes the peer restore the pre-write
-state, which reads as a field reverting by itself. Route every write's outcome
-(`handle.ack`) to one feedback place; report refusals only (preview writes are
-unguarded by construction and never `rejected`).
+A committed write is optimistic — the value is in the replica and on screen
+before the deciding peer has agreed to it — and a refusal makes the peer
+restore the pre-write state. So a rejected edit reads as a field reverting on
+its own, which is indistinguishable from a bug. Route every write's outcome
+(`handle.ack`) to one feedback place, and surface refusals only: an accepted
+write says nothing (a toast per keystroke-commit would be worse than silence),
+and a **preview-channel write is unguarded by construction** — its outcome is
+never `rejected`, so a gesture never raises one.
 
-## vspark integration (historical)
+## Lazy loading (planned)
 
-vspark (`../vspark`) is where the mesh was built. The vspark-specific parts of the
-original design doc — backend bindings (`packages/backend/src/mesh/index.ts`:
-per-rtype `BINDINGS`, SQLite hydration via `put`/`putTombstone`, `onCommitted`
-persistence taps through a resource registry, a `mesh_tombstones` table with
-`ancestors` and 30-day pruning), tab credentials/pairing codes, the frontend tab
-peer and per-type hook modules, the preview smoother, collab-scene/object-share
-grant wiring, server status/runtime collections, asset transfer, and the
-migration log away from vspark's legacy `SyncEnvelope` bus — stay in vspark's own
-`dev-notes/modules/mesh.md`. The plans that produced this design (in vspark's
-`dev-notes/plans/`): `permissioned-sync-mesh.md` (design alignment),
-`mesh-sync-refactor.md` (the executed spec, §8 = interface), `mesh-native-undo.md`,
-`mesh-store-surface.md`, `mesh-sole-channel.md`.
+Per-type lazy loading: a `lazy: true` model declaration makes the type a load
+boundary, at node and subtree granularity, for peers with a `load` callback.
+**Decided** design (user, 2026-12-24) and open points:
+[plans/lazy-types.md](../plans/lazy-types.md). It replaces the residency this
+repo had before 4f4fa8b.
 
-Extraction notes: `@vspark/shared/sync` was inlined as `sync.ts` minus the legacy
-envelope bus (`SyncEnvelope`, `ResourceClass`, `SyncOp`, `SYNC_MESSAGE_KIND`,
-`makeHlcClock`, `keyMatches`, `SubscriptionHub`); vspark keeps those itself.
+## Not in the code since 4f4fa8b
+
+These were in this repo's `dev` (c02a378) and are kept in git history there.
+4f4fa8b did not carry them over:
+
+- **Residency** (server-side on-demand loading and idle eviction of
+  containment subtrees, `residency.ts`) — conflicts with the home deciding;
+  to be redesigned as per-type lazy loading
+  ([plans/on-demand-loading.md](../plans/on-demand-loading.md), superseded by
+  [plans/lazy-types.md](../plans/lazy-types.md)).
+- **Revision history** (`history.ts`, opt-in per collection) — deferred; no
+  vspark need ([plans/versioning.md](../plans/versioning.md)).
+- **Sibling direct links** (lazy, cost-gated WebRTC between tabs of the same
+  server, `siblings.ts`) and **TURN detection** (`PeerLink.info()`) — deferred;
+  no gain on a local server
+  ([plans/sibling-direct-links.md](../plans/sibling-direct-links.md)).
+- **This repo's own blob transfer** (`BlobStore` over `control`) — vspark's is
+  taken instead; caller cancellation was ported onto it.
+- **The preview bench** (`bench/preview.bench.ts`) — stale.
+
+Also not in the code (observed, not decided): `delegateGrants: false` and a
+public `grants.batch(fn)` from dev's `bugfix/grant-changes`; vspark's
+standalone-switch plan proposed porting them, unconfirmed by the user.
+
+## vspark integration
+
+vspark is the first consumer and where this design was built. Its own
+`dev-notes/modules/mesh.md` keeps the wiring: backend bindings
+(`packages/backend/src/mesh/index.ts`: per-rtype bindings, SQLite hydration via
+`put` / `putTombstone`, persistence taps, `mesh_tombstones`, `mesh_shares`,
+`mesh_cache`, `commitSet` savepoints, the guards on tab writes), its models
+(`@vspark/shared/models`: where each type hangs, `MODELS_VERSION`), tab
+authentication (credentials, pairing code, trusted networks), the frontend tab
+peer and per-type hooks, the preview smoother, collab scenes and object shares
+as grants and mounts, runtime and status collections, and its migration
+history. Its plans: `mesh-home-tree.md` (the redesign, phases 0–6) and
+`mesh-standalone-switch.md` (moving vspark onto this repo). Older plans that
+produced the design: `permissioned-sync-mesh.md`, `mesh-sync-refactor.md` (§8
+is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
+`mesh-sole-channel.md`.
 
 ## Key files
 
-- `packages/mesh/src/peer.ts` — `MeshPeer`.
-- `packages/mesh/src/collection.ts` — `Collection`, `ModelDecl`, write/request API.
-- `packages/mesh/src/replica.ts` — LWW storage, overlays, snapshots.
-- `packages/mesh/src/grants.ts` — `GrantStore`, `readScope` / `projectValue` / `projectOp`.
-- `packages/mesh/src/channels.ts` — built-in channels.
-- `packages/mesh/src/residency.ts` — residency bookkeeping (loads, holders, idle eviction).
-- `packages/mesh/src/history.ts` — revision types, `HistoryStore`, `memoryHistoryStore`, `revKey`.
-- `packages/mesh/src/siblings.ts` — `SiblingPairs` (server gate), `DirectRoutes` (tab routing, idle).
-- `packages/mesh/src/blobs.ts` — `BlobStore`, `BlobError`, `sha256Hex` (WebCrypto + plain fallback).
+- `packages/mesh/src/peer.ts` — `MeshPeer`, `MeshPeerConfig`, `MeshStatus`.
+- `packages/mesh/src/collection.ts` — `Collection`, `ModelDecl`,
+  `ValidateContext`, `StoreView`, write/request API.
+- `packages/mesh/src/replica.ts` — LWW storage, overlays, snapshots, `forget`.
+- `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
+  `applyChains`.
+- `packages/mesh/src/home.ts`, `share.ts` — the built-in `home` and `share`
+  document types.
+- `packages/mesh/src/channels.ts` — the four built-in channels.
+- `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`, frames.
 - `packages/mesh/src/sync.ts`, `containment.ts`, `fracIndex.ts` — core model.
-- `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol, SPI, test transport.
+- `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol
+  (`MESH_PROTOCOL`), SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.
-- `packages/mesh-transports/src/` — `wsServer.ts`, `wsClient.ts`, `webrtc.ts`, `browser.ts` (`browserTransports`).
+- `packages/mesh-transports/src/` — `wsServer.ts`, `wsClient.ts`, `webrtc.ts`,
+  `browser.ts` (`browserTransports`), `pacing.ts` (`BinaryPacer`).

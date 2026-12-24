@@ -76,3 +76,45 @@ Full design and decisions: [versioning.md](versioning.md).
 - **Resync retraction decides its scope before retracting** — retracting a parent dropped its index entry, so its children no longer matched the subtree and stayed.
 - **A guarded write cleared against the authority's grants before applying is sent to it whole** (`clearedWrites` checked in egress) — a reparent out of the granted subtree failed egress's post-apply check and was dropped silently, so the writer only saw a revert after the ack timeout instead of the authority's verdict.
 - **Rollbacks restore the containment index too (`Collection.restore`)** — a refused/timed-out reparent left the document filed under the parent it never got, which then denied the writer's next write to it.
+
+## feature/vspark-redesign (2026-12-24)
+
+The standalone repo took vspark's redesigned mesh (4f4fa8b): `packages/mesh`,
+`mesh-transports` and `mesh-react` replaced with vspark's copies (vspark
+`feature/mesh-home-fixes` 18dffb28), with the `@vspark/shared/sync` pieces put inside
+the package. Plan: vspark's `dev-notes/plans/mesh-standalone-switch.md`.
+
+Decided by the user:
+
+- **Other consumers stay on dev** — rpg_manager and volleyball keep using `dev`
+  (c02a378) until a separate migration session; this branch doesn't go into `dev`
+  before that.
+- **Publish to GitHub Packages**, with a local link override for vspark development
+  (vspark's `.pnpmfile.cjs` rewrites `@fennsorenn/mesh*` to `link:` when
+  `VSPARK_LOCAL_MESH=1`).
+- **Lazy loading is per type, at node/subtree granularity** — replaces residency; see
+  [lazy-types.md](lazy-types.md).
+- **Subtree deletes stay with the app** — the mesh does no persistence.
+- **Redial backoff cap is a setting** (`maxRedialMs`, default 60 s) — vspark caps it at
+  10 s.
+
+Ported from this repo onto the redesign: the doubling WebRTC redial backoff (capped by
+`maxRedialMs`), the `browserTransports` helper, and caller cancellation of blob fetches
+(`EnsureOptions.signal`). mesh-svelte's tests use the new grant and subscription shapes.
+`test/readme.test.ts` asserts the rewritten README quick start.
+
+Not carried over (kept in git history, dev c02a378):
+
+- **Residency** — to be redesigned as per-type lazy loading.
+- **Revision history** — deferred; no vspark need.
+- **Sibling direct links** — deferred; no gain on a local server.
+- **TURN detection** — deferred with sibling links.
+- **This repo's own blob transfer** — vspark's is taken instead.
+- **The stale preview bench** — stale.
+
+Observed, not decided: `delegateGrants: false` and the public `grants.batch(fn)` from
+`bugfix/grant-changes` are not in the code either; the switch plan proposed porting
+them, unconfirmed by the user.
+
+Breaking: grants are `{ grantee, root, types, rights }`, subscriptions
+`{ types, root? }`; `authority` overrides, `beforeTx` and `evict` are gone.

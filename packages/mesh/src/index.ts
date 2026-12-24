@@ -3,7 +3,7 @@
  *
  * In-memory replica + pub/sub on every peer; no durability in the package
  * (durable peers hydrate via `put` and persist via `onCommitted` taps).
- * Design: dev-notes/plans/mesh-sync-refactor.md §8.
+ * Design: dev-notes/modules/mesh.md.
  */
 export { createMeshPeer, MeshPeer, MeshValue } from './peer.js';
 export type {

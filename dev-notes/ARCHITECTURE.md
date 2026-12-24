@@ -1,30 +1,44 @@
 # Architecture
 
 pnpm workspace of publishable TypeScript packages (ESM, `tsc` → `dist/`,
-GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspark
-(later) and rpg_manager (Svelte 5 SPA + Node server + Postgres).
+GitHub Packages under `@fennsorenn`). Extracted from vspark; since 4f4fa8b it
+carries vspark's redesigned mesh (homes and trees). Consumers: vspark (moving
+onto the published package), rpg_manager and volleyball (still on this repo's
+`dev`, c02a378, until a separate migration session).
 
 ## Modules
 
 | Module | Package | Status | Doc |
 |---|---|---|---|
-| Core store (peer, collection, replica, channels, grants, undo, HLC/grant model, containment, fracIndex) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md) |
-| Transports: WS server/client, tab↔tab WebRTC, `browserTransports` helper | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#packages) |
+| Core store (peer, collection, replica, channels, undo, HLC/sync model, containment, fracIndex) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md) |
+| Homes and trees: built-in `home` document per peer; the home of a document's tree decides its writes | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#homes-and-the-tree) |
+| Grants as (root, types, rights) with delegation chains, one egress filter | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#grants) |
+| Caches follow their subscriptions (complete snapshots, drops) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#caches-follow-their-subscriptions) |
+| Shares and mounts (built-in `share` document, `mountOf`) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#shares-and-mounts) |
+| Version check (`MESH_PROTOCOL` + app `modelsVersion`) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#compatibility-check-version-message) |
+| Blobs: content-addressed, streaming, ranged stores, binary frames with flow control, caller cancellation | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` (`./pacing`) | implemented | [modules/mesh.md](modules/mesh.md#blobs) |
+| Transports: WS server/client, tab↔tab WebRTC (redial backoff, `maxRedialMs`), `browserTransports` helper | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#direct-links-tabs) |
 | React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
 | Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
-| On-demand loading / eviction (server peer) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#residency-on-demand-loading-and-eviction), [plans/on-demand-loading.md](plans/on-demand-loading.md) |
-| Per-document revision history (opt-in) | `@fennsorenn/mesh` | implemented (no built-in client read protocol) | [modules/mesh.md](modules/mesh.md#revision-history-opt-in-per-collection), [plans/versioning.md](plans/versioning.md) |
-| Sibling direct links (lazy, cost-gated, on by default): same-server tabs link over WebRTC only after relayed traffic and when relay RTT ≥ `minGainMs`; per-message routing with hysteresis; tab-side idle close | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links), [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
-| Blob transfer (`BlobStore`): content-addressed (sha256), receiver-pulled chunks over `control`, prefers truly direct links | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#blob-transfer), [plans/sibling-direct-links.md](plans/sibling-direct-links.md#follow-up-featureblob-transfer) |
+| Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | planned | [plans/lazy-types.md](plans/lazy-types.md) |
+| Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
+| Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
+| Sibling direct links (same-server tabs), TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
 
 ## How it fits together
 
 - Every participant runs a `MeshPeer` with an in-memory `Replica` per collection.
   Writes apply locally, fan out over links, and converge by per-path HLC LWW.
-- The **server** is the authority for its own participants (tabs) and the grant
-  source of truth; it persists through `onCommitted` taps and hydrates with
-  `put` / `putTombstone` — storage is always app-side.
-- Access is whitelist grants, projected at one egress point (`MeshPeer.egress`).
+- Every peer has a `home` document; every document hangs off a home, directly
+  or through its ancestors. The **home of a document's tree decides** its
+  committed writes (ack / correct / reject); writes travel hop by hop toward it.
+  Every other replica is a **cache** of its subscriptions: a complete snapshot
+  from the home replaces it, and what nothing covers is dropped.
+- Access is whitelist grants on (root, types, rights), checked per document at
+  one egress point (`MeshPeer.egress`). A grant from another server becomes a
+  `share` document on the receiver; a mount document subscribes to it.
+- Durable peers persist through `onCommitted` taps and hydrate with `put` /
+  `putTombstone` — storage is always app-side.
 - Channels (`committed`, `preview`, `runtime`, `control`) carry delivery
   semantics; the channel is the discriminator between model state and gestures.
 - Transports implement a small SPI (`transport.ts`); `loopback.ts` is the
@@ -34,11 +48,23 @@ GitHub Packages under `@fennsorenn`). Extracted from vspark; consumers are vspar
 
 ## Key decisions
 
-- Durability is never in the package (hydrate + tap) — apps own storage. A
-  server may load containment subtrees on demand and evict idle ones
-  (`residency`), still through app callbacks.
-- The package carries its own core sync model (`sync.ts`); vspark's legacy
-  envelope bus was left behind (see [modules/mesh.md](modules/mesh.md#vspark-integration-historical)).
+- Durability is never in the package (hydrate + tap) — apps own storage.
+  Subtree deletes stay with the app (**decided**, user, 2026-12-24).
+- The home of a document's tree decides it; there is no per-collection
+  `authority` override (**decided**, user, 2026-12-23).
+- Grants are explicit (root, types, rights) whitelists, per document, with no
+  field-level grants and no re-sharing; delegation chains narrow a server's
+  grant per tab (**decided**, user, 2026-12-23).
+- Peers upgrade together: a link is used only when protocol and models versions
+  match (**decided**, user, 2026-12-23).
+- Lazy loading will be a per-type property at node/subtree granularity
+  (**decided**, user, 2026-12-24; [plans/lazy-types.md](plans/lazy-types.md)).
+- The package carries its own core sync model (`sync.ts`, `containment.ts`,
+  `fracIndex.ts`); vspark's legacy envelope bus was left behind.
 - Workspace packages resolve each other's sources via a `source` export
-  condition; published consumers use `dist/`.
-- Decision log for autonomous work: [plans/decision-log.md](plans/decision-log.md).
+  condition; published consumers use `dist/`. Published to GitHub Packages;
+  vspark develops against it through a local link override (**decided**, user,
+  2026-12-24).
+- Decision log: [plans/decision-log.md](plans/decision-log.md). The full
+  design, with which parts are decided and which are descriptive:
+  [modules/mesh.md](modules/mesh.md).

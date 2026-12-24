@@ -1,5 +1,7 @@
 # Plan: Lazy, cost-routed direct links between sibling tabs
 
+> **Not in the code since 4f4fa8b** (the repo took vspark's redesigned mesh, 2026-12-24). Sibling direct links and TURN detection were deferred (no gain on a local server); they are kept in git history (dev c02a378). The blob-transfer follow-up below was replaced by vspark's blob transfer. The text below describes the removed implementation.
+
 > Branch: `feature/sibling-direct-links` · Status: ready
 > Follow-up branch: `feature/blob-transfer` (see the end). First consumer: volleyball
 > (`../volleyball`), where every browser is a participant of one remote rendezvous peer.
