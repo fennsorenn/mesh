@@ -1,11 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Replica } from '../src/replica.js';
-import {
-  deepEqual,
-  flattenToLeaves,
-  getPath,
-  setPath,
-} from '../src/paths.js';
+import { deepEqual, flattenToLeaves, getPath, setPath } from '../src/paths.js';
 import type { HLC } from '../src/sync.js';
 
 const v = (t: number): HLC => ({ t, c: 0, n: 'X' });
@@ -55,7 +50,12 @@ describe('Replica LWW', () => {
     r.upsert('a', { id: 'a', name: 'v1', pos: { x: 0, y: 0 } }, v(1), meta);
     r.patch('a', 'name', 'edited', v(5), meta);
     // A whole-doc replace stamped BETWEEN the create and the field edit.
-    r.upsert('a', { id: 'a', name: 'replaced', pos: { x: 9, y: 9 } }, v(3), meta);
+    r.upsert(
+      'a',
+      { id: 'a', name: 'replaced', pos: { x: 9, y: 9 } },
+      v(3),
+      meta
+    );
     expect(r.get('a')?.name).toBe('edited'); // newer field edit survives
     expect(r.get('a')?.pos).toEqual({ x: 9, y: 9 });
   });

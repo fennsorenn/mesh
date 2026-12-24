@@ -13,6 +13,10 @@ importers:
         version: 5.9.3
 
   packages/mesh:
+    dependencies:
+      '@noble/hashes':
+        specifier: ^2.5.0
+        version: 2.5.1
     devDependencies:
       typescript:
         specifier: ^5.8.3
@@ -291,6 +295,10 @@ packages:
     engines: {node: ^22.20 || ^24.12 || >=25}
     cpu: [x64]
     os: [linux]
+
+  '@noble/hashes@2.5.1':
+    resolution: {integrity: sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g==}
+    engines: {node: '>= 20.19.0'}
 
   '@rollup/rollup-android-arm-eabi@4.64.7':
     resolution: {integrity: sha512-GFF2tHk0NqYVObrK0+/ps/LEXsV/v2q6Lyiy7mZr+Ej24fpQScvqK2ziz9NHeEQYnKWKym38Ml7dZbPtC9tuAw==}
@@ -1040,6 +1048,8 @@ snapshots:
 
   '@napi-rs/lzma-linux-x64-gnu@1.5.1':
     optional: true
+
+  '@noble/hashes@2.5.1': {}
 
   '@rollup/rollup-android-arm-eabi@4.64.7':
     optional: true

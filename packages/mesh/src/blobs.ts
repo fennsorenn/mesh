@@ -1,338 +1,1149 @@
 /**
- * Content-addressed blob transfer over the mesh.
+ * Blobs: a content-addressed byte store on the mesh links (mesh-sole-channel
+ * W5; plans: dev-notes/plans/mesh-blobs.md, streaming:
+ * dev-notes/plans/project-export-import.md Part 1).
  *
- * A peer `put`s bytes and from then on serves them by their sha256; another
- * peer `fetch`es a hash from a participant that has it. The receiver pulls:
- * one `meta` request, then `chunk` requests with a few in flight at a time
- * (which is the backpressure — nothing is pushed faster than it is taken).
- * Every request is an ordinary addressed request/reply on `control` in a
- * dedicated collection, so it travels like any other mesh traffic, and is
- * marked bulk (`prefer: 'direct'`): it takes a direct link to the owner when
- * one exists and isn't itself relayed through TURN (siblings.ts), otherwise
- * the servers in between. The assembled bytes are verified against the hash
- * before anything accepts them, so fetching from any peer is safe.
+ * A document refers to bytes with a {@link BlobRef} value anywhere in it:
+ * `{ $blob: <sha256 hex>, mime, size }`. Whoever holds the bytes keeps them in
+ * a {@link BlobStore}; a peer that received a reference fetches them by hash.
  *
- * Grants: the blob collection (`rtype`, default `_blob`) needs the same rights
- * as any addressed control traffic between the two participants.
+ * Access is derived at egress (decided by the user, 2026-12-07): when this peer
+ * sends a peer a message whose projected content references a blob, that peer
+ * may fetch it. For a document on a retained channel the right lasts while the
+ * peer can still read that document; for an unretained message (a `control`
+ * command, say) it lasts {@link UNRETAINED_ACCESS_MS}.
  *
- * Chunks travel base64 in the JSON wire format (≈ +33 %); a binary lane is a
- * possible refinement.
+ * A peer fetches from the peers that sent it a reference (most recent first),
+ * then from its own server. A peer asked for a blob it does not hold fetches it
+ * from its own sources first and serves it from its cache (pull-through), so
+ * bytes only ever pass the two endpoints' servers, as subscriptions do.
+ *
+ * Streaming (user decision 2026-12-13): blobs may be large (up to
+ * {@link MAX_BLOB_BYTES}, configurable). Nothing holds a whole blob in memory
+ * on the way: the store is ranged (`read(offset, length)`) and written through
+ * a {@link BlobWriter}, the hash is computed incrementally, and the receiver
+ * hands out credit (`blob_get.window`, `blob_more.upTo`) so the sender never
+ * queues more than a window of chunks. A receiver that sends no `window` (an
+ * older peer) gets every chunk at once, as before.
+ *
+ * Wire: `blob_get` / `blob_more` / `blob_cancel` / `blob_err` are ordinary JSON
+ * messages; the bytes travel as binary frames
+ * (`[u32 header length][JSON header][payload]`), chunked under the 64 KB WebRTC
+ * message limit. A blob is checked against its hash before it is committed to
+ * the store or handed out.
  */
-import type { Collection } from './collection.js';
-import type { MeshPeer } from './peer.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
+import type {
+  BlobCancelMsg,
+  BlobErrMsg,
+  BlobGetMsg,
+  BlobMoreMsg,
+  MeshMessage,
+} from './wire.js';
+import { encode } from './wire.js';
 
-/** Where a store keeps blobs (e.g. IndexedDB in a browser). */
-export interface BlobCache {
-  get(hash: string): Promise<Uint8Array | undefined> | Uint8Array | undefined;
-  put(hash: string, bytes: Uint8Array): Promise<void> | void;
+/** A reference to bytes, as it appears inside a document. */
+export interface BlobRef {
+  /** sha256 of the bytes, lowercase hex. */
+  $blob: string;
+  mime: string;
+  size: number;
 }
 
-export interface BlobStoreOptions {
-  /** Collection the protocol runs in (default `_blob`). */
-  rtype?: string;
-  /** Largest blob put, served or fetched (default 64 MiB). */
-  maxBytes?: number;
-  /** Raw bytes per chunk (default 32 KiB: well under the 64 KiB message
-   *  limit some WebRTC stacks have, after base64 and the envelope). */
-  chunkBytes?: number;
-  /** Chunk requests in flight per fetch (default 8). */
-  inFlight?: number;
-  /** Per request; a chunk is asked again once before the fetch fails
-   *  (default 10 000). */
-  timeoutMs?: number;
-  /** Persistent storage; blobs are also kept in memory while the store runs
-   *  unless this is given. */
-  cache?: BlobCache;
+/** How long a peer may fetch a blob it was sent in an unretained message. */
+export const UNRETAINED_ACCESS_MS = 10 * 60 * 1000;
+/** Default lifetime of a blob put without a `ttlMs`, and of a fetched copy. */
+export const DEFAULT_BLOB_TTL_MS = 10 * 60 * 1000;
+/** Default largest blob the mesh moves (4 GiB; user decision 2026-12-13).
+ *  Configurable per peer (`MeshPeerConfig.maxBlobBytes`). */
+export const MAX_BLOB_BYTES = 4 * 1024 * 1024 * 1024;
+/** Largest blob `fetch()` hands back as one byte array; bigger ones are read
+ *  in ranges after `ensure()`. */
+export const MAX_INLINE_BLOB_BYTES = 256 * 1024 * 1024;
+/** Payload bytes per frame: the frame (plus its small header) stays well under
+ *  the 64 KB SCTP message limit of a WebRTC data channel. */
+export const BLOB_CHUNK_BYTES = 32 * 1024;
+/** Chunks a receiver lets the sender have in flight (2 MB). */
+export const BLOB_WINDOW_CHUNKS = 64;
+/** A fetch fails over to the next source when nothing arrived for this long. */
+export const BLOB_IDLE_TIMEOUT_MS = 15_000;
+/** Bytes read from the store per read while serving or putting a stream. */
+const READ_BLOCK_BYTES = 1024 * 1024;
+
+const HASH_RE = /^[0-9a-f]{64}$/;
+
+export function isBlobRef(v: unknown): v is BlobRef {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.$blob === 'string' &&
+    HASH_RE.test(r.$blob) &&
+    typeof r.mime === 'string' &&
+    typeof r.size === 'number'
+  );
 }
 
-export interface FetchOptions {
-  /** The participant to fetch from. */
-  from: string;
-  onProgress?: (received: number, total: number) => void;
-  signal?: AbortSignal;
+/** Every blob reference inside `value`, by hash. */
+export function collectBlobRefs(
+  value: unknown,
+  out: Map<string, BlobRef> = new Map(),
+  depth = 0
+): Map<string, BlobRef> {
+  if (depth > 32 || !value || typeof value !== 'object') return out;
+  if (isBlobRef(value)) {
+    out.set(value.$blob, value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) collectBlobRefs(v, out, depth + 1);
+    return out;
+  }
+  for (const v of Object.values(value)) collectBlobRefs(v, out, depth + 1);
+  return out;
 }
 
-const HOT_BLOBS = 2;
+export async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    bytes as Uint8Array<ArrayBuffer>
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
 
-type Req =
-  | { op: 'meta'; hash: string }
-  | { op: 'chunk'; hash: string; i: number };
-type Res =
-  | { size: number; chunk: number }
-  | { d: string }
-  | { missing: true }
-  | { tooLarge: true };
+// --- hashing -----------------------------------------------------------------------
 
-export class BlobError extends Error {
-  constructor(
-    readonly code:
-      | 'missing'
-      | 'too-large'
-      | 'corrupt'
-      | 'unreachable'
-      | 'timeout'
-      | 'aborted',
-    message: string
-  ) {
-    super(message);
+/** An incremental SHA-256. */
+export interface Hasher {
+  update(bytes: Uint8Array): void;
+  /** Lowercase hex; the hasher is spent afterwards. */
+  digestHex(): string;
+}
+
+/** The portable incremental SHA-256 (`@noble/hashes`, user decision
+ *  2026-12-13). Node hosts may pass a faster one (`MeshPeerConfig.hasher`). */
+export function createSha256(): Hasher {
+  const h = sha256.create();
+  return {
+    update: (b) => void h.update(b),
+    digestHex: () => bytesToHex(h.digest()),
+  };
+}
+
+// --- frames ------------------------------------------------------------------------
+
+export interface BlobChunkHeader {
+  t: 'blob_chunk';
+  /** The request this answers. */
+  rid: string;
+  /** Chunk index, 0-based, counted from the start of the blob; `n` chunks in
+   *  all. */
+  i: number;
+  n: number;
+  size: number;
+  mime: string;
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/** `[u32 BE header length][header JSON][payload]`. */
+export function encodeFrame(header: object, payload: Uint8Array): Uint8Array {
+  const h = enc.encode(JSON.stringify(header));
+  const out = new Uint8Array(4 + h.length + payload.length);
+  new DataView(out.buffer).setUint32(0, h.length);
+  out.set(h, 4);
+  out.set(payload, 4 + h.length);
+  return out;
+}
+
+export function decodeFrame(
+  frame: Uint8Array
+): { header: Record<string, unknown>; payload: Uint8Array } | null {
+  if (frame.length < 4) return null;
+  const len = new DataView(
+    frame.buffer,
+    frame.byteOffset,
+    frame.byteLength
+  ).getUint32(0);
+  if (4 + len > frame.length) return null;
+  try {
+    const header = JSON.parse(dec.decode(frame.subarray(4, 4 + len)));
+    if (!header || typeof header !== 'object') return null;
+    return { header, payload: frame.subarray(4 + len) };
+  } catch {
+    return null;
   }
 }
 
-export class BlobStore {
-  private readonly col: Collection<Record<string, unknown>>;
-  private readonly memory = new Map<string, Uint8Array>();
-  /** With a cache: the blobs read from it most recently, so serving one
-   *  chunk by chunk reads it once, not once per chunk. */
-  private readonly hot = new Map<string, Uint8Array>();
-  private readonly pending = new Map<string, Promise<Uint8Array>>();
-  private readonly off: () => void;
-  private readonly maxBytes: number;
-  private readonly chunkBytes: number;
-  private readonly inFlight: number;
-  private readonly timeoutMs: number;
+// --- store -------------------------------------------------------------------------
+
+/** A whole blob in memory (`fetch()`'s answer). */
+export interface StoredBlob {
+  bytes: Uint8Array;
+  mime: string;
+}
+
+export interface BlobStat {
+  size: number;
+  mime: string;
+}
+
+/** Ranged bytes of known length: what `putStream` reads from. */
+export interface BlobSource {
+  size: number;
+  read(offset: number, length: number): Promise<Uint8Array>;
+}
+
+/** Streams one incoming blob into a store. Nothing is visible under a hash
+ *  before `commit`. */
+export interface BlobWriter {
+  write(chunk: Uint8Array): Promise<void>;
+  /** Make the written bytes readable under `hash` (the caller verified it). */
+  commit(hash: string, ttlMs: number): Promise<void>;
+  abort(): void;
+}
+
+/** Where a peer keeps the bytes it holds. */
+export interface BlobStore {
+  /** Size and type, if held (counts as a use for eviction). */
+  stat(hash: string): BlobStat | undefined;
+  /** Bytes `[offset, offset + length)` (clipped to the blob); rejects when
+   *  the blob is not (or no longer) held. */
+  read(hash: string, offset: number, length: number): Promise<Uint8Array>;
+  /** Keep a small blob that is already in memory. Putting a held hash again
+   *  only extends its lifetime. */
+  put(hash: string, bytes: Uint8Array, mime: string, ttlMs: number): void;
+  /** Start receiving a blob of `size` bytes. Throws
+   *  `BlobError('too_large')` when the store has no room for it. */
+  writer(size: number, mime: string): BlobWriter;
+}
+
+/** A source over a `Blob` / `File` (browser or Node ≥ 18); slices are read
+ *  lazily, so a picked file is never loaded whole. */
+export function blobSource(blob: Blob): BlobSource {
+  return {
+    size: blob.size,
+    read: async (o, l) =>
+      new Uint8Array(await blob.slice(o, o + l).arrayBuffer()),
+  };
+}
+
+/** A source over bytes already in memory. */
+export function bytesSource(bytes: Uint8Array): BlobSource {
+  return {
+    size: bytes.length,
+    read: async (o, l) => bytes.subarray(o, o + l),
+  };
+}
+
+/** Shared LRU / TTL bookkeeping of the stores (the backend's disk store
+ *  extends it too). */
+export abstract class LruStore<E extends { size: number; mime: string }> {
+  protected readonly entries = new Map<string, E & { expiresAt: number }>();
+  protected bytes = 0;
+  /** Bytes promised to writers that have not committed yet. */
+  protected reserved = 0;
 
   constructor(
-    peer: MeshPeer,
-    private readonly opts: BlobStoreOptions = {}
+    protected readonly maxBytes: number,
+    protected readonly now: () => number
+  ) {}
+
+  stat(hash: string): BlobStat | undefined {
+    const e = this.use(hash);
+    return e ? { size: e.size, mime: e.mime } : undefined;
+  }
+
+  /** Bytes held (tests / status). */
+  size(): number {
+    return this.bytes;
+  }
+
+  protected use(hash: string): (E & { expiresAt: number }) | undefined {
+    this.sweep();
+    const e = this.entries.get(hash);
+    if (!e) return undefined;
+    // Map order is recency.
+    this.entries.delete(hash);
+    this.entries.set(hash, e);
+    return e;
+  }
+
+  /** True when the hash was held (its lifetime is extended). */
+  protected extend(hash: string, ttlMs: number): boolean {
+    const had = this.entries.get(hash);
+    if (!had) return false;
+    this.entries.delete(hash);
+    had.expiresAt = Math.max(had.expiresAt, this.now() + ttlMs);
+    this.entries.set(hash, had);
+    return true;
+  }
+
+  protected add(hash: string, e: E, ttlMs: number): void {
+    this.entries.set(hash, { ...e, expiresAt: this.now() + ttlMs });
+    this.bytes += e.size;
+    this.sweep();
+    this.evict(hash);
+  }
+
+  protected reserve(size: number): void {
+    if (size > this.maxBytes) throw new BlobError('too_large');
+    this.reserved += size;
+    this.evict();
+  }
+
+  protected release(size: number): void {
+    this.reserved = Math.max(0, this.reserved - size);
+  }
+
+  private evict(keep?: string): void {
+    for (const [h, e] of this.entries) {
+      if (this.bytes + this.reserved <= this.maxBytes) break;
+      if (h !== keep) this.drop(h, e);
+    }
+  }
+
+  private sweep(): void {
+    const now = this.now();
+    for (const [h, e] of this.entries) if (e.expiresAt <= now) this.drop(h, e);
+  }
+
+  private drop(hash: string, e: E): void {
+    this.entries.delete(hash);
+    this.bytes -= e.size;
+    this.dropped(hash, e);
+  }
+
+  /** An entry left the store (expired or evicted). */
+  protected dropped(_hash: string, _e: E): void {}
+}
+
+/** In-memory store: entries expire after their TTL; past `maxBytes` the
+ *  least recently used go first. The default store, meant for small blobs. */
+export class MemoryBlobStore
+  extends LruStore<{ size: number; mime: string; bytes: Uint8Array }>
+  implements BlobStore
+{
+  constructor(
+    maxBytes = 256 * 1024 * 1024,
+    now: () => number = () => Date.now()
   ) {
-    this.maxBytes = opts.maxBytes ?? 64 * 1024 * 1024;
-    this.chunkBytes = opts.chunkBytes ?? 32 * 1024;
-    this.inFlight = opts.inFlight ?? 8;
-    this.timeoutMs = opts.timeoutMs ?? 10_000;
-    this.col = peer.collection(opts.rtype ?? '_blob', {
-      channels: ['control'],
-    });
-    this.off = this.col.observe('**', (c) => {
-      if (c.channel !== 'control' || !c.request) return;
-      void this.serve(c.doc as unknown as Req).then(
-        (res) => this.col.reply(c, res),
-        () => this.col.reply(c, { missing: true })
+    super(maxBytes, now);
+  }
+
+  async read(hash: string, offset: number, length: number) {
+    const e = this.use(hash);
+    if (!e) throw new BlobError('not_found');
+    return e.bytes.subarray(offset, offset + length);
+  }
+
+  put(hash: string, bytes: Uint8Array, mime: string, ttlMs: number): void {
+    if (this.extend(hash, ttlMs)) return;
+    this.add(hash, { size: bytes.length, mime, bytes }, ttlMs);
+  }
+
+  writer(size: number, mime: string): BlobWriter {
+    this.reserve(size);
+    const buf = new Uint8Array(size);
+    let off = 0;
+    let open = true;
+    const close = () => {
+      if (open) this.release(size);
+      open = false;
+    };
+    return {
+      write: async (c) => {
+        if (off + c.length > size) throw new BlobError('corrupt');
+        buf.set(c, off);
+        off += c.length;
+      },
+      commit: async (hash, ttlMs) => {
+        close();
+        this.put(hash, buf, mime, ttlMs);
+      },
+      abort: close,
+    };
+  }
+}
+
+/** Store of `Blob` objects, for browsers (user decision 2026-12-13): the
+ *  browser keeps large Blobs on disk by itself, and a picked `File` can be
+ *  held without copying (`putBlob`). Entries are gone when the page goes,
+ *  which suits one-off transfers. */
+export class BlobObjectStore
+  extends LruStore<{ size: number; mime: string; blob: Blob }>
+  implements BlobStore
+{
+  /** Bytes collected before they are folded into a Blob part. */
+  private static readonly PART_BYTES = 4 * 1024 * 1024;
+
+  constructor(maxBytes = MAX_BLOB_BYTES, now: () => number = () => Date.now()) {
+    super(maxBytes, now);
+  }
+
+  async read(hash: string, offset: number, length: number) {
+    const e = this.use(hash);
+    if (!e) throw new BlobError('not_found');
+    return new Uint8Array(
+      await e.blob.slice(offset, offset + length).arrayBuffer()
+    );
+  }
+
+  /** The held bytes as a `Blob` (to save or play them). */
+  blobOf(hash: string): Blob | undefined {
+    return this.use(hash)?.blob;
+  }
+
+  put(hash: string, bytes: Uint8Array, mime: string, ttlMs: number): void {
+    if (this.extend(hash, ttlMs)) return;
+    this.putBlob(
+      hash,
+      new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime }),
+      mime,
+      ttlMs
+    );
+  }
+
+  /** Keep a Blob the caller already hashed (e.g. a picked File). */
+  putBlob(hash: string, blob: Blob, mime: string, ttlMs: number): void {
+    if (this.extend(hash, ttlMs)) return;
+    this.add(hash, { size: blob.size, mime, blob }, ttlMs);
+  }
+
+  writer(size: number, mime: string): BlobWriter {
+    this.reserve(size);
+    const parts: Blob[] = [];
+    let pending: Uint8Array[] = [];
+    let pendingBytes = 0;
+    let open = true;
+    const fold = () => {
+      if (!pending.length) return;
+      parts.push(new Blob(pending as Uint8Array<ArrayBuffer>[]));
+      pending = [];
+      pendingBytes = 0;
+    };
+    const close = () => {
+      if (open) this.release(size);
+      open = false;
+    };
+    return {
+      write: async (c) => {
+        pending.push(c.slice());
+        pendingBytes += c.length;
+        if (pendingBytes >= BlobObjectStore.PART_BYTES) fold();
+      },
+      commit: async (hash, ttlMs) => {
+        fold();
+        close();
+        this.putBlob(hash, new Blob(parts, { type: mime }), mime, ttlMs);
+      },
+      abort: () => {
+        parts.length = 0;
+        pending = [];
+        close();
+      },
+    };
+  }
+}
+
+// --- service -----------------------------------------------------------------------
+
+/** What the blob service needs from its peer. */
+export interface BlobHost {
+  readonly id: string;
+  /** This peer's server when it is a participant (a tab). */
+  upstream(): string | undefined;
+  linked(peer: string): boolean;
+  /** Send a JSON message (through the peer's egress). */
+  send(peer: string, msg: MeshMessage): void;
+  /** Send a binary frame; false when the link has no binary lane. */
+  sendBinary(peer: string, frame: Uint8Array): boolean;
+  /** May `peer` currently see this document (read any of it, or decide
+   *  writes to it)? */
+  canRead(peer: string, rtype: string, id: string): boolean;
+  /** Is this channel retained (a document's state, not a one-shot)? */
+  retained(channel: string): boolean;
+  now(): number;
+  uuid(): string;
+}
+
+export interface BlobServiceOptions {
+  maxBlobBytes?: number;
+  hasher?: () => Hasher;
+}
+
+interface Access {
+  /** Retained: the document whose reference grants it (re-checked on use). */
+  doc?: { rtype: string; id: string };
+  /** Unretained: when the right lapses. */
+  expiresAt?: number;
+}
+
+/** One incoming transfer (we are the receiver). */
+interface Fetch {
+  hash: string;
+  from: string;
+  /** Next chunk index we expect. */
+  next: number;
+  n: number;
+  size: number;
+  mime: string;
+  writer?: BlobWriter;
+  hasher: Hasher;
+  /** Writes are sequential; this is the tail of the chain. */
+  chain: Promise<void>;
+  /** Chunks written so far. */
+  written: number;
+  /** Credit last handed to the sender (exclusive chunk index). */
+  granted: number;
+  timer: ReturnType<typeof setTimeout>;
+  progress: (got: number, size: number) => void;
+  done: (r: BlobStat | Error) => void;
+}
+
+/** One fetch across its sources: the request in flight, and whether every
+ *  caller cancelled (see EnsureOptions.signal). */
+interface FetchControl {
+  rid?: string;
+  cancelled: boolean;
+}
+
+/** One outgoing transfer (we are the sender). */
+interface Serve {
+  peer: string;
+  hash: string;
+  size: number;
+  mime: string;
+  n: number;
+  next: number;
+  /** Exclusive chunk index the receiver allows; `n` for a legacy receiver. */
+  allowed: number;
+  pumping: boolean;
+  /** Read-ahead block. */
+  block?: { offset: number; bytes: Uint8Array };
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+export class BlobError extends Error {
+  constructor(
+    readonly reason:
+      | BlobErrMsg['reason']
+      | 'unreachable'
+      | 'timeout'
+      | 'corrupt'
+      | 'cancelled',
+    message?: string
+  ) {
+    super(message ?? `blob ${reason}`);
+  }
+}
+
+export interface EnsureOptions {
+  /** Called as bytes arrive (not called when the blob is already held). */
+  onProgress?: (received: number, size: number) => void;
+  /** Stop waiting: the returned promise rejects with a `cancelled`
+   *  BlobError. The transfer itself stops once every caller waiting for the
+   *  same blob has cancelled (a caller without a signal never does, nor does
+   *  serving it on to another peer). */
+  signal?: AbortSignal;
+}
+
+/** The public face: `peer.blobs`. */
+export interface MeshBlobs {
+  /** Keep bytes on this peer and get the reference to put in a document. */
+  put(
+    bytes: Uint8Array,
+    mime: string,
+    opts?: { ttlMs?: number }
+  ): Promise<BlobRef>;
+  /** `put` for a caller that already hashed the bytes (synchronously, e.g.
+   *  with node:crypto). Peers that fetch them still check the hash. */
+  putHashed(
+    hash: string,
+    bytes: Uint8Array,
+    mime: string,
+    opts?: { ttlMs?: number }
+  ): BlobRef;
+  /** Keep a large blob read from `source` in ranges, hashing as it goes. */
+  putStream(
+    source: BlobSource,
+    mime: string,
+    opts?: { ttlMs?: number; onProgress?: (done: number, size: number) => void }
+  ): Promise<BlobRef>;
+  /** Bring a blob to this peer (streamed into the store) without loading it
+   *  whole; then read it with `read`. */
+  ensure(ref: BlobRef | string, opts?: EnsureOptions): Promise<BlobStat>;
+  /** The whole bytes of a reference (≤ {@link MAX_INLINE_BLOB_BYTES}): from
+   *  this peer, else fetched over the mesh. */
+  fetch(ref: BlobRef | string): Promise<StoredBlob>;
+  /** Size and type, if this peer holds the blob. */
+  stat(hash: string): BlobStat | undefined;
+  /** A range of a blob this peer holds. */
+  read(hash: string, offset: number, length: number): Promise<Uint8Array>;
+}
+
+export class BlobService implements MeshBlobs {
+  /** peer → hash → the documents / deadlines that let it fetch. */
+  private readonly access = new Map<string, Map<string, Access[]>>();
+  /** hash → peers that sent us a reference to it, most recent last. */
+  private readonly sources = new Map<string, string[]>();
+  private readonly fetches = new Map<string, Fetch>();
+  private readonly serves = new Map<string, Serve>();
+  private readonly inflight = new Map<
+    string,
+    {
+      p: Promise<BlobStat>;
+      listeners: Set<(g: number, s: number) => void>;
+      /** Callers still waiting (see EnsureOptions.signal). */
+      waiters: number;
+      cancel: () => void;
+    }
+  >();
+  /** Scans of outgoing messages, per message object (a fan-out sends one
+   *  object to many peers). */
+  private readonly scanned = new WeakMap<object, Map<string, BlobRef>>();
+  private readonly maxBytes: number;
+  private readonly hasher: () => Hasher;
+
+  constructor(
+    private readonly host: BlobHost,
+    private readonly store: BlobStore,
+    opts: BlobServiceOptions = {}
+  ) {
+    this.maxBytes = opts.maxBlobBytes ?? MAX_BLOB_BYTES;
+    this.hasher = opts.hasher ?? createSha256;
+  }
+
+  // --- public API ---
+
+  async put(
+    bytes: Uint8Array,
+    mime: string,
+    opts: { ttlMs?: number } = {}
+  ): Promise<BlobRef> {
+    if (bytes.length > this.maxBytes) throw new BlobError('too_large');
+    const hash = await sha256Hex(bytes);
+    this.store.put(hash, bytes, mime, opts.ttlMs ?? DEFAULT_BLOB_TTL_MS);
+    return { $blob: hash, mime, size: bytes.length };
+  }
+
+  putHashed(
+    hash: string,
+    bytes: Uint8Array,
+    mime: string,
+    opts: { ttlMs?: number } = {}
+  ): BlobRef {
+    if (!HASH_RE.test(hash)) throw new Error(`not a sha256 hex: ${hash}`);
+    if (bytes.length > this.maxBytes) throw new BlobError('too_large');
+    this.store.put(hash, bytes, mime, opts.ttlMs ?? DEFAULT_BLOB_TTL_MS);
+    return { $blob: hash, mime, size: bytes.length };
+  }
+
+  async putStream(
+    source: BlobSource,
+    mime: string,
+    opts: {
+      ttlMs?: number;
+      onProgress?: (done: number, size: number) => void;
+    } = {}
+  ): Promise<BlobRef> {
+    const size = source.size;
+    if (size > this.maxBytes) throw new BlobError('too_large');
+    const w = this.store.writer(size, mime);
+    const h = this.hasher();
+    try {
+      for (let off = 0; off < size; ) {
+        const chunk = await source.read(
+          off,
+          Math.min(READ_BLOCK_BYTES, size - off)
+        );
+        if (!chunk.length) throw new BlobError('corrupt', 'source ended early');
+        h.update(chunk);
+        await w.write(chunk);
+        off += chunk.length;
+        opts.onProgress?.(off, size);
+      }
+      const hash = h.digestHex();
+      await w.commit(hash, opts.ttlMs ?? DEFAULT_BLOB_TTL_MS);
+      return { $blob: hash, mime, size };
+    } catch (e) {
+      w.abort();
+      throw e;
+    }
+  }
+
+  stat(hash: string): BlobStat | undefined {
+    return this.store.stat(hash);
+  }
+
+  read(hash: string, offset: number, length: number): Promise<Uint8Array> {
+    return this.store.read(hash, offset, length);
+  }
+
+  ensure(ref: BlobRef | string, opts: EnsureOptions = {}): Promise<BlobStat> {
+    const hash = typeof ref === 'string' ? ref : ref.$blob;
+    const have = this.store.stat(hash);
+    if (have) return Promise.resolve(have);
+    const { onProgress, signal } = opts;
+    if (signal?.aborted) return Promise.reject(new BlobError('cancelled'));
+    let entry = this.inflight.get(hash);
+    if (!entry) {
+      const listeners = new Set<(g: number, s: number) => void>();
+      const ctl: FetchControl = { cancelled: false };
+      const p = this.fetchFromSources(
+        hash,
+        (g, s) => {
+          for (const l of listeners) l(g, s);
+        },
+        ctl
+      ).finally(() => this.inflight.delete(hash));
+      entry = {
+        p,
+        listeners,
+        waiters: 0,
+        cancel: () => {
+          ctl.cancelled = true;
+          if (ctl.rid) this.finish(ctl.rid, new BlobError('cancelled'));
+        },
+      };
+      this.inflight.set(hash, entry);
+    }
+    const e = entry;
+    e.waiters++;
+    if (onProgress) e.listeners.add(onProgress);
+    const leave = () => {
+      if (onProgress) e.listeners.delete(onProgress);
+    };
+    if (!signal) {
+      void e.p.finally(leave).catch(() => {});
+      return e.p;
+    }
+    return new Promise<BlobStat>((resolve, reject) => {
+      const onAbort = () => {
+        leave();
+        reject(new BlobError('cancelled'));
+        if (--e.waiters === 0) e.cancel();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      e.p.then(
+        (st) => {
+          signal.removeEventListener('abort', onAbort);
+          leave();
+          resolve(st);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          leave();
+          reject(err);
+        }
       );
     });
   }
 
-  /** Keep `bytes` and serve them; resolves with their sha256 (hex). */
-  async put(bytes: Uint8Array): Promise<string> {
-    if (bytes.byteLength > this.maxBytes)
-      throw new BlobError('too-large', `blob of ${bytes.byteLength} bytes`);
-    const hash = await sha256Hex(bytes);
-    await this.keep(hash, bytes);
-    return hash;
+  async fetch(ref: BlobRef | string): Promise<StoredBlob> {
+    const hash = typeof ref === 'string' ? ref : ref.$blob;
+    if (typeof ref !== 'string' && ref.size > MAX_INLINE_BLOB_BYTES)
+      throw new BlobError(
+        'too_large',
+        'blob too large to fetch whole; use ensure() + read()'
+      );
+    const st = await this.ensure(hash);
+    if (st.size > MAX_INLINE_BLOB_BYTES)
+      throw new BlobError(
+        'too_large',
+        'blob too large to fetch whole; use ensure() + read()'
+      );
+    const bytes = await this.store.read(hash, 0, st.size);
+    return { bytes, mime: st.mime };
   }
 
-  /** The bytes, if this store has them (no network). */
-  async get(hash: string): Promise<Uint8Array | undefined> {
-    const mem = this.memory.get(hash) ?? this.hot.get(hash);
-    if (mem || !this.opts.cache) return mem;
-    const bytes = await this.opts.cache.get(hash);
-    if (bytes) {
-      this.hot.set(hash, bytes);
-      if (this.hot.size > HOT_BLOBS) this.hot.delete(this.hot.keys().next().value!);
+  // --- what passes this peer ---
+
+  /** A message is about to go to `peer` (after projection): what it
+   *  references, it may fetch. */
+  noteEgress(peer: string, msg: MeshMessage): void {
+    if (msg.t === 'tx') {
+      for (const op of msg.ops) this.noteEgress(peer, op);
+    } else if (msg.t === 'op') {
+      const refs = this.refsOf(msg, msg.data);
+      if (!refs.size) return;
+      const retained = this.host.retained(msg.ch);
+      for (const hash of refs.keys())
+        this.allow(
+          peer,
+          hash,
+          retained
+            ? { doc: { rtype: msg.rtype, id: msg.id } }
+            : { expiresAt: this.host.now() + UNRETAINED_ACCESS_MS }
+        );
+    } else if (msg.t === 'sub_ok') {
+      for (const d of msg.docs) {
+        const refs = this.refsOf(d, d.doc);
+        for (const hash of refs.keys())
+          this.allow(peer, hash, { doc: { rtype: d.rtype, id: d.id } });
+      }
     }
-    return bytes;
   }
 
-  async has(hash: string): Promise<boolean> {
-    return (await this.get(hash)) !== undefined;
+  /** A message arrived from `sender`: it can give us what it references. */
+  noteIngress(sender: string, msg: MeshMessage): void {
+    if (msg.t === 'tx') {
+      for (const op of msg.ops) this.noteIngress(sender, op);
+      return;
+    }
+    let value: unknown;
+    if (msg.t === 'op') value = msg.data;
+    else if (msg.t === 'sub_ok') value = msg.docs;
+    else return;
+    const refs = this.refsOf(msg, value);
+    for (const hash of refs.keys()) {
+      const list = (this.sources.get(hash) ?? []).filter((p) => p !== sender);
+      list.push(sender);
+      this.sources.set(hash, list.slice(-8));
+    }
+    if (this.sources.size > 4096) {
+      const oldest = this.sources.keys().next().value;
+      if (oldest !== undefined) this.sources.delete(oldest);
+    }
   }
 
-  /** The bytes of `hash`: from this store, else fetched from `opts.from`
-   *  and kept (and served) from then on. Concurrent fetches share one
-   *  transfer. */
-  fetch(hash: string, opts: FetchOptions): Promise<Uint8Array> {
-    const running = this.pending.get(hash);
-    if (running) return running;
-    const p = (async () => {
-      const have = await this.get(hash);
-      if (have) return have;
-      const bytes = await this.download(hash, opts);
-      await this.keep(hash, bytes);
-      return bytes;
-    })();
-    this.pending.set(hash, p);
-    const clear = () => this.pending.delete(hash);
-    p.then(clear, clear);
-    return p;
+  // --- protocol: serving ---
+
+  handleGet(sender: string, msg: BlobGetMsg): void {
+    const fail = (reason: BlobErrMsg['reason']) =>
+      this.host.send(sender, { t: 'blob_err', rid: msg.rid, reason });
+    if (!HASH_RE.test(msg.hash)) return fail('not_found');
+    if (!this.mayFetch(sender, msg.hash)) return fail('denied');
+    const start = (st: BlobStat) => this.serve(sender, msg, st);
+    const have = this.store.stat(msg.hash);
+    if (have) return start(have);
+    // Pull-through: fetch it in our own name, then serve.
+    if (!this.sources.get(msg.hash)?.some((p) => p !== sender))
+      return fail('not_found');
+    this.ensure(msg.hash).then(start, () => fail('not_found'));
+  }
+
+  handleMore(sender: string, msg: BlobMoreMsg): void {
+    const s = this.serves.get(msg.rid);
+    if (!s || s.peer !== sender || !Number.isInteger(msg.upTo)) return;
+    if (msg.upTo > s.allowed) s.allowed = Math.min(msg.upTo, s.n);
+    this.rearm(msg.rid, s);
+    void this.pump(msg.rid, s);
+  }
+
+  handleCancel(sender: string, msg: BlobCancelMsg): void {
+    const s = this.serves.get(msg.rid);
+    if (s && s.peer === sender) this.endServe(msg.rid);
+  }
+
+  // --- protocol: receiving ---
+
+  handleErr(sender: string, msg: BlobErrMsg): void {
+    const f = this.fetches.get(msg.rid);
+    if (!f || f.from !== sender) return;
+    this.finish(msg.rid, new BlobError(msg.reason));
+  }
+
+  handleFrame(sender: string, frame: Uint8Array): void {
+    const d = decodeFrame(frame);
+    if (!d || d.header.t !== 'blob_chunk') return;
+    const h = d.header as unknown as BlobChunkHeader;
+    const f = this.fetches.get(h.rid);
+    if (!f || f.from !== sender) return;
+    const first = !f.writer;
+    if (
+      !Number.isInteger(h.i) ||
+      !Number.isInteger(h.n) ||
+      !Number.isInteger(h.size) ||
+      h.n < 1 ||
+      h.i !== f.next ||
+      (!first && (h.n !== f.n || h.size !== f.size)) ||
+      h.size < 0 ||
+      h.n !== Math.max(1, Math.ceil(h.size / BLOB_CHUNK_BYTES)) ||
+      d.payload.length > BLOB_CHUNK_BYTES
+    )
+      return this.finish(h.rid, new BlobError('corrupt'));
+    if (h.size > this.maxBytes)
+      return this.finish(h.rid, new BlobError('too_large'));
+    if (first) {
+      f.n = h.n;
+      f.size = h.size;
+      f.mime = typeof h.mime === 'string' ? h.mime : '';
+      try {
+        f.writer = this.store.writer(f.size, f.mime);
+      } catch (e) {
+        return this.finish(h.rid, e as Error);
+      }
+    }
+    const payload = d.payload.slice();
+    f.hasher.update(payload);
+    f.next++;
+    clearTimeout(f.timer);
+    f.timer = this.idleTimer(h.rid);
+    const writer = f.writer!;
+    const last = f.next === f.n;
+    f.chain = f.chain.then(async () => {
+      await writer.write(payload);
+      f.written++;
+      f.progress(Math.min(f.written * BLOB_CHUNK_BYTES, f.size), f.size);
+      if (!last) return this.credit(h.rid, f);
+      const hash = f.hasher.digestHex();
+      if (hash !== f.hash)
+        throw new BlobError(
+          'corrupt',
+          `blob ${f.hash} from ${f.from} failed its hash check`
+        );
+      await writer.commit(f.hash, DEFAULT_BLOB_TTL_MS);
+      f.writer = undefined;
+      this.finish(h.rid, { size: f.size, mime: f.mime });
+    });
+    f.chain.catch((e) => this.finish(h.rid, e as Error));
+  }
+
+  peerGone(peer: string): void {
+    for (const [rid, f] of this.fetches)
+      if (f.from === peer) this.finish(rid, new BlobError('unreachable'));
+    for (const [rid, s] of this.serves) if (s.peer === peer) this.endServe(rid);
   }
 
   close(): void {
-    this.off();
+    for (const rid of [...this.fetches.keys()])
+      this.finish(rid, new BlobError('unreachable'));
+    for (const rid of [...this.serves.keys()]) this.endServe(rid);
   }
 
-  private async keep(hash: string, bytes: Uint8Array): Promise<void> {
-    if (this.opts.cache) await this.opts.cache.put(hash, bytes);
-    else this.memory.set(hash, bytes);
-  }
+  // --- internals ---
 
-  private async serve(req: Req): Promise<Res> {
-    const bytes = await this.get(req.hash);
-    if (!bytes) return { missing: true };
-    if (bytes.byteLength > this.maxBytes) return { tooLarge: true };
-    if (req.op === 'meta')
-      return { size: bytes.byteLength, chunk: this.chunkBytes };
-    const start = req.i * this.chunkBytes;
-    return { d: toBase64(bytes.subarray(start, start + this.chunkBytes)) };
-  }
-
-  private async ask(hash: string, data: Req, opts: FetchOptions): Promise<Res> {
-    for (let attempt = 0; ; attempt++) {
-      if (opts.signal?.aborted) throw new BlobError('aborted', 'aborted');
-      const out = await this.col.request(hash, data, {
-        to: opts.from,
-        timeoutMs: this.timeoutMs,
-        prefer: 'direct',
-      });
-      if (out.status === 'replied') return out.data as Res;
-      if (out.status === 'unreachable')
-        throw new BlobError('unreachable', `${opts.from} is not reachable`);
-      if (attempt >= 1)
-        throw new BlobError(
-          'timeout',
-          out.status === 'error' ? out.reason : `no answer from ${opts.from}`
-        );
+  private refsOf(key: object, value: unknown): Map<string, BlobRef> {
+    let refs = this.scanned.get(key);
+    if (!refs) {
+      // Cheap pre-check on the encoding the transport makes anyway.
+      refs =
+        'data' in key || 'docs' in key
+          ? encode(key as MeshMessage).includes('"$blob"')
+            ? collectBlobRefs(value)
+            : new Map()
+          : collectBlobRefs(value);
+      this.scanned.set(key, refs);
     }
+    return refs;
   }
 
-  private async download(hash: string, opts: FetchOptions): Promise<Uint8Array> {
-    const meta = await this.ask(hash, { op: 'meta', hash }, opts);
-    if ('missing' in meta)
-      throw new BlobError('missing', `${opts.from} doesn't have ${hash}`);
-    if ('tooLarge' in meta || !('size' in meta) || meta.size > this.maxBytes)
-      throw new BlobError('too-large', `${hash} exceeds ${this.maxBytes} bytes`);
-    const { size, chunk } = meta;
-    const out = new Uint8Array(size);
-    const count = Math.ceil(size / chunk);
-    let next = 0;
-    let received = 0;
-    let failed = false;
-    opts.onProgress?.(0, size);
-    const worker = async () => {
-      while (next < count && !failed) {
-        const i = next++;
-        const res = await this.ask(hash, { op: 'chunk', hash, i }, opts);
-        if (!('d' in res))
-          throw new BlobError('missing', `${opts.from} lost ${hash}`);
-        const part = fromBase64(res.d);
-        const at = i * chunk;
-        if (part.byteLength !== Math.min(chunk, size - at))
-          throw new BlobError('corrupt', `chunk ${i} of ${hash} has the wrong size`);
-        out.set(part, at);
-        received += part.byteLength;
-        opts.onProgress?.(received, size);
-      }
-    };
-    await Promise.all(
-      Array.from({ length: Math.min(this.inFlight, count) }, () =>
-        worker().catch((e) => {
-          failed = true;
-          throw e;
-        })
-      )
+  private allow(peer: string, hash: string, a: Access): void {
+    let byHash = this.access.get(peer);
+    if (!byHash) this.access.set(peer, (byHash = new Map()));
+    const now = this.host.now();
+    const list = (byHash.get(hash) ?? []).filter(
+      (x) =>
+        (x.expiresAt === undefined || x.expiresAt > now) &&
+        !(a.doc && x.doc?.rtype === a.doc.rtype && x.doc.id === a.doc.id)
     );
-    if ((await sha256Hex(out)) !== hash)
-      throw new BlobError('corrupt', `${opts.from} sent bytes that aren't ${hash}`);
-    return out;
+    list.push(a);
+    byHash.set(hash, list.slice(-16));
   }
-}
 
-// --- encoding -----------------------------------------------------------------------
+  private mayFetch(peer: string, hash: string): boolean {
+    const list = this.access.get(peer)?.get(hash);
+    if (!list) return false;
+    const now = this.host.now();
+    return list.some((a) =>
+      a.doc
+        ? this.host.canRead(peer, a.doc.rtype, a.doc.id)
+        : (a.expiresAt ?? 0) > now
+    );
+  }
 
-function toBase64(bytes: Uint8Array): string {
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000)
-    s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s);
-}
+  private serve(peer: string, msg: BlobGetMsg, st: BlobStat): void {
+    const n = Math.max(1, Math.ceil(st.size / BLOB_CHUNK_BYTES));
+    const offset =
+      Number.isInteger(msg.offset) && msg.offset! > 0 ? msg.offset! : 0;
+    if (offset % BLOB_CHUNK_BYTES || offset >= Math.max(st.size, 1)) {
+      this.host.send(peer, {
+        t: 'blob_err',
+        rid: msg.rid,
+        reason: 'not_found',
+      });
+      return;
+    }
+    const next = offset / BLOB_CHUNK_BYTES;
+    const window =
+      Number.isInteger(msg.window) && msg.window! > 0 ? msg.window! : undefined;
+    const s: Serve = {
+      peer,
+      hash: msg.hash,
+      size: st.size,
+      mime: st.mime,
+      n,
+      next,
+      allowed: window === undefined ? n : Math.min(n, next + window),
+      pumping: false,
+    };
+    this.serves.get(msg.rid) && this.endServe(msg.rid);
+    this.serves.set(msg.rid, s);
+    this.rearm(msg.rid, s);
+    void this.pump(msg.rid, s);
+  }
 
-function fromBase64(b64: string): Uint8Array {
-  const s = atob(b64);
-  const out = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
-  return out;
-}
-
-/** sha256 as hex: WebCrypto where there is one (secure contexts, Node), a
- *  plain implementation otherwise (a page served over plain http on a LAN). */
-export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  // Typed by hand: the core builds without the DOM lib.
-  const subtle = (
-    globalThis as {
-      crypto?: {
-        subtle?: {
-          digest(alg: string, data: Uint8Array): Promise<ArrayBuffer>;
+  /** Send what the receiver's credit allows, reading the store in blocks. */
+  private async pump(rid: string, s: Serve): Promise<void> {
+    if (s.pumping) return;
+    s.pumping = true;
+    try {
+      while (this.serves.get(rid) === s && s.next < s.allowed) {
+        const off = s.next * BLOB_CHUNK_BYTES;
+        const end = Math.min(off + BLOB_CHUNK_BYTES, s.size);
+        let b = s.block;
+        if (!b || off < b.offset || end > b.offset + b.bytes.length) {
+          const bytes =
+            s.size === 0
+              ? new Uint8Array(0)
+              : await this.store.read(
+                  s.hash,
+                  off,
+                  Math.min(READ_BLOCK_BYTES, s.size - off)
+                );
+          if (this.serves.get(rid) !== s) return;
+          if (bytes.length < end - off) throw new BlobError('not_found');
+          b = s.block = { offset: off, bytes };
+        }
+        const header: BlobChunkHeader = {
+          t: 'blob_chunk',
+          rid,
+          i: s.next,
+          n: s.n,
+          size: s.size,
+          mime: s.mime,
         };
-      };
+        const payload = b.bytes.subarray(off - b.offset, end - b.offset);
+        if (!this.host.sendBinary(s.peer, encodeFrame(header, payload))) {
+          this.host.send(s.peer, { t: 'blob_err', rid, reason: 'unsupported' });
+          this.endServe(rid);
+          return;
+        }
+        s.next++;
+      }
+      if (s.next >= s.n) this.endServe(rid);
+    } catch {
+      if (this.serves.get(rid) === s) {
+        this.host.send(s.peer, { t: 'blob_err', rid, reason: 'not_found' });
+        this.endServe(rid);
+      }
+    } finally {
+      s.pumping = false;
     }
-  ).crypto?.subtle;
-  const digest = subtle
-    ? new Uint8Array(await subtle.digest('SHA-256', bytes))
-    : sha256(bytes);
-  let hex = '';
-  for (const b of digest) hex += b.toString(16).padStart(2, '0');
-  return hex;
-}
-
-const K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-function sha256(msg: Uint8Array): Uint8Array {
-  const len = msg.length;
-  const padded = new Uint8Array(((len + 9 + 63) >> 6) << 6);
-  padded.set(msg);
-  padded[len] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(padded.length - 8, Math.floor(len / 0x20000000));
-  view.setUint32(padded.length - 4, (len << 3) >>> 0);
-  const h = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-    0x1f83d9ab, 0x5be0cd19,
-  ]);
-  const w = new Uint32Array(64);
-  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
-  for (let off = 0; off < padded.length; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4);
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, hh] = h;
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const t1 = (hh + S1 + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const t2 = (S0 + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
-      hh = g;
-      g = f;
-      f = e;
-      e = (d + t1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (t1 + t2) >>> 0;
-    }
-    h[0] += a;
-    h[1] += b;
-    h[2] += c;
-    h[3] += d;
-    h[4] += e;
-    h[5] += f;
-    h[6] += g;
-    h[7] += hh;
   }
-  const out = new Uint8Array(32);
-  const ov = new DataView(out.buffer);
-  for (let i = 0; i < 8; i++) ov.setUint32(i * 4, h[i]);
-  return out;
+
+  /** A receiver that stops asking for more is forgotten after a while. */
+  private rearm(rid: string, s: Serve): void {
+    clearTimeout(s.timer);
+    s.timer = setTimeout(() => this.endServe(rid), BLOB_IDLE_TIMEOUT_MS * 2);
+  }
+
+  private endServe(rid: string): void {
+    const s = this.serves.get(rid);
+    if (!s) return;
+    clearTimeout(s.timer);
+    this.serves.delete(rid);
+  }
+
+  /** Hand the sender more credit once half the window was written. */
+  private credit(rid: string, f: Fetch): void {
+    if (this.fetches.get(rid) !== f) return;
+    const upTo = Math.min(f.n, f.written + BLOB_WINDOW_CHUNKS);
+    if (upTo - f.granted < BLOB_WINDOW_CHUNKS / 2 && upTo < f.n) return;
+    if (upTo <= f.granted) return;
+    f.granted = upTo;
+    this.host.send(f.from, { t: 'blob_more', rid, upTo });
+  }
+
+  private candidates(hash: string): string[] {
+    const out: string[] = [];
+    for (const p of [...(this.sources.get(hash) ?? [])].reverse())
+      if (!out.includes(p)) out.push(p);
+    const up = this.host.upstream();
+    if (up && !out.includes(up)) out.push(up);
+    return out.filter((p) => p !== this.host.id && this.host.linked(p));
+  }
+
+  private async fetchFromSources(
+    hash: string,
+    progress: (got: number, size: number) => void,
+    ctl: FetchControl
+  ): Promise<BlobStat> {
+    let last: Error = new BlobError(
+      'unreachable',
+      `no source for blob ${hash}`
+    );
+    for (const from of this.candidates(hash)) {
+      if (ctl.cancelled) throw new BlobError('cancelled');
+      try {
+        return await this.fetchFrom(from, hash, progress, ctl);
+      } catch (e) {
+        last = e as Error;
+        if (ctl.cancelled) throw new BlobError('cancelled');
+        // Nothing to try elsewhere when we are the ones without room.
+        if (e instanceof BlobError && e.reason === 'too_large') break;
+      }
+    }
+    throw last;
+  }
+
+  private fetchFrom(
+    from: string,
+    hash: string,
+    progress: (got: number, size: number) => void,
+    ctl: FetchControl
+  ): Promise<BlobStat> {
+    return new Promise((resolve, reject) => {
+      const rid = this.host.uuid();
+      ctl.rid = rid;
+      this.fetches.set(rid, {
+        hash,
+        from,
+        next: 0,
+        n: 0,
+        size: 0,
+        mime: '',
+        hasher: this.hasher(),
+        chain: Promise.resolve(),
+        written: 0,
+        granted: BLOB_WINDOW_CHUNKS,
+        timer: this.idleTimer(rid),
+        progress,
+        done: (r) => (r instanceof Error ? reject(r) : resolve(r)),
+      });
+      this.host.send(from, {
+        t: 'blob_get',
+        rid,
+        hash,
+        offset: 0,
+        window: BLOB_WINDOW_CHUNKS,
+      });
+    });
+  }
+
+  private idleTimer(rid: string): ReturnType<typeof setTimeout> {
+    return setTimeout(
+      () => this.finish(rid, new BlobError('timeout')),
+      BLOB_IDLE_TIMEOUT_MS
+    );
+  }
+
+  private finish(rid: string, r: BlobStat | Error): void {
+    const f = this.fetches.get(rid);
+    if (!f) return;
+    this.fetches.delete(rid);
+    clearTimeout(f.timer);
+    if (r instanceof Error) {
+      f.writer?.abort();
+      f.writer = undefined;
+      // Tell the sender to stop (a no-op for one that already finished).
+      if (this.host.linked(f.from))
+        this.host.send(f.from, { t: 'blob_cancel', rid });
+    }
+    f.done(r);
+  }
 }

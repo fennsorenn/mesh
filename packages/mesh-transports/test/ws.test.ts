@@ -1,15 +1,17 @@
 /**
- * End-to-end over real sockets: a backend mesh peer (authority + fake-DB tap)
- * serving a browser-tab peer through WsServerTransport ↔ WsBackendTransport.
+ * End-to-end over real sockets: a backend mesh peer (with a fake-DB tap; it
+ * decides the nodes, which hang off its home) serving a browser-tab peer
+ * through WsServerTransport ↔ WsBackendTransport.
  */
 import { createServer, type Server } from 'http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  blobSource,
   createMeshPeer,
-  makeClientParticipantId,
   type Collection,
   type MeshPeer,
 } from '@fennsorenn/mesh';
+import { makeClientParticipantId } from '@fennsorenn/mesh';
 import { WsServerTransport } from '../src/wsServer.js';
 import { WsBackendTransport } from '../src/wsClient.js';
 
@@ -20,6 +22,9 @@ interface Node {
 }
 
 const SERVER_ID = 'srv-1';
+/** Every node hangs off the server's home; the server's grant covers it. */
+const HOME = { rtype: 'home', id: SERVER_ID };
+const parent = () => HOME;
 const GOOD_TOKEN = 'enrolled-token';
 const authenticate = ({ token }: { token: string }) => token === GOOD_TOKEN;
 
@@ -60,7 +65,7 @@ beforeAll(async () => {
     identity: { peerId: SERVER_ID },
     transports: [transport],
   });
-  serverNodes = backend.collection<Node>('node', { authority: 'self' });
+  serverNodes = backend.collection<Node>('node', { parent });
   serverNodes.onCommitted((c) => {
     if (c.op === 'remove') db.delete(c.id);
     else db.set(c.id, c.doc as Node);
@@ -68,10 +73,8 @@ beforeAll(async () => {
   // One grant covers every tab of this server (grantee = the server peer id).
   backend.grants.grant({
     grantee: SERVER_ID,
-    entityRtype: 'node',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
+    root: HOME,
+    types: ['node'],
     rights: { read: true, update: true, create: true, delete: true },
   });
 
@@ -88,7 +91,7 @@ beforeAll(async () => {
       }),
     ],
   });
-  tabNodes = tab.collection<Node>('node', { authority: SERVER_ID });
+  tabNodes = tab.collection<Node>('node', { parent });
   await waitFor(() => tab.status().peers.some((p) => p.id === SERVER_ID));
 });
 
@@ -101,12 +104,7 @@ afterAll(async () => {
 describe('ws transport pair', () => {
   it('handshakes, snapshots, and streams live ops to the tab', async () => {
     serverNodes.create({ id: 'n1', name: 'first' });
-    await tab.subscribe({
-      entityRtype: 'node',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    await tab.subscribe({ types: ['node'] });
     expect(tabNodes.get('n1')?.name).toBe('first');
 
     serverNodes.set('n1', 'name', 'renamed');
@@ -130,6 +128,46 @@ describe('ws transport pair', () => {
     await waitFor(() => tabNodes.get('n2') === undefined);
     expect(db.has('n2')).toBe(false);
   });
+});
+
+describe('ws transport blobs', () => {
+  it('a tab fetches blob bytes in binary frames, both ways', async () => {
+    // 100 KB: several chunks.
+    const bytes = new Uint8Array(100_000).map((_, i) => (i * 7) & 0xff);
+    const ref = await backend.blobs.put(bytes, 'audio/wav');
+    serverNodes.set('n1', 'audio', ref);
+    await waitFor(() => tabNodes.get('n1')?.audio !== undefined);
+    const got = await tab.blobs.fetch(ref);
+    expect(got.mime).toBe('audio/wav');
+    expect(got.bytes).toEqual(bytes);
+
+    // And a tab's blob, referenced by its write, reaches the server.
+    const up = new Uint8Array(40_000).map((_, i) => (i * 3) & 0xff);
+    const upRef = await tab.blobs.put(up, 'image/png');
+    await tabNodes.update('n1', { thumb: upRef }).ack;
+    const back = await backend.blobs.fetch(upRef);
+    expect(back.bytes).toEqual(up);
+  });
+
+  it('streams a blob past the old 64 MB cap from a tab to the server', async () => {
+    const size = 64 * 1024 * 1024 + 12345;
+    const bytes = new Uint8Array(size);
+    for (let i = 0; i < size; i += 4096) bytes[i] = (i / 4096) & 0xff;
+    const upRef = await tab.blobs.putStream(
+      blobSource(new Blob([bytes])),
+      'application/zip'
+    );
+    await tabNodes.update('n1', { pack: upRef }).ack;
+    const t0 = performance.now();
+    const st = await backend.blobs.ensure(upRef);
+    const ms = performance.now() - t0;
+    console.log(
+      `ws blob ${(size / 1e6).toFixed(0)} MB in ${ms.toFixed(0)} ms = ${(size / 1e3 / ms).toFixed(0)} MB/s`
+    );
+    expect(st.size).toBe(size);
+    const tail = await backend.blobs.read(upRef.$blob, size - 5000, 5000);
+    expect(tail).toEqual(bytes.subarray(size - 5000));
+  }, 60_000);
 });
 
 describe('ws transport authentication', () => {
@@ -218,12 +256,7 @@ describe('ws transport info', () => {
 describe('ws transport: one socket per participant', () => {
   it('a newer socket under the same id replaces the older one, which stays away', async () => {
     const participantId = makeClientParticipantId(SERVER_ID, 'twin');
-    const sub = {
-      entityRtype: 'node',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    };
+    const sub = { types: ['node'] };
     const open = () => {
       const peer = createMeshPeer({
         identity: { peerId: participantId },
@@ -237,7 +270,7 @@ describe('ws transport: one socket per participant', () => {
           }),
         ],
       });
-      return { peer, nodes: peer.collection<Node>('node') };
+      return { peer, nodes: peer.collection<Node>('node', { parent }) };
     };
     const older = open();
     await older.peer.subscribe(sub);

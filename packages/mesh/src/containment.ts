@@ -71,7 +71,26 @@ export class ContainmentIndex {
   /** parentId (or null for roots) → child ids */
   private readonly children = new Map<string | null, Set<string>>();
 
-  constructor(private readonly schema: SchemaProvider) {}
+  /** Where a containment walk goes on from an id this index does not hold,
+   *  or from a held root (null parent). Set by the host; the mesh maps a
+   *  participant address to its server's address, so a participant's home
+   *  counts as below its server's home. Affects coverage (isDescendant) only. */
+  outerParent?: (id: string) => string | undefined;
+
+  constructor(
+    private readonly schema: SchemaProvider,
+    opts?: { outerParent?: (id: string) => string | undefined }
+  ) {
+    this.outerParent = opts?.outerParent;
+  }
+
+  /** The next id up a coverage walk from `id`: its parent, or for an unheld
+   *  id or a held root, `outerParent(id)`. */
+  private walkUp(id: string): string | null {
+    const n = this.nodes.get(id);
+    if (n && n.parentId !== null) return n.parentId;
+    return this.outerParent?.(id) ?? null;
+  }
 
   /** Apply a create/update. Re-parents in the children map when the parent changed. */
   upsert(rtype: string, id: string, data: unknown): void {
@@ -123,7 +142,9 @@ export class ContainmentIndex {
   roots(scope?: string): string[] {
     return [...(this.children.get(null) ?? [])]
       .map((id) => this.nodes.get(id))
-      .filter((n): n is IndexNode => !!n && (scope === undefined || n.scope === scope))
+      .filter(
+        (n): n is IndexNode => !!n && (scope === undefined || n.scope === scope)
+      )
       .sort(byOrder)
       .map((n) => n.id);
   }
@@ -143,13 +164,17 @@ export class ContainmentIndex {
 
   /** Is `childId` at or below `ancestorId`? (rtype unused — containment is
    *  cross-type; the arg keeps the {@link IsDescendant} signature.) */
-  isDescendant = (_rtype: string, childId: string, ancestorId: string): boolean => {
-    let cur = this.nodes.get(childId)?.parentId ?? null;
-    const seen = new Set<string>();
+  isDescendant = (
+    _rtype: string,
+    childId: string,
+    ancestorId: string
+  ): boolean => {
+    let cur = this.walkUp(childId);
+    const seen = new Set<string>([childId]);
     while (cur && !seen.has(cur)) {
       if (cur === ancestorId) return true;
       seen.add(cur);
-      cur = this.nodes.get(cur)?.parentId ?? null;
+      cur = this.walkUp(cur);
     }
     return false;
   };
@@ -174,7 +199,10 @@ export class ContainmentIndex {
         ok: false,
         reason: `parent type '${parent.rtype}' not allowed for '${rtype}'`,
       };
-    if (proposedParentId === id || this.isDescendant(rtype, proposedParentId, id))
+    if (
+      proposedParentId === id ||
+      this.isDescendant(rtype, proposedParentId, id)
+    )
       return { ok: false, reason: 'would create a cycle' };
     return { ok: true };
   }

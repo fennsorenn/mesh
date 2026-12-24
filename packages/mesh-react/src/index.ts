@@ -43,15 +43,24 @@ function selKey(sel: Selector): string {
  *
  *  `skip` lets a hook ignore changes its value does not depend on (e.g. a
  *  preview the app shows some other way), so a high-rate stream of them does
- *  not re-render every reader. Read once per subscription: keep it stable. */
+ *  not re-render every reader. Read once per subscription: keep it stable.
+ *
+ *  `deps` are the values `compute` captures besides the collection (an id, a
+ *  kind): they join the cache key, so a new argument recomputes instead of
+ *  serving the previous argument's value. Primitives only. */
 export function useMeshSelector<T extends object, R>(
   col: Collection<T>,
   sel: Selector,
   compute: (col: Collection<T>) => R,
-  opts?: { skip?: (change: AppliedChange<T>) => boolean }
+  opts?: {
+    skip?: (change: AppliedChange<T>) => boolean;
+    deps?: readonly (string | number | boolean | null | undefined)[];
+  }
 ): R {
   const state = useRef<{ key: string; value: R } | null>(null);
-  const key = `${col.rtype}|${selKey(sel)}`;
+  const key = `${col.rtype}|${selKey(sel)}${
+    opts?.deps ? `|${JSON.stringify(opts.deps)}` : ''
+  }`;
   if (state.current === null || state.current.key !== key)
     state.current = { key, value: compute(col) };
   const subscribe = useCallback(
@@ -61,7 +70,7 @@ export function useMeshSelector<T extends object, R>(
         state.current = { key, value: compute(col) };
         onChange();
       }),
-    // compute is pure over (col, sel) — both captured in key.
+    // compute is pure over (col, sel, deps) — all captured in key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [col, key]
   );

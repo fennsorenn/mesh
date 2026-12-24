@@ -1,7 +1,7 @@
 /**
  * Hybrid logical clock with remote-stamp merge.
  *
- * A monotonic HLC source plus
+ * Extends the single-node monotonic clock from ./sync.ts with
  * `observe()`: folding every received remote stamp in guarantees that stamps
  * minted here order after everything this peer has already seen, even when
  * wall clocks disagree between peers.
@@ -12,7 +12,10 @@ export class HlcClock {
   private lastT = 0;
   private lastC = 0;
 
-  constructor(readonly peerId: string) {}
+  constructor(
+    readonly peerId: string,
+    private readonly now: () => number = Date.now
+  ) {}
 
   /** Fold a remote stamp in so subsequent local stamps order after it. */
   observe(v: HLC): void {
@@ -26,7 +29,7 @@ export class HlcClock {
 
   /** Mint a stamp strictly greater than every stamp minted or observed. */
   tick(): HLC {
-    const now = Date.now();
+    const now = this.now();
     if (now > this.lastT) {
       this.lastT = now;
       this.lastC = 0;

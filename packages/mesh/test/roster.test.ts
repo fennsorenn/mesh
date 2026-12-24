@@ -50,10 +50,8 @@ function captured(t: MeshTransport): MeshTransport & { link: () => PeerLink } {
 const ALL = { read: true, update: true, create: true, delete: true };
 const grant = (grantee: string) => ({
   grantee,
-  entityRtype: 'doc',
-  entityId: '*',
-  includeDescendants: false,
-  pathPrefix: '',
+  root: { rtype: 'home', id: 'S1' },
+  types: ['doc'],
   rights: ALL,
 });
 

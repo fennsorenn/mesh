@@ -1,218 +1,195 @@
 /**
- * Whitelist grants with field-level reads (principle 9).
+ * Whitelist grants as (root, types, rights) (principle 9).
  *
- * Unit tests for the pure projection functions, then a matrix over a real peer
- * pair: what a subscriber receives through each message type (snapshot, live
- * op, relayed op, ack/nack, tombstone, ephemeral overlay) under whole-doc,
- * field-level and no grants, and how field-level writers are admitted.
+ * Unit tests for the pure functions (subscription overlap, delegation chains,
+ * the grant store), then a matrix over a real peer pair: the root rule, what
+ * a subscriber receives — a document whole or not at all — through each
+ * message type (snapshot, live op, ack/nack, tombstone), and how writers are
+ * admitted (the right on the whole document).
  */
 import { describe, expect, it } from 'vitest';
 import type { Grant, Subscription } from '../src/sync.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import {
+  applyChains,
+  GrantStore,
   grantOverlapsSubscription,
-  projectOp,
-  projectValue,
-  readScope,
 } from '../src/grants.js';
-import type { OpEnvelope } from '../src/wire.js';
+import { home, RUCD } from './grantShapes.js';
 
-const noTree = () => false;
+/** Tree: home A ⊃ root ⊃ kid; other sits elsewhere. */
+const parents: Record<string, string> = { root: 'A', kid: 'root' };
+const tree = (_rt: string, child: string, anc: string): boolean => {
+  for (let cur = parents[child]; cur; cur = parents[cur])
+    if (cur === anc) return true;
+  return false;
+};
 
-const grant = (over: Partial<Grant>): Grant => ({
+const grant = (over: Partial<Grant> = {}): Grant => ({
+  id: 'g',
+  issuer: 'A',
   grantee: 'B',
-  entityRtype: 'conn',
-  entityId: '*',
-  includeDescendants: false,
-  pathPrefix: '',
+  root: { rtype: 'node', id: 'root' },
+  types: ['node'],
   rights: { read: true },
   ...over,
 });
 
-const allSub: Subscription = {
-  entityRtype: 'conn',
-  entityId: '*',
-  includeDescendants: false,
-  pathPrefix: '',
-};
-
-describe('readScope / projectValue', () => {
-  const doc = {
-    id: 'c1',
-    label: 'Studio',
-    settings: { host: 'localhost', port: 4455, audio: { gain: 2 } },
-    secret: { password: 'pw' },
-  };
-
-  it('a permissive prefix grants the whole document', () => {
-    const s = readScope([grant({})], 'conn', 'c1', noTree);
-    expect(s).toEqual({ kind: 'all' });
-    expect(projectValue(doc, s)).toBe(doc);
-  });
-
-  it('no read grant reads nothing', () => {
-    const s = readScope(
-      [grant({ rights: { update: true } })],
-      'conn',
-      'c1',
-      noTree
-    );
-    expect(s.kind).toBe('none');
-    expect(projectValue(doc, s)).toBeUndefined();
-  });
-
-  it('field grants select subtrees at any depth', () => {
-    const s = readScope(
-      [grant({ pathPrefix: 'label' }), grant({ pathPrefix: 'settings.audio' })],
-      'conn',
-      'c1',
-      noTree
-    );
-    expect(projectValue(doc, s)).toEqual({
-      label: 'Studio',
-      settings: { audio: { gain: 2 } },
-    });
-  });
-
-  it('a covering prefix absorbs narrower ones', () => {
-    const s = readScope(
-      [
-        grant({ pathPrefix: 'settings' }),
-        grant({ pathPrefix: 'settings.port' }),
-      ],
-      'conn',
-      'c1',
-      noTree
-    );
-    expect(s).toEqual({ kind: 'paths', prefixes: ['settings'] });
-  });
-
-  it('projects a value found below the document root', () => {
-    const s = readScope(
-      [grant({ pathPrefix: 'settings.audio' })],
-      'conn',
-      'c1',
-      noTree
-    );
-    // The value at 'settings': only its audio subtree is readable.
-    expect(projectValue(doc.settings, s, 'settings')).toEqual({
-      audio: { gain: 2 },
-    });
-    // The value at 'settings.audio.gain' is inside the grant: whole.
-    expect(projectValue(2, s, 'settings.audio.gain')).toBe(2);
-    // A sibling path is not readable at all.
-    expect(projectValue(4455, s, 'settings.port')).toBeUndefined();
-  });
-
-  it('grants for another entity do not apply', () => {
-    const s = readScope([grant({ entityId: 'c2' })], 'conn', 'c1', noTree);
-    expect(s.kind).toBe('none');
-  });
-});
-
-describe('projectOp', () => {
-  const op = (over: Partial<OpEnvelope>): OpEnvelope => ({
-    t: 'op',
-    rtype: 'conn',
-    op: 'patch',
-    id: 'c1',
-    origin: 'A',
-    ch: 'committed',
-    ...over,
-  });
-  const labelOnly = readScope(
-    [grant({ pathPrefix: 'label' })],
-    'conn',
-    'c1',
-    noTree
-  );
-
-  it('drops a patch outside the scope', () => {
-    expect(
-      projectOp(op({ path: 'secret.password', data: 'x' }), labelOnly)
-    ).toBeNull();
-  });
-
-  it('keeps a patch inside the scope unchanged', () => {
-    const e = op({ path: 'label', data: 'New' });
-    expect(projectOp(e, labelOnly)).toBe(e);
-  });
-
-  it('narrows a merge-patch and an upsert to the scope', () => {
-    expect(
-      projectOp(
-        op({ data: { label: 'L', secret: { password: 'x' } } }),
-        labelOnly
-      )?.data
-    ).toEqual({ label: 'L' });
-    expect(
-      projectOp(
-        op({
-          op: 'upsert',
-          data: { id: 'c1', label: 'L', secret: { password: 'x' } },
-        }),
-        labelOnly
-      )?.data
-    ).toEqual({ label: 'L' });
-  });
-
-  it('drops a merge-patch that touches nothing readable', () => {
-    expect(
-      projectOp(op({ data: { secret: { password: 'x' } } }), labelOnly)
-    ).toBeNull();
-  });
-
-  it('delivers removes to anyone who can read part of the entity', () => {
-    const e = op({ op: 'remove' });
-    expect(projectOp(e, labelOnly)).toBe(e);
-    expect(projectOp(e, { kind: 'none' })).toBeNull();
-  });
-});
-
 describe('grantOverlapsSubscription', () => {
-  it('admits a whole-doc subscription when only a field is granted', () => {
-    expect(
-      grantOverlapsSubscription(grant({ pathPrefix: 'label' }), allSub, noTree)
-    ).toBe(true);
+  const sub = (root?: string, types = ['node']): Subscription => ({
+    types,
+    ...(root ? { root: { rtype: 'node', id: root } } : {}),
   });
 
-  it('refuses without a read right or for another rtype', () => {
+  it('types must intersect, and a read right is needed', () => {
+    expect(grantOverlapsSubscription(grant(), sub(), tree)).toBe(true);
+    expect(
+      grantOverlapsSubscription(grant(), sub(undefined, ['other']), tree)
+    ).toBe(false);
+    expect(
+      grantOverlapsSubscription(
+        grant(),
+        sub(undefined, ['other', 'node']),
+        tree
+      )
+    ).toBe(true);
     expect(
       grantOverlapsSubscription(
         grant({ rights: { update: true } }),
-        allSub,
-        noTree
+        sub(),
+        tree
       )
-    ).toBe(false);
-    expect(
-      grantOverlapsSubscription(grant({ entityRtype: 'other' }), allSub, noTree)
     ).toBe(false);
   });
 
-  it('refuses disjoint path prefixes', () => {
-    expect(
-      grantOverlapsSubscription(
-        grant({ pathPrefix: 'label' }),
-        { ...allSub, pathPrefix: 'secret' },
-        noTree
-      )
-    ).toBe(false);
+  it('roots overlap when one is at or below the other', () => {
+    expect(grantOverlapsSubscription(grant(), sub('root'), tree)).toBe(true);
+    expect(grantOverlapsSubscription(grant(), sub('kid'), tree)).toBe(true);
+    // A subscription above the grant's root still overlaps it.
+    expect(grantOverlapsSubscription(grant(), sub('A'), tree)).toBe(true);
+    expect(grantOverlapsSubscription(grant(), sub('other'), tree)).toBe(false);
+  });
+});
+
+describe('applyChains', () => {
+  // A issued B the grant `g`; B narrows it for its tabs.
+  const g = grant({ id: 'g', grantee: 'B', rights: RUCD });
+  const chain = (over: Partial<Grant>): Grant =>
+    grant({
+      id: 'n',
+      issuer: 'B',
+      grantee: 'B#t',
+      narrows: 'g',
+      rights: { read: true },
+      ...over,
+    });
+
+  it("a valid chain grant replaces the grant to the participant's server", () => {
+    const n = chain({});
+    expect(applyChains([g], [n], 'B#t', tree)).toEqual([n]);
+    // Without one, the grant to the server does not reach its participant.
+    expect(applyChains([g], [], 'B#t', tree)).toEqual([]);
+    expect(applyChains([g], [chain({ grantee: 'B#u' })], 'B#t', tree)).toEqual(
+      []
+    );
+  });
+
+  it('a chain grant to the server covers all its participants', () => {
+    const n = chain({ grantee: 'B' });
+    expect(applyChains([g], [n], 'B#t', tree)).toEqual([n]);
+    expect(applyChains([g], [n], 'B#u', tree)).toEqual([n]);
+  });
+
+  it('invalid chain grants are ignored', () => {
+    for (const bad of [
+      chain({ narrows: 'unknown' }),
+      chain({ types: ['node', 'other'] }),
+      chain({ root: { rtype: 'home', id: 'A' } }),
+      chain({ rights: { read: true, delete: true }, root: g.root }),
+      // Issued by a server that isn't the participant's: no re-sharing.
+      chain({ issuer: 'C' }),
+    ])
+      expect(
+        applyChains(
+          [grant({ ...g, rights: { read: true } })],
+          [bad],
+          'B#t',
+          tree
+        )
+      ).toEqual([]);
+  });
+
+  it("other grants stay, and a server's own grants are applied as they are", () => {
+    const direct = grant({ id: 'd', grantee: 'B#t' });
+    const own = grant({ id: 'o', issuer: 'B', grantee: 'B' });
+    expect(applyChains([g, direct, own], [chain({})], 'B#t', tree)).toEqual([
+      chain({}),
+      direct,
+      own,
+    ]);
+    // A server itself: no chains apply.
+    expect(applyChains([g], [chain({ grantee: 'B' })], 'B', tree)).toEqual([g]);
+  });
+});
+
+describe('GrantStore', () => {
+  it('issues with its issuer, replaces by id, removes, and serves per participant', () => {
+    let changes = 0;
+    const store = new GrantStore('S', () => changes++);
+    const id = store.add({
+      grantee: 'S',
+      root: home('S'),
+      types: ['doc'],
+      rights: { read: true },
+    });
+    expect(store.list()).toEqual([
+      {
+        id,
+        issuer: 'S',
+        grantee: 'S',
+        root: home('S'),
+        types: ['doc'],
+        rights: { read: true },
+      },
+    ]);
+    store.add({
+      id: 'tabs',
+      grantee: 'S',
+      root: home('S'),
+      types: ['doc'],
+      rights: { read: true },
+    });
+    store.add({
+      id: 'tabs',
+      grantee: 'S',
+      root: home('S'),
+      types: ['doc'],
+      rights: RUCD,
+    });
+    expect(store.list()).toHaveLength(2);
+    expect(store.list().find((g) => g.id === 'tabs')?.rights).toEqual(RUCD);
+    expect(store.for('S#t').map((g) => g.id)).toEqual([id, 'tabs']);
+    expect(store.for('X#t')).toEqual([]);
+    expect(store.remove('tabs')).toBe(true);
+    expect(store.remove('tabs')).toBe(false);
+    expect(store.for('S#t').map((g) => g.id)).toEqual([id]);
+    expect(changes).toBe(4);
   });
 });
 
 // --- peer-level matrix --------------------------------------------------------
 
-interface Conn {
+interface Node {
   id: string;
+  parentId?: string | null;
   label?: string;
-  settings?: { host?: string; port?: number };
-  secret?: { password?: string };
+  secret?: string;
   [k: string]: unknown;
 }
 
-/** A: the server holding the data. B: a participant with whatever grants the
- *  test issues (not A's home — so everything A sends B is projected). */
+/** A: the server holding the data, a tree under its home. B: a participant
+ *  with whatever grants the test issues. */
 function pair() {
   const lb = createLoopbackPair('A', 'B');
   const a = createMeshPeer({
@@ -225,205 +202,218 @@ function pair() {
     transports: [lb.b],
     ackTimeoutMs: 60,
   });
-  const ca = a.collection<Conn>('conn');
-  const cb = b.collection<Conn>('conn', { authority: 'A' });
-  return { a, b, ca, cb, flush: lb.flush };
+  const parent = (n: Node) =>
+    n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
+  const na = a.collection<Node>('node', { parent });
+  const nb = b.collection<Node>('node', { parent });
+  na.create({ id: 'root', label: 'Root', secret: 'r' });
+  na.create({ id: 'kid', parentId: 'root', label: 'Kid', secret: 'k' });
+  na.create({ id: 'other', label: 'Other', secret: 'pw' });
+  const flush = async () => {
+    for (let i = 0; i < 4; i++) await lb.flush();
+  };
+  return { a, b, na, nb, flush };
 }
 
-const full: Conn = {
-  id: 'c1',
-  label: 'Studio',
-  settings: { host: 'localhost', port: 4455 },
-  secret: { password: 'pw' },
-};
+const atRoot = (rights: Record<string, boolean>, types = ['node']) => ({
+  grantee: 'B',
+  root: { rtype: 'node', id: 'root' },
+  types,
+  rights,
+});
+const subNodes = { types: ['node'] };
 
-describe('peer: field-level reads', () => {
-  it('snapshot and live ops carry only the granted fields', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ pathPrefix: 'label' }));
-    a.grants.grant(grant({ pathPrefix: 'settings' }));
-    await b.subscribe(allSub);
-    expect(cb.get('c1')).toEqual({
-      label: 'Studio',
-      settings: { host: 'localhost', port: 4455 },
-    });
+describe('peer: the root rule', () => {
+  it('read and update the root, create and delete inside, never delete the root', async () => {
+    const { a, b, na, nb, flush } = pair();
+    a.grants.grant(atRoot(RUCD));
+    await b.subscribe(subNodes);
+    expect(nb.get('root')?.label).toBe('Root');
+    expect(nb.get('kid')?.label).toBe('Kid');
 
-    ca.set('c1', 'secret.password', 'changed');
-    ca.set('c1', 'label', 'Renamed');
-    ca.update('c1', {
-      settings: { port: 4456 },
-      secret: { password: 'again' },
-    });
+    expect((await nb.set('root', 'label', 'R2').ack).status).toBe('acked');
+    expect(
+      (await nb.create({ id: 'new', parentId: 'root', label: 'N' }).ack).status
+    ).toBe('acked');
+    expect((await nb.remove('kid').ack).status).toBe('acked');
+    expect((await nb.remove('root').ack).status).toBe('rejected');
     await flush();
-    expect(cb.get('c1')).toEqual({
-      label: 'Renamed',
-      settings: { host: 'localhost', port: 4456 },
-    });
-    expect(JSON.stringify(cb.get('c1'))).not.toContain('again');
+    expect(na.get('root')?.label).toBe('R2');
+    expect(na.get('new')).toBeDefined();
+    expect(na.get('kid')).toBeUndefined();
+    expect(na.get('root')).toBeDefined();
+    // Outside the root: neither a create beside it nor a write elsewhere.
+    expect((await nb.create({ id: 'beside', label: 'x' }).ack).status).toBe(
+      'rejected'
+    );
+    expect(na.get('beside')).toBeUndefined();
   });
 
-  it('a whole-document replace reaches the subscriber projected', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ pathPrefix: 'label' }));
-    await b.subscribe(allSub);
-    ca.set('c1', '', {
-      ...full,
-      label: 'Swapped',
-      secret: { password: 'new' },
-    });
-    await flush();
-    expect(cb.get('c1')).toEqual({ label: 'Swapped' });
+  it('the types list filters, the root included', async () => {
+    const { a, b, na, nb } = pair();
+    a.grants.grant(atRoot({ read: true }));
+    a.grants.grant(atRoot(RUCD, ['mark']));
+    await b.subscribe(subNodes);
+    expect((await nb.set('kid', 'label', 'K2').ack).status).toBe('rejected');
+    expect(na.get('kid')?.label).toBe('Kid');
   });
 
-  it('ephemeral overlays are projected too', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ pathPrefix: 'label' }));
-    await b.subscribe({ ...allSub, channels: ['preview'] } as never);
-    ca.set('c1', 'secret.password', 'peek', { channel: 'preview' });
-    ca.set('c1', 'label', 'Dragging', { channel: 'preview' });
+  it('a document sharing the root id is readable and updatable, not deletable', async () => {
+    // Like node_stream: a document of another type keyed by its node's id,
+    // with no parent of its own; the index entry is the node's.
+    const { a, b, flush } = pair();
+    // No parent of its own: the walk starts at the node's index entry, so
+    // the mark is decided by the node's home, A.
+    const ma = a.collection<Node>('mark', {});
+    const mb = b.collection<Node>('mark', {});
+    ma.create({ id: 'root', label: 'm' });
+    a.grants.grant(atRoot(RUCD, ['node', 'mark']));
+    await b.subscribe({ types: ['node', 'mark'] });
+    expect(mb.get('root')?.label).toBe('m');
+    expect((await mb.set('root', 'label', 'm2').ack).status).toBe('acked');
+    expect((await mb.remove('root').ack).status).toBe('rejected');
     await flush();
-    expect(cb.get('c1')?.secret).toBeUndefined();
-    expect(cb.get('c1')?.label).toBe('Dragging');
-  });
-
-  it('a subscription without any read grant gets nothing, and waits', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ rights: { update: true } }));
-    let resolved = false;
-    void b.subscribe(allSub).then(() => (resolved = true));
-    await flush();
-    expect(resolved).toBe(false);
-    expect(cb.get('c1')).toBeUndefined();
-    // A read grant arriving later admits it: snapshot, then live ops.
-    a.grants.grant(grant({ pathPrefix: 'label' }));
-    await flush();
-    expect(resolved).toBe(true);
-    expect(cb.get('c1')).toEqual({ label: 'Studio' });
-  });
-
-  it('revoking a grant stops delivery immediately and retracts what it covered', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    const gid = a.grants.grant(grant({}));
-    await b.subscribe(allSub);
-    expect(cb.get('c1')?.label).toBe('Studio');
-    a.grants.revoke(gid);
-    ca.set('c1', 'label', 'After revoke');
-    await flush();
-    // Not 'After revoke' (no delivery), and not the stale copy either.
-    expect(cb.get('c1')).toBeUndefined();
+    expect(ma.get('root')?.label).toBe('m2');
   });
 });
 
-describe('peer: field-level writes', () => {
-  it('a merge-patch passes when every leaf is writable', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ rights: { read: true } }));
-    a.grants.grant(grant({ pathPrefix: 'settings', rights: { update: true } }));
-    await b.subscribe(allSub);
-    const ok = cb.update('c1', { settings: { port: 1 } });
-    expect((await ok.ack).status).toBe('acked');
+describe('peer: per-document reads', () => {
+  it('a document is delivered whole or not at all', async () => {
+    const { a, b, na, nb, flush } = pair();
+    a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    expect(nb.get('root')).toEqual({ id: 'root', label: 'Root', secret: 'r' });
+    expect(nb.get('other')).toBeUndefined();
+    na.set('kid', 'secret', 'k2');
+    na.set('other', 'secret', 'changed');
+    na.set('other', '', { id: 'other', label: 'Swapped' });
     await flush();
-    expect(ca.get('c1')?.settings?.port).toBe(1);
+    expect(nb.get('kid')?.secret).toBe('k2');
+    expect(nb.get('other')).toBeUndefined();
   });
 
-  it('a merge-patch with an unwritable leaf is rejected whole', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ rights: { read: true } }));
-    a.grants.grant(grant({ pathPrefix: 'settings', rights: { update: true } }));
-    await b.subscribe(allSub);
-    const res = await cb.update('c1', { settings: { port: 2 }, label: 'X' })
-      .ack;
-    expect(res.status).toBe('rejected');
+  it('a subscription without any read grant gets nothing, and waits', async () => {
+    const { a, b, nb, flush } = pair();
+    a.grants.grant(atRoot({ update: true }));
+    let resolved = false;
+    void b.subscribe(subNodes).then(() => (resolved = true));
     await flush();
-    expect(ca.get('c1')?.settings?.port).toBe(4455);
-    expect(ca.get('c1')?.label).toBe('Studio');
+    expect(resolved).toBe(false);
+    expect(nb.get('root')).toBeUndefined();
+    a.grants.grant(atRoot({ read: true }));
+    await flush();
+    expect(resolved).toBe(true);
+    expect(nb.get('kid')?.label).toBe('Kid');
   });
 
-  it("a partial-view writer's upsert only lands on the paths it may write", async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ pathPrefix: 'label' }));
-    a.grants.grant(grant({ pathPrefix: 'settings' }));
-    a.grants.grant(grant({ pathPrefix: 'settings', rights: { update: true } }));
-    await b.subscribe(allSub);
-    // B holds a partial view and writes it back whole (e.g. an undo).
-    const view = cb.get('c1')!;
-    cb.set('c1', '', {
-      ...view,
-      label: 'Not mine',
-      settings: { host: 'h2', port: 9 },
+  it('revoking a grant stops delivery immediately, and the reader forgets what it covered', async () => {
+    const { a, b, na, nb, flush } = pair();
+    const id = a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    expect(nb.get('root')?.label).toBe('Root');
+    a.grants.revoke(id);
+    na.set('root', 'label', 'After revoke');
+    await flush();
+    // The grant was B's reason to hold it (a cache): gone, no tombstone.
+    expect(nb.get('root')).toBeUndefined();
+    expect(nb.replica.isTombstoned('root')).toBe(false);
+  });
+});
+
+describe('peer: grant changes on a live subscription', () => {
+  it('a new grant delivers what it covers without anyone writing to it', async () => {
+    const { a, b, nb, flush } = pair();
+    a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    expect(nb.get('other')).toBeUndefined();
+    a.grants.grant({
+      grantee: 'B',
+      root: { rtype: 'node', id: 'other' },
+      types: ['node'],
+      rights: { read: true },
     });
     await flush();
-    const doc = ca.get('c1')!;
-    expect(doc.settings).toEqual({ host: 'h2', port: 9 });
-    expect(doc.label).toBe('Studio'); // readable, not writable
-    expect(doc.secret).toEqual({ password: 'pw' }); // invisible, untouched
+    expect(nb.get('other')?.label).toBe('Other');
+    expect(nb.get('kid')?.label).toBe('Kid'); // the first grant still serves
   });
 
-  it('write-only: a field can be set without ever being read back', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ pathPrefix: 'label' }));
-    a.grants.grant(grant({ pathPrefix: 'secret', rights: { update: true } }));
-    await b.subscribe(allSub);
-    expect((await cb.set('c1', 'secret.password', 'typed').ack).status).toBe(
-      'acked'
-    );
+  it('widening a grant from read to read and update lets the writer write', async () => {
+    const { a, b, na, nb, flush } = pair();
+    const id = a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    expect((await nb.set('kid', 'label', 'K2').ack).status).toBe('rejected');
+    a.grants.revoke(id);
+    a.grants.grant(atRoot(RUCD));
     await flush();
-    expect(ca.get('c1')?.secret?.password).toBe('typed');
-    // A later change by someone else never reaches B.
-    ca.set('c1', 'secret.password', 'rotated');
+    expect(nb.get('kid')?.label).toBe('Kid');
+    expect((await nb.set('kid', 'label', 'K3').ack).status).toBe('acked');
     await flush();
-    expect(cb.get('c1')?.secret?.password).toBe('typed'); // B's own write, nothing more
+    expect(na.get('kid')?.label).toBe('K3');
+  });
+
+  it('moving a document out of the granted root is refused at once', async () => {
+    const { a, b, na, nb, flush } = pair();
+    a.grants.grant(atRoot(RUCD));
+    await b.subscribe(subNodes);
+    const started = Date.now();
+    const outcome = await nb.update('kid', { parentId: null }).ack;
+    expect(outcome.status).toBe('rejected');
+    expect(Date.now() - started).toBeLessThan(50); // not the 60 ms timeout
+    await flush();
+    expect(na.get('kid')?.parentId).toBe('root');
+    expect(nb.get('kid')?.parentId).toBe('root');
+  });
+});
+
+describe('peer: whole-document writes', () => {
+  it('a whole upsert from a writer without update is refused', async () => {
+    const { a, b, na, nb, flush } = pair();
+    a.grants.grant(atRoot({ read: true, create: true }));
+    await b.subscribe(subNodes);
+    const view = nb.get('kid')!;
+    const res = await nb.set('kid', '', { ...view, label: 'Replaced' }).ack;
+    expect(res.status).toBe('rejected');
+    await flush();
+    expect(na.get('kid')?.label).toBe('Kid');
+    // Creating inside is what it may do.
+    expect(
+      (await nb.create({ id: 'new', parentId: 'kid', label: 'N' }).ack).status
+    ).toBe('acked');
   });
 });
 
 describe('peer: the nack leak', () => {
-  it('a rejected write learns only what the writer may read', async () => {
-    const { a, b, ca, cb } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ pathPrefix: 'label' }));
-    await b.subscribe(allSub);
-    // No update grant: rejected. The nack must not carry the secret.
-    const res = await cb.set('c1', 'label', 'Nope').ack;
+  it('a rejected write carries the current document only to a reader', async () => {
+    const { a, b, nb } = pair();
+    a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    const res = await nb.set('kid', 'label', 'Nope').ack;
     expect(res.status).toBe('rejected');
-    const current = (res as { current?: Conn }).current;
-    expect(current).toEqual({ label: 'Studio' });
-    expect(JSON.stringify(cb.get('c1'))).not.toContain('pw');
+    expect((res as { current?: Node }).current?.label).toBe('Kid');
   });
 
-  it('a writer without any read grant gets no value at all', async () => {
-    const { a, b, ca, cb, flush } = pair();
-    ca.create(full);
-    a.grants.grant(grant({ pathPrefix: 'label', rights: { read: true } }));
-    await b.subscribe(allSub);
-    a.grants.grant(grant({ entityId: 'c2', rights: { read: true } }));
-    ca.create({ id: 'c2', label: 'other', secret: { password: 'zz' } });
-    await flush();
-    // B may read c2 but not write it: the rejection carries c2 projected —
-    // whole here — and never c1's hidden fields.
-    const res = await cb.set('c2', 'label', 'x').ack;
+  it('a writer that may not read the document learns nothing of it', async () => {
+    const { a, b, nb } = pair();
+    a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    // `other` is outside B's grant: the refusal carries no value. B holds no
+    // copy, so it writes the whole document — placed under A's home, which
+    // makes the write A's to decide (a path write to a document B doesn't
+    // hold has no tree, and is applied nowhere).
+    const res = await nb.set('other', '', { id: 'other', label: 'x' }).ack;
     expect(res.status).toBe('rejected');
     expect(JSON.stringify(res)).not.toContain('"pw"');
+    expect((res as { current?: Node }).current).toBeUndefined();
   });
 });
 
 describe('peer: tombstone scoping', () => {
   const parent = (n: { parentId?: string | null }) =>
-    n.parentId ? { rtype: 'node', id: n.parentId } : null;
-  const subtree = (root: string): Grant => ({
+    n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
+  const subtree = (root: string) => ({
     grantee: 'B',
-    entityRtype: '*',
-    entityId: root,
-    includeDescendants: true,
-    pathPrefix: '',
+    root: { rtype: 'node', id: root },
+    types: ['node'],
     rights: { read: true },
   });
 
@@ -458,16 +448,52 @@ describe('peer: tombstone scoping', () => {
       if (out?.t === 'sub_ok') seen = (out.tombstones ?? []).map((t) => t.id);
       return out;
     };
-    await b.subscribe({
-      entityRtype: 'node',
-      entityId: 'mine',
-      includeDescendants: true,
-      pathPrefix: '',
-    });
+    await b.subscribe({ types: ['node'], root: { rtype: 'node', id: 'mine' } });
+    // Both lie in A's own home, where A's snapshot is complete: a
+    // document's absence says it is gone, so no tombstone goes out — and
+    // none outside B's grant leaks either.
+    expect(seen).toEqual([]);
+  });
+
+  it("outside a complete scope, a snapshot's tombstones are filtered by the subscriber's grants", async () => {
+    // A holds documents of another home (H) it caches with no current
+    // subscription to H: its snapshot is not complete there, so its
+    // tombstones go out — only those inside B's grant.
+    const lb = createLoopbackPair('A', 'B');
+    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    type N = { id: string; parentId?: string | null };
+    const atH = (n: N) =>
+      n.parentId ? { rtype: 'node', id: n.parentId } : home('H');
+    const na = a.collection<N>('node', { parent: atH });
+    b.collection<N>('node', { parent: atH });
+    const v = (t: number) => ({ t, c: 0, n: 'H' });
+    na.put({ id: 'mine', parentId: null }, { v: v(1) });
+    na.put({ id: 'theirs', parentId: null }, { v: v(1) });
+    na.putTombstone('mine-child', v(2), ['mine', home('H').id]);
+    na.putTombstone('theirs-child', v(2), ['theirs', home('H').id]);
+    a.grants.grant(subtree('mine'));
+
+    let seen: string[] | undefined;
+    const original = (
+      a as unknown as { egress: (p: string, m: unknown) => unknown }
+    ).egress.bind(a);
+    (a as unknown as { egress: (p: string, m: unknown) => unknown }).egress = (
+      p,
+      m
+    ) => {
+      const out = original(p, m) as {
+        t?: string;
+        tombstones?: { id: string }[];
+      } | null;
+      if (out?.t === 'sub_ok') seen = (out.tombstones ?? []).map((t) => t.id);
+      return out;
+    };
+    await b.subscribe({ types: ['node'] });
     expect(seen).toEqual(['mine-child']);
   });
 
-  it('a tombstone without known ancestry reaches only rtype-wide grants', async () => {
+  it('a tombstone without known ancestry reaches no rooted grant', async () => {
     const lb = createLoopbackPair('A', 'B');
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
@@ -478,13 +504,64 @@ describe('peer: tombstone scoping', () => {
     nb.put({ id: 'orphan', parentId: 'root' }, { v: { t: 1, c: 0, n: 'A' } });
     na.putTombstone('orphan', { t: 99, c: 0, n: 'A' }); // no ancestry
     a.grants.grant(subtree('root'));
-    await b.subscribe({
-      entityRtype: 'node',
-      entityId: 'root',
-      includeDescendants: true,
-      pathPrefix: '',
+    let seen: string[] | undefined;
+    const original = (
+      a as unknown as { egress: (p: string, m: unknown) => unknown }
+    ).egress.bind(a);
+    (a as unknown as { egress: (p: string, m: unknown) => unknown }).egress = (
+      p,
+      m
+    ) => {
+      const out = original(p, m) as {
+        t?: string;
+        tombstones?: { id: string }[];
+      } | null;
+      if (out?.t === 'sub_ok') seen = (out.tombstones ?? []).map((t) => t.id);
+      return out;
+    };
+    await b.subscribe({ types: ['node'], root: { rtype: 'node', id: 'root' } });
+    expect(seen).toEqual([]);
+    // The tombstone is withheld (A can't prove it is inside B's subtree
+    // grant), but A's snapshot is complete for A's home, where B places the
+    // orphan: B forgets its copy, and holds no tombstone for it.
+    expect(nb.get('orphan')).toBeUndefined();
+    expect(nb.replica.isTombstoned('orphan')).toBe(false);
+  });
+});
+
+describe("peer: a participant's home sits under its server's home", () => {
+  it('a grant rooted at the server home covers documents under a tab home', async () => {
+    // Like viewer_presence: each tab's document hangs off its own home.
+    const pairs = ['S#t1', 'S#t2'].map((id) => createLoopbackPair('S', id));
+    const s = createMeshPeer({
+      identity: { peerId: 'S' },
+      transports: pairs.map((p) => p.a),
     });
-    // Withheld: A can't prove the tombstone is inside B's subtree grant.
-    expect(nb.get('orphan')).toBeDefined();
+    const tabs = ['S#t1', 'S#t2'].map((id, i) =>
+      createMeshPeer({ identity: { peerId: id }, transports: [pairs[i].b] })
+    );
+    type P = { id: string; tab: string };
+    const parent = (d: P) => home(d.tab);
+    s.collection<P>('presence', { parent });
+    const cols = tabs.map((t) => t.collection<P>('presence', { parent }));
+    s.grants.grant({
+      grantee: 'S',
+      root: home('S'),
+      types: ['presence'],
+      rights: RUCD,
+    });
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) for (const p of pairs) await p.flush();
+    };
+    await flush();
+    await Promise.all(tabs.map((t) => t.subscribe({ types: ['presence'] })));
+    const h = cols[0].create({ id: 'p1', tab: 'S#t1' });
+    await flush();
+    expect((await h.ack).status).toBe('acked');
+    expect(cols[1].get('p1')).toEqual({ id: 'p1', tab: 'S#t1' });
+    // A document under another server's tab home is not covered.
+    const h2 = cols[0].create({ id: 'p2', tab: 'X#t' });
+    await flush();
+    expect((await h2.ack).status).toBe('rejected');
   });
 });

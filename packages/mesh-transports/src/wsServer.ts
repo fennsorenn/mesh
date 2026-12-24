@@ -24,13 +24,13 @@
  * reconnecting while its old socket is not yet known to be dead; refusing the
  * newcomer instead would lock the tab out until the old one timed out.
  */
+import { asBytes } from './pacing.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
+import { isClientParticipant, participantServer } from '@fennsorenn/mesh';
 import {
   encode,
-  isClientParticipant,
-  participantServer,
   type MeshMessage,
   type MeshTransport,
   type PeerLink,
@@ -85,7 +85,14 @@ export class WsServerTransport implements MeshTransport {
 
   private attach(ws: WebSocket): void {
     let pid: string | null = null;
-    ws.on('message', (data) => {
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        // Blob bytes: only on an authenticated, current link.
+        if (pid === null || this.current.get(pid) !== ws) return;
+        const frame = asBytes(data);
+        if (frame) this.handlers?.binary?.(pid, frame);
+        return;
+      }
       let msg: { t?: string; participantId?: unknown; token?: unknown };
       try {
         msg = JSON.parse(data.toString());
@@ -121,6 +128,10 @@ export class WsServerTransport implements MeshTransport {
         const link: PeerLink = {
           send: (m) => {
             if (ws.readyState === ws.OPEN) ws.send(encode(m));
+          },
+          // `ws` buffers in order itself; nothing to pace here.
+          sendBinary: (frame) => {
+            if (ws.readyState === ws.OPEN) ws.send(frame, { binary: true });
           },
         };
         this.handlers?.peerConnected(pid, link);

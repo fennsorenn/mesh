@@ -29,6 +29,11 @@
       "source": "./src/browser.ts",
       "types": "./dist/browser.d.ts",
       "import": "./dist/browser.js"
+    },
+    "./pacing": {
+      "source": "./src/pacing.ts",
+      "types": "./dist/pacing.d.ts",
+      "import": "./dist/pacing.js"
     }
   },
   "files": [

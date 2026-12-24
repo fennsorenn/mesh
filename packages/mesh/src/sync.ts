@@ -1,16 +1,13 @@
 /**
- * Core sync model shared by every mesh module: hybrid logical clock stamps,
- * participant ids, dotted-path addressing, grants and subscriptions.
- *
- * Domain-agnostic on purpose — knows nothing about any app's entity types.
- * Originally `@vspark/shared/sync`; the vspark-only legacy envelope bus
- * (`SyncEnvelope`, `ResourceClass`, `SYNC_MESSAGE_KIND`, `makeHlcClock`,
- * `keyMatches`, `SubscriptionHub`) was not carried over — the mesh peer
- * supersedes it (see dev-notes/modules/mesh.md).
+ * The core sync model: HLC stamps, participant ids, addressing helpers, the
+ * (root, types, rights) grant model and subscriptions. Taken from vspark's
+ * `@vspark/shared/sync` without its legacy envelope bus (SyncEnvelope,
+ * SubscriptionHub), which the mesh does not use.
  */
 
 /** Hybrid logical clock: wall-clock millis + tiebreak counter + origin peer.
- *  Gives a total, machine-agreed ordering without synchronized clocks. */
+ *  Gives a total, machine-agreed ordering without synchronized clocks.
+ *  Populated in Phase 4; absent before that. */
 export interface HLC {
   /** wall-clock milliseconds (best-effort) */
   t: number;
@@ -37,7 +34,7 @@ export function compareHLC(a: HLC, b: HLC): number {
 // browser client. Backends use their stable Ed25519 peer id; a client gets
 // `${serverPeerId}#${ephemeralClientUuid}` (one per tab). The participant id is
 // the HLC `origin`/`n` and the loop-suppression tag, so it must be unique per
-// endpoint.
+// endpoint. See dev-notes/plans/live-mesh.md.
 
 const CLIENT_SEP = '#';
 
@@ -171,134 +168,176 @@ export function parseKey(key: string): {
 
 // --- Grants -----------------------------------------------------------------
 //
-// A grant is two orthogonal axes × rights, matched independently against a key
-// `rtype:id:subPath`:
-//   • entity selection — (rtype, id) + includeDescendants  (id/'*'; a scene is
-//     just the entity whose subtree is the scene)
-//   • path selection   — a dotted sub-path prefix ('' = all paths)
-//   • rights ⊆ {read, update, create, delete}; read/update use the path axis,
-//     create/delete are structural (entity-scoped, path-independent).
-// Per-peer access is the UNION of matching grants. The owning server is the
-// grant authority for its own namespaces (self-grants full RUCD); enforcement is
-// source-side admission.
+// A grant is (root node, types, rights): `grantee` may do `rights` on
+// documents of `types` at or below `root` in the containment tree. The root
+// may be any node, a home root included. Grants are explicit whitelists: there
+// is no "any id" and no "any type". Rights rule (Decided): read and update
+// cover the root itself and everything below it; create covers children of
+// the root and anything below; delete covers everything below the root and
+// never the root itself. Per-peer access is the union of matching grants.
+// Grants are per document: there are no field-level grants. A grant may name
+// the grant it narrows (`narrows`), which forms a delegation chain the root
+// issuer checks (packages/mesh/src/grants.ts `applyChains`). See
+// dev-notes/modules/mesh.md § Grants.
 
 export type Right = 'read' | 'update' | 'create' | 'delete';
+export type Rights = Partial<Record<Right, boolean>>;
 
-export interface Grant {
-  /** peer id (server OR participant) or '*' */
-  grantee: string;
-  /** entity type, or '*' for any */
-  entityRtype: string;
-  /** entity id, or '*' for any of `entityRtype` */
-  entityId: string;
-  /** also covers everything below `entityId` in the containment tree */
-  includeDescendants: boolean;
-  /** dotted sub-path prefix; '' = all paths */
-  pathPrefix: string;
-  rights: { read?: boolean; update?: boolean; create?: boolean; delete?: boolean };
+/** A node of a document tree. */
+export interface NodeRef {
+  rtype: string;
+  id: string;
 }
 
-/** Resolves containment for the descendants axis (injected by the host: the
- *  scene-node tree, compose tree, …). Returns true if `childId` is at or below
- *  `ancestorId` within `rtype`. */
+/**
+ * A grant: `grantee` may do `rights` on documents of `types` at or below
+ * `root`. Rights rule: read/update cover the root and below; create covers
+ * children of the root and below; delete covers below the root, never the
+ * root. A grant to a server covers its participants (granteeCandidates).
+ */
+export interface Grant {
+  /** Unique per issuer; stable where others refer to it (narrows). */
+  id: string;
+  /** Peer id of the peer that issued it. */
+  issuer: string;
+  /** Peer id (a server or a participant), or '*' for everyone. */
+  grantee: string;
+  root: NodeRef;
+  /** Document types covered, root included. Non-empty. */
+  types: readonly string[];
+  rights: Rights;
+  /** Id of the grant (issued to `issuer`, by someone else) this one narrows. */
+  narrows?: string;
+  /** The app's description of what this grant offers, for listing it
+   *  ("Shared with you"). The mesh copies it onto the receiving peer's share
+   *  document and never interprets it. *Inferred* (phase 5 of
+   *  dev-notes/plans/mesh-home-tree.md). */
+  offer?: GrantOffer;
+}
+
+/** What a grant offers, as the app describes it (see {@link Grant.offer}). */
+export interface GrantOffer {
+  /** Display name at issue time (e.g. the scene's name). */
+  name?: string;
+  /** App-defined kind, e.g. 'scene' | 'object'. Grants without an `offer`
+   *  still make a share document; the app's list decides what to show. */
+  kind?: string;
+}
+
+/** Id of the share document for the grants `home` issued on `rootId`: one per
+ *  (remote home, shared root). Deterministic, so a mount can name its share
+ *  before the share exists. */
+export function shareIdFor(home: string, rootId: string): string {
+  return `share:${home}:${rootId}`;
+}
+
+/** What a peer passes when issuing: id optional (generated), issuer = itself. */
+export type GrantInput = Omit<Grant, 'id' | 'issuer'> & { id?: string };
+
+/** The document a right is checked on. `parentId` is for callers that have
+ *  not placed a new document in their containment index (legacy path). */
+export interface GrantTarget {
+  rtype: string;
+  id: string;
+  parentId?: string | null;
+}
+
+/** Resolves containment (injected by the host: the mesh's containment
+ *  index). Returns true if `childId` is below `ancestorId`. Containment spans
+ *  types (a behavior sits below its scene node, a scene root below its
+ *  project); `rtype` is the child's type, which the mesh's walk does not use. */
 export type IsDescendant = (
   rtype: string,
   childId: string,
   ancestorId: string
 ) => boolean;
 
-/** Does a grant's path prefix cover a key's sub-path? '' covers everything. */
-export function pathCovers(prefix: string, subPath: string): boolean {
-  if (prefix === '') return true;
-  if (subPath === prefix) return true;
-  return subPath.startsWith(prefix + '.');
-}
-
-/** Does a single grant authorize `need` on `key`? (entity ∧ path ∧ right) */
+/** Does a single grant authorize `need` on the target document? The root
+ *  match compares ids only: the containment index is keyed by bare id, so a
+ *  document that reuses its node's id (node_stream) counts as "at" the root. */
 export function grantAllows(
   g: Grant,
-  key: string,
+  t: GrantTarget,
   need: Right,
   isDescendant: IsDescendant
 ): boolean {
-  if (!g.rights[need]) return false;
-  const { rtype, id, subPath } = parseKey(key);
-  if (g.entityRtype !== '*' && g.entityRtype !== rtype) return false;
-  const entityOk =
-    g.entityId === '*' ||
-    g.entityId === id ||
-    (g.includeDescendants && isDescendant(rtype, id, g.entityId));
-  if (!entityOk) return false;
-  // create/delete are structural — scoped to the entity, not a field path.
-  if (need === 'create' || need === 'delete') return true;
-  return pathCovers(g.pathPrefix, subPath ?? '');
+  if (!g.rights[need] || !g.types.includes(t.rtype)) return false;
+  const atRoot = t.id === g.root.id;
+  const below =
+    t.parentId !== undefined && need === 'create'
+      ? t.parentId !== null &&
+        (t.parentId === g.root.id || isDescendant('', t.parentId, g.root.id))
+      : isDescendant(t.rtype, t.id, g.root.id);
+  if (need === 'read' || need === 'update') return atRoot || below;
+  return !atRoot && below;
 }
 
 /** Union over grants: any grant that allows ⇒ allowed. */
 export function evaluateAccess(
-  grants: Grant[],
-  key: string,
+  grants: readonly Grant[],
+  t: GrantTarget,
   need: Right,
   isDescendant: IsDescendant
 ): boolean {
-  return grants.some((g) => grantAllows(g, key, need, isDescendant));
+  return grants.some((g) => grantAllows(g, t, need, isDescendant));
 }
 
-/** Grantee ids that cover a requester: itself, its owning server, and '*'. */
+/** Grantee ids that cover a requester: itself, its owning server, and '*'
+ *  (everyone: the "share with everyone connected" share). */
 export function granteeCandidates(requester: string): string[] {
   const server = participantServer(requester);
   return server === requester ? [requester, '*'] : [requester, server, '*'];
 }
 
+/** Is `child` a valid narrowing of `parent`: it names it, its root is at or
+ *  below the parent's root, its types are a subset and its rights a subset.
+ *  The root rule is monotone, so this gives the child no right the parent
+ *  lacks. */
+export function grantNarrows(
+  child: Grant,
+  parent: Grant,
+  isDescendant: IsDescendant
+): boolean {
+  if (child.narrows !== parent.id) return false;
+  if (
+    child.root.id !== parent.root.id &&
+    !isDescendant(child.root.rtype, child.root.id, parent.root.id)
+  )
+    return false;
+  if (!child.types.every((t) => parent.types.includes(t))) return false;
+  return (Object.keys(child.rights) as Right[]).every(
+    (r) => !child.rights[r] || parent.rights[r] === true
+  );
+}
+
 // --- Subscriptions ----------------------------------------------------------
 //
-// A subscription is a peer's *interest* — same (entity × path) shape as a grant,
-// minus rights. The mesh admits one when a read grant overlaps it and projects
-// every outgoing message through the recipient's grants (grants.ts).
-// `grantCoversSubscription` below is the stricter full-cover check (admit once,
-// never recheck per write). The descendants axis is resolved by the injected
-// containment {@link IsDescendant}.
+// A subscription is a peer's interest, in the grant vocabulary minus rights:
+// documents of `types`, at or below `root` if given. The mesh admits one when
+// a read grant overlaps it and filters every outgoing document through the
+// recipient's grants (per document; packages/mesh/src/peer.ts `readable`).
+// `grantCoversSubscription` below is the stricter full-cover check the legacy
+// SubscriptionHub uses. Revalidation drops subscriptions whose covering grant
+// was revoked (evict-on-revoke).
 
+/** An interest: documents of `types`, at or below `root` if given; without a
+ *  root, every document of those types the source lets the subscriber read
+ *  (egress filters per document). */
 export interface Subscription {
-  entityRtype: string;
-  entityId: string;
-  includeDescendants: boolean;
-  pathPrefix: string;
+  types: readonly string[];
+  root?: NodeRef;
 }
 
-/** Does a read grant cover an *entire* subscription (breadth containment), so it
- *  can be admitted once and never rechecked per write? */
-export function grantCoversSubscription(
-  g: Grant,
-  sub: Subscription,
-  isDescendant: IsDescendant
-): boolean {
-  if (!g.rights.read) return false;
-  if (g.entityRtype !== '*' && g.entityRtype !== sub.entityRtype) return false;
-  const entityCovered =
-    g.entityId === '*' ||
-    (g.includeDescendants
-      ? g.entityId === sub.entityId ||
-        isDescendant(sub.entityRtype, sub.entityId, g.entityId)
-      : g.entityId === sub.entityId && !sub.includeDescendants);
-  if (!entityCovered) return false;
-  // grant's path prefix must be at or above the subscription's (covers it).
-  return pathCovers(g.pathPrefix, sub.pathPrefix);
-}
-
-/** Does a write to `key` fall within a subscription's interest? (reuses the
- *  grant matcher treating the subscription as a read grant). */
+/** Does document (rtype, id) fall within a subscription's interest? */
 export function subscriptionMatches(
   sub: Subscription,
-  key: string,
+  rtype: string,
+  id: string,
   isDescendant: IsDescendant
 ): boolean {
-  return grantAllows(
-    { ...sub, grantee: '', rights: { read: true } },
-    key,
-    'read',
-    isDescendant
-  );
+  if (!sub.types.includes(rtype)) return false;
+  if (!sub.root) return true;
+  return id === sub.root.id || isDescendant(rtype, id, sub.root.id);
 }
 
 // --- Typed containment hierarchy (re-exported; see ./containment) -----------
