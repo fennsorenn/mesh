@@ -117,6 +117,12 @@ export interface MeshPeerConfig {
    *  issues join the set it runs in), so a host uses savepoints, not
    *  BEGIN. */
   commitSet?: (apply: () => void) => void;
+  /** Server: deliver the grants it issued to other participants to its own
+   *  tabs too (kind `'delegated'`), so a tab can serve them over a direct
+   *  link. Default true. `false` when tabs never serve each other: the
+   *  delivery also tells every tab which documents the other participants
+   *  may see. */
+  delegateGrants?: boolean;
 }
 
 export type UndoPolicy = 'guarded' | 'naive';
@@ -739,6 +745,18 @@ export class MeshPeer implements PeerCore {
       this.batchGrants(() => {
         if (this.grantStore.remove(id)) this.renarrowForTabs();
       });
+    },
+    /** Issue and revoke several grants as one change: peers hear the
+     *  result once, after `fn`, and subscriptions are revalidated once (no
+     *  window where a revoke-then-grant drops and resends what both cover).
+     *  Nested calls join the outer one. Returns what `fn` returns. Observers
+     *  (`observe`) still hear each grant and revoke. */
+    batch: <T>(fn: () => T): T => {
+      let out!: T;
+      this.batchGrants(() => {
+        out = fn();
+      });
+      return out;
     },
     list: (): Grant[] => this.grantStore.list(),
     observe: (cb: (grants: Grant[]) => void): (() => void) =>
@@ -2344,7 +2362,8 @@ export class MeshPeer implements PeerCore {
       if (candidates.includes(g.grantee)) out.push({ ...g, kind: 'yours' });
       else if (g.narrows !== undefined && fromPeer.has(g.narrows))
         out.push({ ...g, kind: 'chain' });
-      else if (own) out.push({ ...g, kind: 'delegated' });
+      else if (own && this.cfg.delegateGrants !== false)
+        out.push({ ...g, kind: 'delegated' });
     }
     if (own) {
       // Not a participant's grant on its home: it lets us (its server) cache

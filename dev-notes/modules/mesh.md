@@ -854,7 +854,10 @@ every change, each peer sends the other a `grants` message (`GrantsMsg` in
   shared with its server is readable at that server;
 - `delegated`: to its own participants, the grants it issued to others, so a
   tab can check and serve those peers on its server's behalf over a direct
-  link;
+  link. A server created with `delegateGrants: false` leaves these out: its
+  tabs then cannot serve each other, and no tab learns what the other
+  participants may see (rpg_manager uses it: its tabs never serve each
+  other);
 - `chain`: to a server, the grants it issued its own tabs that narrow a grant
   that server issued it (see [delegation chains](#delegation-chains)); to its
   own participants, every chain grant it received, so a tab can check the
@@ -1321,7 +1324,12 @@ deny rules.
 
 API: `peer.grants.grant(input) → id` (`GrantInput`: the grant without
 `issuer`, id optional), `revoke(id)` (re-checks admitted subscriptions and
-drops those no grant overlaps any more), `list()`, `observe(cb)`. Grants reach
+drops those no grant overlaps any more), `list()`, `observe(cb)`, and
+`batch(fn)`: the grants issued and revoked inside `fn` reach peers as one
+change, and admitted subscriptions are re-checked once after it, so a revoke
+followed by a grant covering the same documents never drops the subscriber's
+copy in between (nested calls join the outer one; `observe` still hears each
+change). Grants reach
 the participants they concern by [grant
 delivery](#subscriptions-and-grant-delivery).
 
@@ -2007,9 +2015,9 @@ These were in this repo's `dev` (c02a378) and are kept in git history there.
   taken instead; caller cancellation was ported onto it.
 - **The preview bench** (`bench/preview.bench.ts`) — stale.
 
-Also not in the code (observed, not decided): `delegateGrants: false` and a
-public `grants.batch(fn)` from dev's `bugfix/grant-changes`; vspark's
-standalone-switch plan proposed porting them, unconfirmed by the user.
+`delegateGrants: false` and the public `grants.batch(fn)` from dev were
+ported (**Decided:** user, 2026-12-25 — port them because rpg_manager uses
+both).
 
 ## vspark integration
 

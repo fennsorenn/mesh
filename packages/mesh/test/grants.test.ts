@@ -9,6 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { Grant, Subscription } from '../src/sync.js';
+import type { DeliveredGrant } from '../src/wire.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import {
@@ -362,6 +363,99 @@ describe('peer: grant changes on a live subscription', () => {
     await flush();
     expect(na.get('kid')?.parentId).toBe('root');
     expect(nb.get('kid')?.parentId).toBe('root');
+  });
+});
+
+describe('peer: grants.batch', () => {
+  it('a revoke and a new grant in one batch never drop what both cover', async () => {
+    const { a, b, nb, flush } = pair();
+    const id = a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    const removed: string[] = [];
+    nb.observe('**', (c) => {
+      if (c.op === 'remove') removed.push(c.id);
+    });
+    const out = a.grants.batch(() => {
+      a.grants.revoke(id);
+      a.grants.grant(atRoot(RUCD));
+      return 'done';
+    });
+    expect(out).toBe('done');
+    await flush();
+    expect(removed).toEqual([]);
+    expect(nb.get('kid')?.label).toBe('Kid');
+    expect((await nb.set('kid', 'label', 'K2').ack).status).toBe('acked');
+  });
+
+  it('without the batch the same change drops the copy in between', async () => {
+    const { a, b, nb, flush } = pair();
+    const id = a.grants.grant(atRoot({ read: true }));
+    await b.subscribe(subNodes);
+    const removed: string[] = [];
+    nb.observe('**', (c) => {
+      if (c.op === 'remove') removed.push(c.id);
+    });
+    a.grants.revoke(id);
+    await flush();
+    a.grants.grant(atRoot(RUCD));
+    await flush();
+    expect(removed).toContain('kid');
+    expect(nb.get('kid')?.label).toBe('Kid'); // back once the grant is
+  });
+});
+
+describe('peer: delegateGrants', () => {
+  /** Server S with tabs x and y; S grants x read at home. What does y hear? */
+  async function grantsAtY(delegateGrants?: boolean) {
+    const sx = createLoopbackPair('S', 'S#x');
+    const sy = createLoopbackPair('S', 'S#y');
+    const s = createMeshPeer({
+      identity: { peerId: 'S' },
+      transports: [sx.a, sy.a],
+      ...(delegateGrants === undefined ? {} : { delegateGrants }),
+    });
+    createMeshPeer({ identity: { peerId: 'S#x' }, transports: [sx.b] });
+    const heard: DeliveredGrant[][] = [];
+    const y = createMeshPeer({
+      identity: { peerId: 'S#y' },
+      transports: [
+        {
+          start: (h) =>
+            sy.b.start({
+              ...h,
+              message: (peer, msg) => {
+                if (msg.t === 'grants') heard.push(msg.grants);
+                h.message(peer, msg);
+              },
+            }),
+          stop: () => sy.b.stop(),
+        },
+      ],
+    });
+    s.collection('node', { parent: () => home('S') });
+    y.collection('node', { parent: () => home('S') });
+    s.grants.grant({ grantee: 'S#x', root: home('S'), types: ['node'], rights: { read: true } });
+    s.grants.grant({ grantee: 'S#y', root: home('S'), types: ['node'], rights: { read: true } });
+    for (let i = 0; i < 4; i++) {
+      await sx.flush();
+      await sy.flush();
+    }
+    return heard.at(-1) ?? [];
+  }
+
+  it("a server tells its tabs the grants it issued to the others by default", async () => {
+    const last = await grantsAtY();
+    expect(last.map((g) => [g.grantee, g.kind])).toEqual(
+      expect.arrayContaining([
+        ['S#x', 'delegated'],
+        ['S#y', 'yours'],
+      ])
+    );
+  });
+
+  it('with delegateGrants: false each tab hears only its own', async () => {
+    const last = await grantsAtY(false);
+    expect(last.map((g) => [g.grantee, g.kind])).toEqual([['S#y', 'yours']]);
   });
 });
 
