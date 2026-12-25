@@ -22,9 +22,27 @@ export { HOME_MODEL, HOME_RTYPE } from './home.js';
 export type { HomeDoc } from './home.js';
 export { SHARE_MODEL, SHARE_RTYPE } from './share.js';
 export type { ShareDoc } from './share.js';
+export {
+  model,
+  field,
+  parent,
+  clockField,
+  modelOf,
+  isModelClass,
+} from './model.js';
+export type {
+  FieldKind,
+  FieldDecl,
+  ModelOptions,
+  ModelClass,
+  ModelFields,
+  ModelRead,
+} from './model.js';
 export type {
   CollectionConfig,
   ModelDecl,
+  ReadDecl,
+  LoadRequest,
   RequestOutcome,
   Selector,
   StoreView,

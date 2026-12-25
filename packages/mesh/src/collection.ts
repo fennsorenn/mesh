@@ -13,6 +13,7 @@ import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
 import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
 import type { DocOp } from './wire.js';
+import type { FieldDecl } from './model.js';
 
 export type WriteOutcome =
   | { status: 'acked' }
@@ -120,6 +121,39 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
   mountOf?: (
     doc: T
   ) => { home: string; root: { rtype: string; id: string } } | null;
+  /** The declared fields, with their storage kinds (class models; see
+   *  model.ts). */
+  fields?: readonly FieldDecl[];
+  /** The model class (class models). Reads return its instances when
+   *  `instances` is on; writes given an instance store its fields. */
+  ctor?: new (...args: any[]) => T;
+  /** Reads return instances of `ctor` (overrides the peer's `instances`). */
+  instances?: boolean;
+  /** A load boundary. Not acted on yet (dev-notes/plans/lazy-types.md). */
+  lazy?: boolean;
+  /** What a check of this type reads beyond the document, to load before it
+   *  runs. Not acted on yet (lazy-types.md, point 5). */
+  reads?: (doc: T, ctx: { prev?: T; op: DocOp }) => ReadDecl[];
+  /** This type's own loader: `undefined` hands the request to the peer's
+   *  loader, `null` means the document does not exist. Not acted on yet
+   *  (lazy-types.md). */
+  load?: (
+    req: LoadRequest
+  ) => Promise<null | undefined | void> | null | undefined | void;
+}
+
+/** A document a check reads beyond the one it checks (lazy-types.md). */
+export interface ReadDecl {
+  rtype: string;
+  id: string;
+  scope?: 'node' | 'subtree';
+}
+
+/** What a loader is asked to bring into memory (lazy-types.md). */
+export interface LoadRequest {
+  rtype: string;
+  id: string;
+  scope: 'node' | 'subtree';
 }
 
 export type CollectionConfig<T extends object> = ModelDecl<T>;
@@ -213,6 +247,10 @@ export class Collection<T extends object> {
   readonly allowedChannels: readonly string[];
   private readonly observers: Observer<T>[] = [];
   private readonly taps: ((change: AppliedChange<T>) => void)[] = [];
+  /** Instance per composed document. The replica keeps a composed document
+   *  until it changes, so an instance is the same object until then. */
+  private readonly instances = new WeakMap<object, T>();
+  private readonly asInstances: boolean;
 
   constructor(
     private readonly peer: PeerCore,
@@ -221,22 +259,23 @@ export class Collection<T extends object> {
   ) {
     this.allowedChannels = cfg.channels ?? ['committed', 'preview'];
     this.retainedChannel = peer.channels.retainedOf(this.allowedChannels);
+    this.asInstances = !!cfg.instances && !!cfg.ctor;
   }
 
   // --- reads -----------------------------------------------------------------
 
   get(id: string): T | undefined {
-    return this.replica.get(id);
+    return this.out(this.replica.get(id));
   }
 
   all(): T[] {
-    return this.replica.ids().map((id) => this.replica.get(id) as T);
+    return this.replica.ids().map((id) => this.out(this.replica.get(id)) as T);
   }
 
   children(id: string): T[] {
     return this.peer
       .childrenIds(id, this.rtype)
-      .map((cid) => this.replica.get(cid))
+      .map((cid) => this.out(this.replica.get(cid)))
       .filter((d): d is T => d !== undefined);
   }
 
@@ -245,8 +284,35 @@ export class Collection<T extends object> {
   subtree(rootId: string): T[] {
     return this.peer
       .subtreeIds(rootId)
-      .map((sid) => this.replica.get(sid))
+      .map((sid) => this.out(this.replica.get(sid)))
       .filter((d): d is T => d !== undefined);
+  }
+
+  /** What a read hands out: the document, or with instances on, the
+   *  instance of the model class made from it. */
+  private out(doc: T | undefined): T | undefined {
+    if (!this.asInstances || doc === undefined || doc === null) return doc;
+    let inst = this.instances.get(doc);
+    if (!inst) {
+      inst = Object.assign(Object.create(this.cfg.ctor!.prototype), doc) as T;
+      this.instances.set(doc, inst);
+    }
+    return inst;
+  }
+
+  /** What a write stores: an instance of the model class becomes a plain
+   *  object of its declared fields (all own fields when none are declared).
+   *  Anything else passes through. */
+  private plain(value: unknown): unknown {
+    const ctor = this.cfg.ctor;
+    if (!ctor || !(value instanceof ctor)) return value;
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    const names = this.cfg.fields?.length
+      ? this.cfg.fields.map((f) => f.name)
+      : Object.keys(src);
+    for (const n of names) if (src[n] !== undefined) out[n] = src[n];
+    return out;
   }
 
   // --- writes ----------------------------------------------------------------
@@ -255,7 +321,7 @@ export class Collection<T extends object> {
     return this.peer.localWrite(this, {
       op: 'upsert',
       id: this.idOf(doc),
-      data: doc,
+      data: this.plain(doc),
       channel: this.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
@@ -267,7 +333,7 @@ export class Collection<T extends object> {
     return this.peer.localWrite(this, {
       op: 'patch',
       id,
-      data: partial,
+      data: this.plain(partial),
       channel: this.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
@@ -280,7 +346,7 @@ export class Collection<T extends object> {
       op: path === '' ? 'upsert' : 'patch',
       id,
       path: path === '' ? undefined : path,
-      data: value,
+      data: path === '' ? this.plain(value) : value,
       channel: this.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
@@ -344,7 +410,7 @@ export class Collection<T extends object> {
     this.peer.localWrite(this, {
       op: 'upsert',
       id,
-      data: doc,
+      data: this.plain(doc),
       channel: this.requireRetained('put'),
       hydrateV: opts.v,
     });
@@ -548,6 +614,8 @@ export class Collection<T extends object> {
 
   /** @internal Notify observers of a (possibly restored) change. */
   notify(change: AppliedChange<T>, preChain?: string[]): void {
+    if (this.asInstances && change.doc !== undefined)
+      change = { ...change, doc: this.out(change.doc) };
     for (const o of [...this.observers]) {
       if (o.sel === '**') o.cb(change);
       else if (typeof o.sel === 'string') {

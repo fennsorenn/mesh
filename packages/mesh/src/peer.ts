@@ -66,6 +66,12 @@ import type {
   SubscriptionRequest,
 } from './wire.js';
 import { MESH_PROTOCOL } from './wire.js';
+import {
+  isModelClass,
+  modelOf,
+  type ModelClass,
+  type ModelRead,
+} from './model.js';
 
 import {
   BlobService,
@@ -80,7 +86,11 @@ export interface MeshPeerConfig {
   /** Document types, declared once and shared by every peer (typically from
    *  app-wide shared code). `collection(rtype)` opens a declared type; what a
    *  peer passes there is added on top (its own checks). */
-  models?: Record<string, ModelDecl<any>>;
+  models?: Record<string, ModelDecl<any>> | readonly ModelClass[];
+  /** Reads of class-model types return instances of their class (see
+   *  model.ts); a model's own `instances` option overrides this. Default
+   *  false: plain objects. */
+  instances?: boolean;
   /** Channels beyond the built-in four, declared once like the models. */
   channels?: Record<string, ChannelProps>;
   transports?: MeshTransport[];
@@ -406,6 +416,9 @@ export class MeshPeer implements PeerCore {
 
   private readonly cfg: MeshPeerConfig;
   private readonly collections = new Map<string, AnyCollection>();
+  /** The declared models by type, from `MeshPeerConfig.models` in either
+   *  form. */
+  private readonly models: Map<string, ModelDecl<any>>;
   // A participant's home counts as below its server's home: a walk that
   // reaches a participant address goes on at its server (coverage only).
   private readonly index = new ContainmentIndex(
@@ -572,11 +585,9 @@ export class MeshPeer implements PeerCore {
       this.channels.define(name, props);
     // This peer's own home: the root of its tree. Put like a hydrate, before
     // any transport starts, so nothing is sent.
+    this.models = compileModels(cfg.models);
     for (const builtin of [HOME_RTYPE, SHARE_RTYPE])
-      if (
-        cfg.models &&
-        Object.prototype.hasOwnProperty.call(cfg.models, builtin)
-      )
+      if (this.models.has(builtin))
         throw new Error(`'${builtin}' is a built-in mesh type`);
     const displayName = cfg.identity.displayName;
     this.collection<HomeDoc>(HOME_RTYPE).put(
@@ -651,10 +662,24 @@ export class MeshPeer implements PeerCore {
    *  `models` brings its declaration; `local` adds what only this peer
    *  contributes, and can only be given when the collection is opened. A
    *  local `validate` runs after the declared one, on its result. */
+  collection<C extends ModelClass>(
+    model: C,
+    local?: CollectionConfig<ModelRead<C>>
+  ): Collection<ModelRead<C>>;
   collection<T extends object>(
     rtype: string,
     local?: CollectionConfig<T>
+  ): Collection<T>;
+  collection<T extends object>(
+    which: string | ModelClass,
+    local?: CollectionConfig<T>
   ): Collection<T> {
+    // A class opens its type: the peer's declared model of that type if it
+    // has one (say a backend subclass adding `load`), else the class itself.
+    let rtype: string;
+    let fromClass: ModelDecl<T> | undefined;
+    if (typeof which === 'string') rtype = which;
+    else ({ rtype, decl: fromClass } = modelOf(which));
     const open = this.collections.get(rtype);
     if (open) {
       if (local) throw new Error(`collection '${rtype}' already defined`);
@@ -668,9 +693,10 @@ export class MeshPeer implements PeerCore {
         ? HOME_MODEL
         : rtype === SHARE_RTYPE
           ? SHARE_MODEL
-          : this.cfg.models?.[rtype]
+          : (this.models.get(rtype) ?? fromClass)
     ) as ModelDecl<T> | undefined;
     const cfg: CollectionConfig<T> = { ...model, ...local };
+    cfg.instances ??= this.cfg.instances ?? false;
     if (model?.validate && local.validate) {
       const shared = model.validate;
       const own = local.validate;
@@ -4808,4 +4834,29 @@ const RIGHTS: Right[] = ['read', 'update', 'create', 'delete'];
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** `MeshPeerConfig.models` in either form, by type. A list holds model
+ *  classes (and may name a type once); a record maps types to `ModelDecl`s. */
+function compileModels(
+  models: MeshPeerConfig['models']
+): Map<string, ModelDecl<any>> {
+  const out = new Map<string, ModelDecl<any>>();
+  if (!models) return out;
+  if (Array.isArray(models)) {
+    for (const cls of models) {
+      if (!isModelClass(cls))
+        throw new Error('models: every entry must be a class decorated with @model');
+      const { rtype, decl } = modelOf(cls);
+      if (out.has(rtype))
+        throw new Error(`models: type '${rtype}' is declared twice`);
+      out.set(rtype, decl);
+    }
+    return out;
+  }
+  for (const [rtype, decl] of Object.entries(
+    models as Record<string, ModelDecl<any>>
+  ))
+    out.set(rtype, decl);
+  return out;
 }

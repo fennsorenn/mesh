@@ -1,6 +1,6 @@
 # Plan: class-based models
 
-> Branch: `feature/lazy-types` · Status: draft (awaiting the user's review)
+> Branch: `feature/lazy-types` · Status: built (user approved starting, 2026-12-25)
 > This plan is the seed context for a cloud worker. It is a starting point, not an
 > airtight spec — the worker is interactive and may ask to refine it.
 > Order: this plan comes first; [lazy-types.md](lazy-types.md) builds on it, and
@@ -85,14 +85,19 @@ export class Scene {
   depend on the document (vspark's top-level-under-home cases).
 - `@clockField()` — replaces `clockFields`.
 - Static methods replace the function-valued `ModelDecl` entries: `validate`, `reads`,
-  `mountOf`, and `load` (backend subclass, lazy-types.md).
+  `mountOf`, and `load` (backend subclass, lazy-types.md). They receive the
+  document's fields (`ModelFields<T>`), never instances: checks run on stored data.
 
 The `T` of `Collection<T>` comes from the class, so `peer.collection(Scene)` is typed
 without a separate interface.
 
 ### Instances (optional)
 
-- Setting: `instances: true` per peer, overridable per model. Default off.
+- Setting: `instances: true` per peer, overridable per model with a static
+  `instances` on the class (built that way, not as a `@model` option, because
+  TypeScript can see a static: reads are typed as instances only when the class
+  sets `static instances = true`; otherwise they are typed as the fields
+  (`ModelFields<T>`), which instances also have). Default off.
 - The replica keeps plain objects; with instances on, reads (`get`, `children`,
   `subtree`, observer payloads) return instances built from them (prototype set, fields
   assigned).

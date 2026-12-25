@@ -1930,6 +1930,42 @@ or document shape another peer relies on.
 committed write reaches storage, and the containment parent is what you
 intended. Those three catch every wiring break above; behaviour tests do not.
 
+### Two forms: a record or a class
+
+A type is declared either as a `ModelDecl` record
+(`models: { note: { parent, validate, … } }`) or as a class with standard
+decorators (`src/model.ts`; plan: [class-models.md](../plans/class-models.md)),
+passed as a list (`models: [Note, Scene]`). The decorators only attach
+metadata (`Symbol.metadata`, shimmed by `model.ts` where the runtime lacks it);
+`modelOf(cls)` compiles a class to the same `ModelDecl`, so both forms behave
+the same and can't be mixed in one `models` value (a list or a record).
+
+- `@model(rtype, { lazy?, channels? })` on the class; `@field(kind)` on each
+  stored field, with a storage hint (`'string' | 'number' | 'boolean' |
+  'uuid' | 'json' | 'timestamp'`) kept in `ModelDecl.fields` for storage
+  adapters; `@parent(rtype)` on the field holding the parent id (empty: the
+  document is a root), or a static `parent(doc)` when the parent depends on
+  the document; `@clockField()` for `clockFields`.
+- Statics `validate`, `reads`, `mountOf`, `load` become the matching
+  `ModelDecl` entries. They receive the document's fields
+  (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` are carried
+  but not acted on yet (lazy-types.md).
+- A subclass inherits the declaration and adds statics or fields without
+  changing its base: shared code declares `Scene`, a backend lists
+  `SceneStore extends Scene` with `load`. `peer.collection(Scene)` opens the
+  peer's declared model of that type (the subclass); a class nobody declared
+  is its own model.
+- **Instances (optional).** With `static instances = true` on the class, or
+  the peer's `instances: true`, reads (`get`, `all`, `children`, `subtree`,
+  observer payloads) return instances of the class, made from the replica's
+  plain documents and kept per composed document (the same object until the
+  document changes). Writes given an instance store its declared fields as a
+  plain object; assigning to an instance writes nothing. Replicas, taps and
+  checks only ever hold plain objects. Reads are typed as instances only with
+  the static flag (TypeScript sees it); otherwise they are typed as the
+  fields, which instances also have. **Decided** (user, 2026-12-25):
+  configurable, vspark keeps plain objects for now.
+
 ### Three constraints on the doc shape
 
 - **A list of things is a keyed map, never an array.** An array field is ONE
