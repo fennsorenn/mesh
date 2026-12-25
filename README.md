@@ -62,14 +62,10 @@ Workspace packages resolve each other's TypeScript sources through the `source`
 export condition (tsconfig `customConditions`, vitest `resolve.conditions`), so
 tests and typecheck need no build. Consumers without that condition get `dist/`.
 
-## Publishing (GitHub Packages)
+## Publishing (npmjs)
 
-Packages publish to `https://npm.pkg.github.com` under the `@fennsorenn` scope.
-A consumer needs an `.npmrc` with:
-
-```
-@fennsorenn:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
-```
+Packages publish publicly to npmjs under the `@fennsorenn` organization, so
+consumers install them with no registry setup or token. Publishing needs an
+npm login with publish rights in that organization.
 
 `pnpm -r publish` runs `build` via `prepublishOnly`.

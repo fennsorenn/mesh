@@ -1,7 +1,7 @@
 # Architecture
 
 pnpm workspace of publishable TypeScript packages (ESM, `tsc` → `dist/`,
-GitHub Packages under `@fennsorenn`). Extracted from vspark; since 4f4fa8b it
+public on npmjs under `@fennsorenn`). Extracted from vspark; since 4f4fa8b it
 carries vspark's redesigned mesh (homes and trees). Consumers: vspark (moving
 onto the published package), rpg_manager and volleyball (still on this repo's
 `dev`, c02a378, until a separate migration session).
@@ -62,9 +62,10 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 - The package carries its own core sync model (`sync.ts`, `containment.ts`,
   `fracIndex.ts`); vspark's legacy envelope bus was left behind.
 - Workspace packages resolve each other's sources via a `source` export
-  condition; published consumers use `dist/`. Published to GitHub Packages;
+  condition; published consumers use `dist/`. Published publicly to npmjs;
   vspark develops against it through a local link override (**decided**, user,
-  2026-12-24).
+  2026-12-24; npmjs instead of GitHub Packages decided 2026-12-25, so installs
+  need no token).
 - Decision log: [plans/decision-log.md](plans/decision-log.md). The full
   design, with which parts are decided and which are descriptive:
   [modules/mesh.md](modules/mesh.md).

@@ -89,9 +89,11 @@ Decided by the user:
 - **Other consumers stay on dev** — rpg_manager and volleyball keep using `dev`
   (c02a378) until a separate migration session; this branch doesn't go into `dev`
   before that.
-- **Publish to GitHub Packages**, with a local link override for vspark development
-  (vspark's `.pnpmfile.cjs` rewrites `@fennsorenn/mesh*` to `link:` when
-  `VSPARK_LOCAL_MESH=1`).
+- **Publish publicly to npmjs** (`@fennsorenn` organization), with a local link
+  override for vspark development: vspark's committed lockfile names the
+  registry version, and `pnpm link` points it at a local checkout on the
+  developer's machine. (First decided as GitHub Packages, 2026-12-24; moved to
+  npmjs on 2026-12-25 because GitHub Packages needs a token for every install.)
 - **Lazy loading is per type, at node/subtree granularity** — replaces residency; see
   [lazy-types.md](lazy-types.md).
 - **Subtree deletes stay with the app** — the mesh does no persistence.
