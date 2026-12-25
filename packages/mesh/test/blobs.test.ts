@@ -616,7 +616,7 @@ describe('streamed pull-through', () => {
     ).toEqual([['blob_err', 'd1']]);
   });
 
-  it('the peer our own fetch waits on is told at once that we lack it', async () => {
+  it('the peer our fetch waits on asks too: we move on to another source and serve it', async () => {
     const m = await middle(BLOB_CHUNK_BYTES * 2);
     const op = {
       t: 'op',
@@ -625,13 +625,56 @@ describe('streamed pull-through', () => {
       id: 'c',
       data: { audio: m.ref },
     } as never;
-    // Two sources, O the most recent: we fetch from O ourselves, and O then
-    // asks us (we sent it a reference).
+    // Two sources, O the most recent: our fetch goes to O first.
     m.svc.noteIngress('P', op);
     m.svc.noteIngress('O', op);
     void m.svc.ensure(m.ref.$blob).catch(() => {});
     expect(m.upstreamGets()).toHaveLength(1);
+    // O asks us for it: it doesn't have it.
     m.svc.noteEgress('O', op);
+    m.svc.handleGet('O', {
+      t: 'blob_get',
+      rid: 'back',
+      hash: m.ref.$blob,
+      window: BLOB_WINDOW_CHUNKS,
+    });
+    await tick();
+    const toP = m.sent.filter((s) => s.to === 'P' && s.m.t === 'blob_get');
+    expect(toP).toHaveLength(1);
+    expect(
+      m.sent.filter((s) => s.to === 'O' && s.m.rid === 'back')
+    ).toEqual([]);
+    // P has it: O gets it through us.
+    const bytes = bytesOf(m.ref.size, 7);
+    for (let i = 0; i < m.chunks; i++)
+      m.svc.handleFrame(
+        'P',
+        encodeFrame(
+          {
+            t: 'blob_chunk',
+            rid: toP[0].m.rid!,
+            i,
+            n: m.chunks,
+            size: m.ref.size,
+            mime: m.ref.mime,
+          },
+          bytes.subarray(i * BLOB_CHUNK_BYTES, (i + 1) * BLOB_CHUNK_BYTES)
+        )
+      );
+    await tick();
+    expect(m.to('O')).toEqual([0, 1]);
+  });
+
+  it('the peer our fetch waits on asks, and nothing else has it: refused at once', async () => {
+    const m = await middle(BLOB_CHUNK_BYTES * 2);
+    void m.svc.ensure(m.ref.$blob).catch(() => {});
+    m.svc.noteEgress('O', {
+      t: 'op',
+      ch: 'control',
+      rtype: 'cue',
+      id: 'c',
+      data: { audio: m.ref },
+    } as never);
     m.svc.handleGet('O', {
       t: 'blob_get',
       rid: 'back',
@@ -641,6 +684,8 @@ describe('streamed pull-through', () => {
     expect(
       m.sent.filter((s) => s.to === 'O' && s.m.rid === 'back').map((s) => s.m.t)
     ).toEqual(['blob_err']);
+    // Our own fetch keeps waiting on O (no cancel sent).
+    expect(m.sent.filter((s) => s.m.t === 'blob_cancel')).toEqual([]);
   });
 
   it('a requester that asks before anything arrived waits for the first chunk', async () => {

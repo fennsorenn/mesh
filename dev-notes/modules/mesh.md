@@ -1555,9 +1555,11 @@ requester's progress is real and its idle timeout fires only when bytes stop.
 Requesters of one blob share one fetch (`pulls`), a failover to another source
 continues where each serve stands (same hash, same bytes), and a failed fetch
 ends every serve waiting on it with `not_found`. The requester checks the hash
-itself. A peer whose own fetch is waiting on the requester answers `not_found`
-at once (1054dfd): otherwise the two wait on each other until the idle
-timeout. Longer cycles (through several servers) are only broken by that
+itself. When the peer our own fetch is waiting on asks us for the same blob,
+it doesn't have it either: with another source left we take that as its
+`not_found`, fail over, and let it join our fetch; with none we answer
+`not_found` at once, since otherwise the two would wait on each other until
+the idle timeout (1054dfd, refined after a three-tab case). Longer cycles (through several servers) are only broken by that
 timeout.
 
 **Hashing.** Incremental SHA-256 (`createSha256`, `@noble/hashes`, a dependency
