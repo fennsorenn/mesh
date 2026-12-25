@@ -1,6 +1,8 @@
 # Plan: per-type lazy loading
 
-> Branch: `feature/lazy-types` · Status: draft
+> Branch: `feature/lazy-types` · Status: draft (awaiting the user's review)
+> Builds on [class-models.md](class-models.md); [store-adapters.md](store-adapters.md)
+> builds on this.
 > Supersedes [on-demand-loading.md](on-demand-loading.md) (residency, not in the code
 > since 4f4fa8b). Source: step 4 of vspark's `dev-notes/plans/mesh-standalone-switch.md`.
 > This plan is the seed context for a cloud worker. It is a starting point, not an
@@ -24,8 +26,11 @@ of a whole project.
 - **[decided]** (user, 2026-12-24) Subtree deletes stay with the application, since the
   mesh does no persistence.
 - **[decided]** design, user 2026-12-24 (points 1–9 under Approach).
-- Storage stays app-side: the mesh calls an app `load` callback and the app hydrates
-  through `put` / `putTombstone`, as today.
+- Storage stays app-side: the mesh asks a model's `load` or the peer's loader, which
+  hydrate through `put` / `putTombstone`, as today.
+- **[decided]** (user, 2026-12-25) Loading is either a callback of the model class or a
+  dedicated loader class that is passed the request; they coexist, and the loader is
+  called when the model's load returns nothing.
 - The home rules stay as built: the home of a tree decides it, caches follow their
   subscriptions, complete snapshots (see [modules/mesh.md](../modules/mesh.md)).
 
@@ -66,14 +71,68 @@ Not worked out yet. Likely `packages/mesh/src/collection.ts` (`ModelDecl.lazy`),
 9. Only peers with a `load` callback act on `lazy`. On other peers, lazy data simply
    arrives through subscriptions, as caches already work.
 
-Open (inferred, to verify): documents might need no `home` field, because a peer only
-writes documents it holds, and the app's `load(id)` returns a document together with
-its path to the root.
+### Proposed shape (2026-12-25, not yet confirmed by the user)
 
-Also open (not covered by the source plan): the shape of the `load` callback, how a
-synchronous read (`collection.get`) of an unloaded document behaves while point 4's load
-runs, and when an unheld subtree is unloaded (point 7 says when it may be, not when it
-is).
+Fills the gaps the nine points leave; changes none of them.
+
+**Requests.** `{ rtype, id, scope: 'node' | 'subtree' }`.
+- `'node'`: the document's load unit — its nearest lazy ancestor-or-self and the
+  non-lazy documents below it, down to (not including) the next lazy ones — plus the
+  path from the unit up to the root. The loader maps the id to its unit (as
+  rpg_manager's `rootOfRow` does now).
+- `'subtree'`: everything below the document, every lazy level, plus the path up.
+
+**Who loads.** A model's static `load(req)` (on a backend-only subclass, so shared model
+classes stay free of storage code; see class-models.md) answers first. Returning
+`undefined` hands the request to the peer's loader (`createMeshPeer({ loader })`, an
+object with `load(req)`); returning `null` means "does not exist". Both put documents
+through `put` / `putTombstone` and resolve when done. A peer with neither never loads
+(point 9).
+
+**What triggers a load.** A write, an addressed request or a `get` of an id not in
+memory: `'node'`. A subscription with a root: `'subtree'` of the root. Listing children
+or a subtree of an incomplete node: `'subtree'`. Concurrent requests for one unit share
+one load; a failed load refuses the writes waiting on it (reason `'load-failed'`) and
+fails the subscription.
+
+**Not found.** A load that finds nothing records the id as absent until a write creates
+it. Sound because only a peer that loads acts on `lazy`, and that peer decides its tree,
+so every write to the tree passes through it.
+
+**Incomplete by default.** Every node is incomplete unless loaded with `'subtree'` or
+marked complete by the app (`peer.lazy.markComplete(ids)`, during a load or at startup).
+A forgotten mark costs an extra load; the reverse default would risk a snapshot marked
+complete with data missing (point 6).
+
+**Reads while loading.** `get(id)` returns what is in memory now (`undefined` if not
+loaded), starts the load, and its observers fire when the document arrives;
+`isLoading(id)` tells "loading" from "absent". `children` / `subtree` of an incomplete
+node return what is loaded and start a `'subtree'` load. Async forms: `await
+collection.load(id)`, `await peer.lazy.ensure(ref, scope)`, and `isComplete(id)`.
+
+**Checks.** A model's static `reads(doc, ctx)` lists `{ rtype, id, scope? }` to load
+before its `validate` runs (the write waits). Inside a check, reading unloaded data that
+was not declared — a `get` miss on a lazy type or a type below one that is not known
+absent, or a listing under an incomplete node — throws; the write is refused with
+reason `'incomplete'` and the log names the read.
+
+**Holding and unloading.** Holders: incoming subscriptions covering the subtree, mounts,
+pending writes and acks, `peer.lazy.retain(ref)` handles, local observers of that id or
+subtree (not `'**'`). With the last holder gone, an `unloadIdleMs` timer starts (peer
+setting; default: never unload on a timer); reads and writes restart it. Unloading
+drops the unit and unheld lazy units below it, marks the parent incomplete, fires
+`onUnload`. `peer.lazy.unload(ref)` unloads now and returns `{ unloaded, reason }`.
+
+**Subscription without a root** to a lazy type: served from memory, never marked
+complete, plus live updates (proposed; the alternative is loading the whole home).
+Least certain part of the proposal.
+
+**The `home` field question** (inferred earlier): not needed — every load brings the
+path to the root.
+
+**rpg_manager's residency maps over:** `rootsFor` becomes the id-to-unit mapping in its
+loader, `idleEvictMs` becomes `unloadIdleMs`, `retain` stays, `evict` becomes
+`unload`.
 
 ## Acceptance / verification
 
