@@ -175,8 +175,9 @@ while the direct path is unavailable.
 
 What the code does today: tabs of **different** servers link directly (see
 [Direct links (tabs)](#direct-links-tabs)); tabs of the same server meet
-through it. The lazy, cost-gated sibling links this repo had before 4f4fa8b are
-not in the code (see [Not in the code](#not-in-the-code-since-4f4fa8b)).
+through it, unless the server turns on sibling links (`directSiblings`, see
+[Sibling links](#sibling-links-tabs-of-one-server)), which carry their
+unretained traffic only.
 
 ### 9. Authenticated participants, whitelist grants
 
@@ -834,8 +835,10 @@ or below `root` if one is given (`Subscription` in `sync.ts`;
 the source lets the subscriber read; the source filters each document at
 egress. The peer serves it from every linked peer that granted it read
 overlapping it (`sourcesFor`), plus that issuer's own participants over a
-direct link, who serve on their server's behalf. It never subscribes to another
-tab of its own server: those meet through the server. The set of sources
+direct link, who serve on their server's behalf. Another tab of its own server
+is a source only over a sibling link that beats the relay, and then only for
+unretained traffic (see [Sibling links](#sibling-links-tabs-of-one-server)).
+The set of sources
 follows grants and links as they change (`reconcileInterest`), and the caller
 keeps one handle throughout, across reconnects. `subscribe()` resolves when the
 first source has sent its snapshot. `subscribe(sub, { signal })` ends the
@@ -1012,6 +1015,46 @@ participants to whom it gets data from first-hand (from `links` messages).
 
 Tests: `packages/mesh-transports/test/webrtc.test.ts` (fake
 `RTCPeerConnection`), `packages/mesh/test/roster.test.ts`.
+
+#### Sibling links (tabs of one server)
+
+`MeshPeerConfig.directSiblings` (server; off by default, `true` or
+`{ minGainMs, idleMs }`) lets two tabs of one server link directly. Ported in
+50a58b0 from this repo's pre-redesign `siblings.ts`, for volleyball, whose
+server is a remote rendezvous: every relayed message pays two internet legs.
+
+- **Offer.** The server (`SiblingPairs`) counts what it relays between two of
+  its tabs: unstamped ops it fans out from one to the other (`relay`), and
+  addressed ops and replies passing through it (`handleOp`). At 8 messages
+  within 5 s the pair streams; if `rtt(S,A) + rtt(S,B) >= minGainMs`
+  (default 10 ms) each gets the other in its roster, with the relay leg's cost
+  (`RosterMsg.cost`). A shared collection alone links nobody.
+- **Use.** A tab (`DirectRoutes`) prefers the link only while its RTT beats
+  `upstream RTT + cost` by 2 ms for 3 clock samples in a row; until then the
+  link stays open, unused. `nextHop` (addressed traffic) and `sourcesFor`
+  (subscriptions) follow the preference.
+- **Idle.** Tabs report the siblings they exchanged traffic with in
+  `idleMs` (default 120 s) as `LinksMsg.keep`; a pair nobody keeps and the
+  server no longer relays for leaves the rosters, and the transport closes
+  it. Rosters and `links` are re-checked every second.
+- **What travels.** **Decided** (user, 2026-12-25): unretained traffic only
+  (preview and control ops, replies, blobs fetched from a sibling that sent
+  the reference); documents keep going through the server. Both ends enforce
+  it: `unretainedOnly` in egress sends a sibling no stamped or
+  retained-channel op, no `drop` or `ack`, and a `sub_ok` without documents,
+  tombstones or complete scopes; on receipt a tab ignores such ops, `tx`
+  sets, drops and acks from a sibling (`siblingOpOk`), and a sibling's
+  `sub_ok` neither applies anything nor resolves `subscribe()`.
+- **Grants.** A sibling's op is checked as the server would check it: by what
+  the sibling may write (`admitOp` skips `isSourceFor` for siblings), with
+  `grantsFor` counting, for a sibling, the grants to the server or `'*'` that
+  reached us as our own. Its origin must be the sibling itself.
+- **Not ported:** `prefer: 'direct'` for bulk requests, TURN detection
+  (`PeerLink.info()`), and `allowDirect: false` per tab. Blob bytes take a
+  sibling link only when the sibling sent the reference; avatar blobs
+  referenced in documents come through the server (pull-through, streamed).
+
+Tests: `packages/mesh/test/siblings.test.ts`.
 
 ### Snapshot & apply
 
@@ -1503,8 +1546,19 @@ recent first, then from its upstream. A peer asked for a blob it doesn't hold
 fetches it in its own name and serves it from its cache (**pull-through**), so
 bytes only pass the two endpoints' servers (principle 8). The hash is verified
 before caching. Idle timeout per source 15 s (`BLOB_IDLE_TIMEOUT_MS`), then the
-next source. Pull-through fetches a blob fully before serving it (not
-progressive).
+next source.
+
+Pull-through streams (0fdb004): each chunk goes on to the requesters as soon as
+it is written here, read back through `BlobWriter.read` (optional; both
+built-in stores have it, a store without it serves after the commit). So the
+requester's progress is real and its idle timeout fires only when bytes stop.
+Requesters of one blob share one fetch (`pulls`), a failover to another source
+continues where each serve stands (same hash, same bytes), and a failed fetch
+ends every serve waiting on it with `not_found`. The requester checks the hash
+itself. A peer whose own fetch is waiting on the requester answers `not_found`
+at once (1054dfd): otherwise the two wait on each other until the idle
+timeout. Longer cycles (through several servers) are only broken by that
+timeout.
 
 **Hashing.** Incremental SHA-256 (`createSha256`, `@noble/hashes`, a dependency
 of `@fennsorenn/mesh`), updated chunk by chunk; injectable via
@@ -2070,10 +2124,9 @@ These were in this repo's `dev` (c02a378) and are kept in git history there.
   [plans/lazy-types.md](../plans/lazy-types.md)).
 - **Revision history** (`history.ts`, opt-in per collection) — deferred; no
   vspark need ([plans/versioning.md](../plans/versioning.md)).
-- **Sibling direct links** (lazy, cost-gated WebRTC between tabs of the same
-  server, `siblings.ts`) and **TURN detection** (`PeerLink.info()`) — deferred;
-  no gain on a local server
-  ([plans/sibling-direct-links.md](../plans/sibling-direct-links.md)).
+- **TURN detection** (`PeerLink.info()`) and bulk `prefer: 'direct'` —
+  deferred. Sibling links themselves are back since 50a58b0 (see
+  [Sibling links](#sibling-links-tabs-of-one-server)).
 - **This repo's own blob transfer** (`BlobStore` over `control`) — vspark's is
   taken instead; caller cancellation was ported onto it.
 - **The preview bench** (`bench/preview.bench.ts`) — stale.
