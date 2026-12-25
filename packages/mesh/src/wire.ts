@@ -178,6 +178,9 @@ export interface PongMsg {
 export interface LinksMsg {
   t: 'links';
   peers: string[];
+  /** Siblings (tabs of the same server) this tab still exchanges traffic
+   *  with, over any path: their direct link stays offered (siblings.ts). */
+  keep?: string[];
 }
 
 /** Who the recipient may open a direct link to (principle 8). A server tells
@@ -187,6 +190,10 @@ export interface LinksMsg {
 export interface RosterMsg {
   t: 'roster';
   peers: string[];
+  /** To a server's own participant: for each sibling in `peers`, what the
+   *  relay leg from the server to it costs (round trip, ms), to weigh the
+   *  direct link against (siblings.ts). */
+  cost?: Record<string, number>;
 }
 
 /** Link-setup data (e.g. WebRTC offer/answer/ICE) for a participant we have
