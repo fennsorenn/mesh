@@ -514,3 +514,115 @@ describe('cancelling a fetch', () => {
     expect(st.size).toBe(bytes.length);
   });
 });
+
+describe('streamed pull-through', () => {
+  /** Server 'S' between an owner 'O' (driven by hand) and requesters. */
+  async function middle(size: number) {
+    const sent: { to: string; m: { t: string; rid?: string } }[] = [];
+    const frames: { to: string; i: number; rid: string }[] = [];
+    let n = 0;
+    const host: BlobHost = {
+      id: 'S',
+      upstream: () => undefined,
+      linked: () => true,
+      send: (to, m) => void sent.push({ to, m: m as { t: string } }),
+      sendBinary: (to, f) => {
+        const h = decodeFrame(f)!.header as { i: number; rid: string };
+        frames.push({ to, i: h.i, rid: h.rid });
+        return true;
+      },
+      canRead: () => true,
+      retained: () => false,
+      now: () => Date.now(),
+      uuid: () => `u${n++}`,
+    };
+    const svc = new BlobService(host, new MemoryBlobStore());
+    const bytes = bytesOf(size, 7);
+    const ref: BlobRef = {
+      $blob: await sha256Hex(bytes),
+      mime: 'model/vrm',
+      size,
+    };
+    const op = {
+      t: 'op',
+      ch: 'control',
+      rtype: 'cue',
+      id: 'c',
+      data: { audio: ref },
+    } as never;
+    svc.noteIngress('O', op);
+    for (const p of ['T1', 'T2']) svc.noteEgress(p, op);
+    const chunks = Math.max(1, Math.ceil(size / BLOB_CHUNK_BYTES));
+    /** The owner sends chunks [from, to). */
+    const feed = (rid: string, from: number, to: number) => {
+      for (let i = from; i < to; i++)
+        svc.handleFrame(
+          'O',
+          encodeFrame(
+            { t: 'blob_chunk', rid, i, n: chunks, size, mime: ref.mime },
+            bytes.subarray(i * BLOB_CHUNK_BYTES, (i + 1) * BLOB_CHUNK_BYTES)
+          )
+        );
+    };
+    const upstreamGets = () =>
+      sent.filter((s) => s.to === 'O' && s.m.t === 'blob_get');
+    const get = (from: string, rid: string) =>
+      svc.handleGet(from, {
+        t: 'blob_get',
+        rid,
+        hash: ref.$blob,
+        window: BLOB_WINDOW_CHUNKS,
+      });
+    const to = (p: string) => frames.filter((f) => f.to === p).map((f) => f.i);
+    return { svc, sent, ref, chunks, feed, upstreamGets, get, to };
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  const range = (a: number, b: number) =>
+    Array.from({ length: b - a }, (_, i) => a + i);
+
+  it('passes chunks on as they arrive, and requesters share one fetch', async () => {
+    const m = await middle(BLOB_CHUNK_BYTES * 6 + 100);
+    m.get('T1', 'd1');
+    expect(m.upstreamGets()).toHaveLength(1);
+    const up = m.upstreamGets()[0].m.rid!;
+    m.feed(up, 0, 3);
+    await tick();
+    // T1 has what arrived so far, before the blob is whole here.
+    expect(m.to('T1')).toEqual([0, 1, 2]);
+    expect(m.svc.stat(m.ref.$blob)).toBeUndefined();
+    // A second requester joins the same fetch and catches up.
+    m.get('T2', 'd2');
+    await tick();
+    expect(m.upstreamGets()).toHaveLength(1);
+    expect(m.to('T2')).toEqual([0, 1, 2]);
+    m.feed(up, 3, m.chunks);
+    await tick();
+    expect(m.to('T1')).toEqual(range(0, m.chunks));
+    expect(m.to('T2')).toEqual(range(0, m.chunks));
+    expect(m.svc.stat(m.ref.$blob)?.size).toBe(m.ref.size);
+  });
+
+  it('a failed fetch ends the serves waiting on it', async () => {
+    const m = await middle(BLOB_CHUNK_BYTES * 4);
+    m.get('T1', 'd1');
+    const up = m.upstreamGets()[0].m.rid!;
+    m.feed(up, 0, 2);
+    await tick();
+    expect(m.to('T1')).toEqual([0, 1]);
+    m.svc.handleErr('O', { t: 'blob_err', rid: up, reason: 'not_found' });
+    await tick();
+    expect(
+      m.sent.filter((s) => s.to === 'T1').map((s) => [s.m.t, s.m.rid])
+    ).toEqual([['blob_err', 'd1']]);
+  });
+
+  it('a requester that asks before anything arrived waits for the first chunk', async () => {
+    const m = await middle(BLOB_CHUNK_BYTES * 2);
+    m.get('T1', 'd1');
+    await tick();
+    expect(m.to('T1')).toEqual([]);
+    m.feed(m.upstreamGets()[0].m.rid!, 0, 1);
+    await tick();
+    expect(m.to('T1')).toEqual([0]);
+  });
+});

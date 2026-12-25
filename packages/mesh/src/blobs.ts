@@ -15,8 +15,10 @@
  *
  * A peer fetches from the peers that sent it a reference (most recent first),
  * then from its own server. A peer asked for a blob it does not hold fetches it
- * from its own sources first and serves it from its cache (pull-through), so
- * bytes only ever pass the two endpoints' servers, as subscriptions do.
+ * from its own sources first and passes each chunk on as it arrives
+ * (pull-through, streamed since 0.3.0 when the store's writer can read back
+ * what it wrote), so bytes only ever pass the two endpoints' servers, as
+ * subscriptions do. Requesters of one blob share one such fetch.
  *
  * Streaming (user decision 2026-12-13): blobs may be large (up to
  * {@link MAX_BLOB_BYTES}, configurable). Nothing holds a whole blob in memory
@@ -201,6 +203,10 @@ export interface BlobSource {
  *  before `commit`. */
 export interface BlobWriter {
   write(chunk: Uint8Array): Promise<void>;
+  /** Bytes `[offset, offset + length)` of what was written so far (clipped).
+   *  Optional: with it, a peer passes a blob on while it is still arriving
+   *  (pull-through); without it, those requesters wait for the commit. */
+  read?(offset: number, length: number): Promise<Uint8Array>;
   /** Make the written bytes readable under `hash` (the caller verified it). */
   commit(hash: string, ttlMs: number): Promise<void>;
   abort(): void;
@@ -360,6 +366,7 @@ export class MemoryBlobStore
         buf.set(c, off);
         off += c.length;
       },
+      read: async (o, l) => buf.slice(o, Math.min(o + l, off)),
       commit: async (hash, ttlMs) => {
         close();
         this.put(hash, buf, mime, ttlMs);
@@ -435,6 +442,15 @@ export class BlobObjectStore
         pendingBytes += c.length;
         if (pendingBytes >= BlobObjectStore.PART_BYTES) fold();
       },
+      read: async (o, l) =>
+        new Uint8Array(
+          await new Blob([
+            ...parts,
+            ...(pending as Uint8Array<ArrayBuffer>[]),
+          ])
+            .slice(o, o + l)
+            .arrayBuffer()
+        ),
       commit: async (hash, ttlMs) => {
         fold();
         close();
@@ -515,13 +531,22 @@ interface FetchControl {
 interface Serve {
   peer: string;
   hash: string;
+  /** size, mime and n are set (always, except while `pull` waits for its
+   *  first chunk). */
+  known: boolean;
   size: number;
   mime: string;
   n: number;
   next: number;
-  /** Exclusive chunk index the receiver allows; `n` for a legacy receiver. */
+  /** Exclusive chunk index the receiver allows (capped at `n` where used);
+   *  Infinity for a legacy receiver. */
   allowed: number;
+  /** Passing on a fetch of ours that is still arriving (pull-through),
+   *  until it is in the store. */
+  pull: boolean;
   pumping: boolean;
+  /** Woken while pumping: look again when done. */
+  again?: boolean;
   /** Read-ahead block. */
   block?: { offset: number; bytes: Uint8Array };
   timer?: ReturnType<typeof setTimeout>;
@@ -600,8 +625,11 @@ export class BlobService implements MeshBlobs {
       /** Callers still waiting (see EnsureOptions.signal). */
       waiters: number;
       cancel: () => void;
+      ctl: FetchControl;
     }
   >();
+  /** hash → serves passing on a fetch of ours that is still arriving. */
+  private readonly pulls = new Map<string, Set<string>>();
   /** Scans of outgoing messages, per message object (a fan-out sends one
    *  object to many peers). */
   private readonly scanned = new WeakMap<object, Map<string, BlobRef>>();
@@ -708,6 +736,7 @@ export class BlobService implements MeshBlobs {
           ctl.cancelled = true;
           if (ctl.rid) this.finish(ctl.rid, new BlobError('cancelled'));
         },
+        ctl,
       };
       this.inflight.set(hash, entry);
     }
@@ -817,19 +846,22 @@ export class BlobService implements MeshBlobs {
       this.host.send(sender, { t: 'blob_err', rid: msg.rid, reason });
     if (!HASH_RE.test(msg.hash)) return fail('not_found');
     if (!this.mayFetch(sender, msg.hash)) return fail('denied');
-    const start = (st: BlobStat) => this.serve(sender, msg, st);
     const have = this.store.stat(msg.hash);
-    if (have) return start(have);
-    // Pull-through: fetch it in our own name, then serve.
-    if (!this.sources.get(msg.hash)?.some((p) => p !== sender))
+    if (have) return void this.serve(sender, msg, have);
+    // Pull-through: fetch it in our own name (or join that fetch), passing
+    // each chunk on as it is written here.
+    if (
+      !this.inflight.has(msg.hash) &&
+      !this.sources.get(msg.hash)?.some((p) => p !== sender)
+    )
       return fail('not_found');
-    this.ensure(msg.hash).then(start, () => fail('not_found'));
+    this.pullThrough(sender, msg);
   }
 
   handleMore(sender: string, msg: BlobMoreMsg): void {
     const s = this.serves.get(msg.rid);
     if (!s || s.peer !== sender || !Number.isInteger(msg.upTo)) return;
-    if (msg.upTo > s.allowed) s.allowed = Math.min(msg.upTo, s.n);
+    if (msg.upTo > s.allowed) s.allowed = msg.upTo;
     this.rearm(msg.rid, s);
     void this.pump(msg.rid, s);
   }
@@ -888,6 +920,7 @@ export class BlobService implements MeshBlobs {
     f.chain = f.chain.then(async () => {
       await writer.write(payload);
       f.written++;
+      this.feedPulls(f.hash);
       f.progress(Math.min(f.written * BLOB_CHUNK_BYTES, f.size), f.size);
       if (!last) return this.credit(h.rid, f);
       const hash = f.hasher.digestHex();
@@ -956,17 +989,22 @@ export class BlobService implements MeshBlobs {
     );
   }
 
-  private serve(peer: string, msg: BlobGetMsg, st: BlobStat): void {
-    const n = Math.max(1, Math.ceil(st.size / BLOB_CHUNK_BYTES));
+  /** Start sending `msg.hash` to `peer`: what the store holds (`st`), or,
+   *  without `st`, a fetch of ours still arriving (see pullThrough). */
+  private serve(
+    peer: string,
+    msg: BlobGetMsg,
+    st?: BlobStat
+  ): Serve | undefined {
     const offset =
       Number.isInteger(msg.offset) && msg.offset! > 0 ? msg.offset! : 0;
-    if (offset % BLOB_CHUNK_BYTES || offset >= Math.max(st.size, 1)) {
+    if (offset % BLOB_CHUNK_BYTES) {
       this.host.send(peer, {
         t: 'blob_err',
         rid: msg.rid,
         reason: 'not_found',
       });
-      return;
+      return undefined;
     }
     const next = offset / BLOB_CHUNK_BYTES;
     const window =
@@ -974,38 +1012,135 @@ export class BlobService implements MeshBlobs {
     const s: Serve = {
       peer,
       hash: msg.hash,
-      size: st.size,
-      mime: st.mime,
-      n,
+      known: false,
+      size: 0,
+      mime: '',
+      n: 0,
       next,
-      allowed: window === undefined ? n : Math.min(n, next + window),
+      allowed: window === undefined ? Infinity : next + window,
+      pull: !st,
       pumping: false,
     };
     this.serves.get(msg.rid) && this.endServe(msg.rid);
     this.serves.set(msg.rid, s);
+    if (st && !this.know(msg.rid, s, st)) return undefined;
     this.rearm(msg.rid, s);
     void this.pump(msg.rid, s);
+    return s;
   }
 
-  /** Send what the receiver's credit allows, reading the store in blocks. */
+  /** Learn the blob's size and type for a serve; false (and the serve
+   *  ended) when the requested offset lies past its end. */
+  private know(rid: string, s: Serve, st: BlobStat): boolean {
+    s.known = true;
+    s.size = st.size;
+    s.mime = st.mime;
+    s.n = Math.max(1, Math.ceil(st.size / BLOB_CHUNK_BYTES));
+    if (s.next * BLOB_CHUNK_BYTES < Math.max(st.size, 1)) return true;
+    this.host.send(s.peer, { t: 'blob_err', rid, reason: 'not_found' });
+    this.endServe(rid);
+    return false;
+  }
+
+  /** Serve a blob we don't hold yet while we fetch it (or join the fetch
+   *  already running): chunks go on as they are written here, so the
+   *  requester sees progress and its idle timeout means that bytes stopped.
+   *  The requester checks the hash itself. A fetch that fails ends every
+   *  serve waiting on it. */
+  private pullThrough(sender: string, msg: BlobGetMsg): void {
+    const p = this.ensure(msg.hash);
+    const s = this.serve(sender, msg);
+    if (!s) return;
+    let set = this.pulls.get(msg.hash);
+    if (!set) this.pulls.set(msg.hash, (set = new Set()));
+    set.add(msg.rid);
+    p.then(
+      () => {
+        if (this.serves.get(msg.rid) !== s) return;
+        s.pull = false;
+        this.unpull(msg.rid, s.hash);
+        void this.pump(msg.rid, s);
+      },
+      () => {
+        if (this.serves.get(msg.rid) !== s) return;
+        // Our fetch failed, whatever the reason (our own lack of room
+        // included): to the requester we just don't have it.
+        this.host.send(s.peer, {
+          t: 'blob_err',
+          rid: msg.rid,
+          reason: 'not_found',
+        });
+        this.endServe(msg.rid);
+      }
+    );
+  }
+
+  private unpull(rid: string, hash: string): void {
+    const set = this.pulls.get(hash);
+    if (!set) return;
+    set.delete(rid);
+    if (!set.size) this.pulls.delete(hash);
+  }
+
+  /** A chunk of `hash` was written here: wake the serves passing it on. */
+  private feedPulls(hash: string): void {
+    for (const rid of this.pulls.get(hash) ?? []) {
+      const s = this.serves.get(rid);
+      if (s) void this.pump(rid, s);
+    }
+  }
+
+  /** Our fetch of `hash` that is arriving, once its first chunk is in. */
+  private arriving(hash: string): Fetch | undefined {
+    const rid = this.inflight.get(hash)?.ctl.rid;
+    const f = rid === undefined ? undefined : this.fetches.get(rid);
+    return f?.writer && f.hash === hash ? f : undefined;
+  }
+
+  /** Bytes from `off` (at least up to `end`) for a serve: from the store,
+   *  or while pulling from the fetch still arriving; undefined when they
+   *  haven't arrived yet. */
+  private async readFor(
+    s: Serve,
+    off: number,
+    end: number
+  ): Promise<Uint8Array | undefined> {
+    const len = (avail: number) => Math.min(READ_BLOCK_BYTES, avail - off);
+    if (s.size === 0) return new Uint8Array(0);
+    if (!s.pull || this.store.stat(s.hash))
+      return this.store.read(s.hash, off, len(s.size));
+    const f = this.arriving(s.hash);
+    if (!f?.writer?.read) return undefined;
+    // Another source after a failover: the same bytes, or a liar.
+    if (f.size !== s.size) throw new BlobError('corrupt');
+    const avail = Math.min(f.written * BLOB_CHUNK_BYTES, f.size);
+    if (avail < end) return undefined;
+    return f.writer.read(off, len(avail));
+  }
+
+  /** Send what the receiver's credit allows (and, when pulling, what has
+   *  arrived), reading in blocks. */
   private async pump(rid: string, s: Serve): Promise<void> {
-    if (s.pumping) return;
+    if (s.pumping) {
+      s.again = true;
+      return;
+    }
     s.pumping = true;
     try {
-      while (this.serves.get(rid) === s && s.next < s.allowed) {
+      while (this.serves.get(rid) === s) {
+        if (!s.known) {
+          const f = this.arriving(s.hash);
+          if (!f) break;
+          if (!this.know(rid, s, { size: f.size, mime: f.mime })) return;
+        }
+        if (s.next >= Math.min(s.allowed, s.n)) break;
         const off = s.next * BLOB_CHUNK_BYTES;
         const end = Math.min(off + BLOB_CHUNK_BYTES, s.size);
         let b = s.block;
         if (!b || off < b.offset || end > b.offset + b.bytes.length) {
-          const bytes =
-            s.size === 0
-              ? new Uint8Array(0)
-              : await this.store.read(
-                  s.hash,
-                  off,
-                  Math.min(READ_BLOCK_BYTES, s.size - off)
-                );
+          const bytes = await this.readFor(s, off, end);
           if (this.serves.get(rid) !== s) return;
+          if (bytes === undefined) break; // not here yet: feedPulls wakes us
           if (bytes.length < end - off) throw new BlobError('not_found');
           b = s.block = { offset: off, bytes };
         }
@@ -1025,7 +1160,7 @@ export class BlobService implements MeshBlobs {
         }
         s.next++;
       }
-      if (s.next >= s.n) this.endServe(rid);
+      if (s.known && s.next >= s.n) this.endServe(rid);
     } catch {
       if (this.serves.get(rid) === s) {
         this.host.send(s.peer, { t: 'blob_err', rid, reason: 'not_found' });
@@ -1033,6 +1168,10 @@ export class BlobService implements MeshBlobs {
       }
     } finally {
       s.pumping = false;
+      if (s.again) {
+        s.again = false;
+        if (this.serves.get(rid) === s) void this.pump(rid, s);
+      }
     }
   }
 
@@ -1047,6 +1186,7 @@ export class BlobService implements MeshBlobs {
     if (!s) return;
     clearTimeout(s.timer);
     this.serves.delete(rid);
+    if (s.pull) this.unpull(rid, s.hash);
   }
 
   /** Hand the sender more credit once half the window was written. */
