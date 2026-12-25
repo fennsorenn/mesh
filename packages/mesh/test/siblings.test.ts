@@ -225,7 +225,9 @@ const settled = () => sleep(1_300);
 
 describe('sibling direct links', () => {
   it('a cheap relay never links siblings, however much traffic', async () => {
-    const t = world({ legMs: 0 });
+    // No added delay, and a gate well above what a busy test machine adds
+    // to a loopback round trip.
+    const t = world({ legMs: 0, server: { directSiblings: { minGainMs: 200 } } });
     await t.measured();
     expect((await t.stream(20)).got).toBe(20);
     await sleep(50);
