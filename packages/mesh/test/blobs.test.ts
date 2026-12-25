@@ -616,6 +616,33 @@ describe('streamed pull-through', () => {
     ).toEqual([['blob_err', 'd1']]);
   });
 
+  it('the peer our own fetch waits on is told at once that we lack it', async () => {
+    const m = await middle(BLOB_CHUNK_BYTES * 2);
+    const op = {
+      t: 'op',
+      ch: 'control',
+      rtype: 'cue',
+      id: 'c',
+      data: { audio: m.ref },
+    } as never;
+    // Two sources, O the most recent: we fetch from O ourselves, and O then
+    // asks us (we sent it a reference).
+    m.svc.noteIngress('P', op);
+    m.svc.noteIngress('O', op);
+    void m.svc.ensure(m.ref.$blob).catch(() => {});
+    expect(m.upstreamGets()).toHaveLength(1);
+    m.svc.noteEgress('O', op);
+    m.svc.handleGet('O', {
+      t: 'blob_get',
+      rid: 'back',
+      hash: m.ref.$blob,
+      window: BLOB_WINDOW_CHUNKS,
+    });
+    expect(
+      m.sent.filter((s) => s.to === 'O' && s.m.rid === 'back').map((s) => s.m.t)
+    ).toEqual(['blob_err']);
+  });
+
   it('a requester that asks before anything arrived waits for the first chunk', async () => {
     const m = await middle(BLOB_CHUNK_BYTES * 2);
     m.get('T1', 'd1');

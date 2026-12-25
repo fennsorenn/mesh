@@ -850,10 +850,13 @@ export class BlobService implements MeshBlobs {
     if (have) return void this.serve(sender, msg, have);
     // Pull-through: fetch it in our own name (or join that fetch), passing
     // each chunk on as it is written here.
-    if (
-      !this.inflight.has(msg.hash) &&
-      !this.sources.get(msg.hash)?.some((p) => p !== sender)
-    )
+    // Not when the only place we could get it is the requester itself, nor
+    // when our own fetch is waiting on the requester right now: that is a
+    // cycle (it asks us because we sent it a reference), and joining our
+    // fetch would wait on itself until the idle timeout.
+    const running = this.inflight.get(msg.hash)?.ctl.rid;
+    const via = running === undefined ? undefined : this.fetches.get(running)?.from;
+    if (!this.sources.get(msg.hash)?.some((p) => p !== sender) || via === sender)
       return fail('not_found');
     this.pullThrough(sender, msg);
   }
