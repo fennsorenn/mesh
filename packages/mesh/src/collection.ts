@@ -129,14 +129,16 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
   ctor?: new (...args: any[]) => T;
   /** Reads return instances of `ctor` (overrides the peer's `instances`). */
   instances?: boolean;
-  /** A load boundary. Not acted on yet (dev-notes/plans/lazy-types.md). */
+  /** A load boundary on a peer that loads (see lazy.ts). */
   lazy?: boolean;
-  /** What a check of this type reads beyond the document, to load before it
-   *  runs. Not acted on yet (lazy-types.md, point 5). */
+  /** The type of this type's parent, when it is always the same: how the
+   *  mesh knows a type sits below a lazy one (set by `@parent`). */
+  parentType?: string;
+  /** What a check of this type reads beyond the document, loaded before it
+   *  runs on a peer that loads (lazy.ts). */
   reads?: (doc: T, ctx: { prev?: T; op: DocOp }) => ReadDecl[];
   /** This type's own loader: `undefined` hands the request to the peer's
-   *  loader, `null` means the document does not exist. Not acted on yet
-   *  (lazy-types.md). */
+   *  loader, `null` means the document does not exist (lazy.ts). */
   load?: (
     req: LoadRequest
   ) => Promise<null | undefined | void> | null | undefined | void;
@@ -231,6 +233,17 @@ export interface PeerCore {
   /** Run an observer notification now, or — while a tx is being applied —
    *  once the whole tx is in, so observers never see half of it. */
   notifyLater(fn: () => void): void;
+  /** Lazy loading (lazy.ts): a read found (rtype, id) or missed it. */
+  lazyRead?(rtype: string, id: string, hit: boolean): void;
+  /** Lazy loading: something listed below `id`. */
+  lazyList?(id: string): void;
+  lazyEnsure?(
+    rtype: string,
+    id: string,
+    scope: 'node' | 'subtree'
+  ): Promise<void>;
+  lazyIsLoading?(id: string): boolean;
+  lazyIsComplete?(id: string): boolean;
 }
 
 interface Observer<T> {
@@ -264,8 +277,30 @@ export class Collection<T extends object> {
 
   // --- reads -----------------------------------------------------------------
 
+  /** The document, if it is in memory. On a peer that loads (lazy.ts), a
+   *  miss starts loading it, and observers of `id` hear when it arrives;
+   *  `isLoading(id)` tells "loading" from "absent", `load(id)` waits. */
   get(id: string): T | undefined {
-    return this.out(this.replica.get(id));
+    const doc = this.replica.get(id);
+    this.peer.lazyRead?.(this.rtype, id, doc !== undefined);
+    return this.out(doc);
+  }
+
+  /** Load the document if needed, then read it. */
+  async load(id: string): Promise<T | undefined> {
+    await this.peer.lazyEnsure?.(this.rtype, id, 'node');
+    return this.get(id);
+  }
+
+  /** Is the document being loaded (lazy.ts)? */
+  isLoading(id: string): boolean {
+    return this.peer.lazyIsLoading?.(id) ?? false;
+  }
+
+  /** Is everything below `id` in memory (lazy.ts)? Always true on a peer
+   *  that doesn't load. */
+  isComplete(id: string): boolean {
+    return this.peer.lazyIsComplete?.(id) ?? true;
   }
 
   all(): T[] {
@@ -273,6 +308,7 @@ export class Collection<T extends object> {
   }
 
   children(id: string): T[] {
+    this.peer.lazyList?.(id);
     return this.peer
       .childrenIds(id, this.rtype)
       .map((cid) => this.out(this.replica.get(cid)))
@@ -282,6 +318,7 @@ export class Collection<T extends object> {
   /** Docs of THIS collection within the (cross-type) subtree under `rootId`,
    *  including the root itself when it belongs to this collection. */
   subtree(rootId: string): T[] {
+    this.peer.lazyList?.(rootId);
     return this.peer
       .subtreeIds(rootId)
       .map((sid) => this.out(this.replica.get(sid)))
@@ -610,6 +647,17 @@ export class Collection<T extends object> {
     return this.cfg.validate
       ? this.cfg.validate(doc, { origin, prev, ...extras })
       : (doc as T);
+  }
+
+  /** @internal Does a local observer watch one of `ids`, or a subtree
+   *  rooted at one of them or at one of `above` (their ancestors)? A '**'
+   *  observer watches everything and holds nothing (lazy.ts). */
+  observesAny(ids: ReadonlySet<string>, above: ReadonlySet<string>): boolean {
+    return this.observers.some((o) =>
+      typeof o.sel === 'string'
+        ? o.sel !== '**' && ids.has(o.sel)
+        : ids.has(o.sel.subtree) || above.has(o.sel.subtree)
+    );
   }
 
   /** @internal Notify observers of a (possibly restored) change. */

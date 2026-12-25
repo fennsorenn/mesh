@@ -225,6 +225,7 @@ export function modelOf<T extends object>(
   const pf = parents[0];
   if (pf) {
     const rtype = pf.parent!;
+    decl.parentType = rtype;
     decl.parent = (doc: F) => {
       const id = (doc as Record<string, unknown>)[pf.name];
       return typeof id === 'string' && id !== '' ? { rtype, id } : null;

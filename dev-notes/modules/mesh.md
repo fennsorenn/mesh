@@ -1948,8 +1948,8 @@ the same and can't be mixed in one `models` value (a list or a record).
   the document; `@clockField()` for `clockFields`.
 - Statics `validate`, `reads`, `mountOf`, `load` become the matching
   `ModelDecl` entries. They receive the document's fields
-  (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` are carried
-  but not acted on yet (lazy-types.md).
+  (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` drive lazy
+  loading (below); `@parent(rtype)` also sets `parentType`.
 - A subclass inherits the declaration and adds statics or fields without
   changing its base: shared code declares `Scene`, a backend lists
   `SceneStore extends Scene` with `load`. `peer.collection(Scene)` opens the
@@ -2023,13 +2023,40 @@ write says nothing (a toast per keystroke-commit would be worse than silence),
 and a **preview-channel write is unguarded by construction** — its outcome is
 never `rejected`, so a gesture never raises one.
 
-## Lazy loading (planned)
+## Lazy loading
 
-Per-type lazy loading: a `lazy: true` model declaration makes the type a load
-boundary, at node and subtree granularity, for peers with a `load` callback.
-**Decided** design (user, 2026-12-24) and open points:
-[plans/lazy-types.md](../plans/lazy-types.md). It replaces the residency this
-repo had before 4f4fa8b.
+A model declared `lazy` is a load boundary on a peer that loads: one with
+`createMeshPeer({ loader })` or a model with a static `load`. Other peers
+ignore `lazy`; lazy data reaches them through subscriptions. It replaces the
+residency this repo had before 4f4fa8b. **Decided** design points (user,
+2026-12-24) and what was inferred while building:
+[plans/lazy-types.md](../plans/lazy-types.md).
+
+- **Units.** A non-lazy type below a lazy one (through `parentType`, set by
+  `@parent`) loads with its nearest lazy ancestor. Requests are
+  `{ rtype, id, scope: 'node' | 'subtree' }`; a model's `load` answers first,
+  `undefined` hands over to the peer's loader, `null` means absent. Loaders put
+  documents with `put` / `putTombstone`.
+- **Triggers.** A `get` miss starts a `'node'` load (observers hear when it
+  arrives; `isLoading(id)`, `await collection.load(id)`); `children` /
+  `subtree` of an incomplete node start a `'subtree'` load. A write this peer
+  decides — local or incoming — waits for its document, the parent it names and
+  its type's declared `reads`; incoming sets from one sender keep their order.
+  A rooted subscription waits for a `'subtree'` load of its root (`sub_wait`,
+  then the snapshot; `sub_err` `'load-failed'` if the load fails). A rootless
+  one is served from memory.
+- **Checks.** On a write this peer decides, the `StoreView` given to
+  `validate` throws on a `get` of something not loaded and on `descendants`
+  below a node that is not complete; the write is refused `'incomplete'`. A
+  write whose load failed is refused `'load-failed'`.
+- **Completeness.** A node is complete after a `'subtree'` load or
+  `peer.lazy.markComplete(ids)`; snapshots are marked complete only for a
+  complete subscription root (and participants' homes).
+- **Unloading.** `peer.lazy.unload(ref)` or the `unloadIdleMs` sweep drops a
+  unit's whole subtree when nothing holds any of it (incoming subscriptions,
+  pending writes, `peer.lazy.retain(ref)`, local observers other than `'**'`),
+  without taps, tombstones or messages; its ancestors become incomplete;
+  `onUnload` fires. Subtree deletes stay with the app (point 8).
 
 ## Not in the code since 4f4fa8b
 

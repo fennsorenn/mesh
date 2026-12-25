@@ -1,6 +1,6 @@
 # Plan: per-type lazy loading
 
-> Branch: `feature/lazy-types` · Status: draft (awaiting the user's review)
+> Branch: `feature/lazy-types` · Status: built (2026-12-25), pending the user's review; see "As built"
 > Builds on [class-models.md](class-models.md); [store-adapters.md](store-adapters.md)
 > builds on this.
 > Supersedes [on-demand-loading.md](on-demand-loading.md) (residency, not in the code
@@ -71,7 +71,7 @@ Not worked out yet. Likely `packages/mesh/src/collection.ts` (`ModelDecl.lazy`),
 9. Only peers with a `load` callback act on `lazy`. On other peers, lazy data simply
    arrives through subscriptions, as caches already work.
 
-### Proposed shape (2026-12-25, not yet confirmed by the user)
+### Proposed shape (2026-12-25; the user said go ahead with the plan as written)
 
 Fills the gaps the nine points leave; changes none of them.
 
@@ -133,6 +133,37 @@ path to the root.
 **rpg_manager's residency maps over:** `rootsFor` becomes the id-to-unit mapping in its
 loader, `idleEvictMs` becomes `unloadIdleMs`, `retain` stays, `evict` becomes
 `unload`.
+
+### As built (2026-12-25)
+
+`src/lazy.ts` (the `Lazy` state: complete marks, absent ids, in-flight loads, retains,
+idle sweep) and hooks in `peer.ts` / `collection.ts`; tests in `test/lazy.test.ts`.
+Where it differs from the proposed shape, or adds to it (inferred while building, not
+decided by the user):
+
+- **`parentType`.** `ModelDecl.parentType` names a type's parent type; `@parent(rtype)`
+  sets it, records set it by hand. It is how the mesh knows a type sits below a lazy one
+  (point 1). A type with no `parentType` and no `lazy` counts as always in memory.
+- **Ids not in memory.** On a peer that loads and has no upstream (a server), a write or
+  a `get` of an affected type whose id is not in memory counts as possibly its own: it
+  is loaded first (a load that finds nothing records it absent). A miss of an id the
+  server does not store costs one loader call.
+- **Writes inside an open set** (`commitSet`, tx) can't wait: what they need unloaded
+  refuses them (`'incomplete'`). Code writing in a set calls `peer.lazy.ensure` first.
+- **A deferred local write** is applied when its loads finish, not at once: `get` right
+  after it still shows the old value; the ack resolves after.
+- **Unloading is all-or-nothing per unit subtree**: the unit and everything below it
+  go, or nothing does when any of it is held (the proposal unloaded unheld lazy units
+  below a held one).
+- **Holders**: incoming subscriptions (a rooted one at or above the unit or inside it; a
+  rootless one on any type in the unit holds it), pending acks and forwarded writes,
+  retains, local observers of an id in it or of a subtree at or above it. Mounts on
+  other servers hold through their subscriptions.
+- **Complete snapshots** on a peer that loads: the subscription's root once complete,
+  and its participants' homes; never `{ home: self, root: null }`.
+- **Not done**: addressed requests (`collection.request`) do not trigger loads yet.
+- **Refusal reasons**: `'incomplete'` and `'load-failed'` (`LazyRefusal`); the detail,
+  naming the read to declare, goes to `console.warn`.
 
 ## Acceptance / verification
 

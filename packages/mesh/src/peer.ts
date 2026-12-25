@@ -66,6 +66,7 @@ import type {
   SubscriptionRequest,
 } from './wire.js';
 import { MESH_PROTOCOL } from './wire.js';
+import { Lazy, LazyRefusal, type LazyApi, type MeshLoader } from './lazy.js';
 import {
   isModelClass,
   modelOf,
@@ -87,6 +88,13 @@ export interface MeshPeerConfig {
    *  app-wide shared code). `collection(rtype)` opens a declared type; what a
    *  peer passes there is added on top (its own checks). */
   models?: Record<string, ModelDecl<any>> | readonly ModelClass[];
+  /** Loads what a lazy type's model does not load itself (see lazy.ts and
+   *  dev-notes/plans/lazy-types.md). A peer with no loader and no model
+   *  `load` never loads: lazy data reaches it through subscriptions. */
+  loader?: MeshLoader;
+  /** Unload a lazy unit nothing holds after it has been idle this long
+   *  (ms). Default: never on a timer (`peer.lazy.unload` still works). */
+  unloadIdleMs?: number;
   /** Reads of class-model types return instances of their class (see
    *  model.ts); a model's own `instances` option overrides this. Default
    *  false: plain objects. */
@@ -419,6 +427,12 @@ export class MeshPeer implements PeerCore {
   /** The declared models by type, from `MeshPeerConfig.models` in either
    *  form. */
   private readonly models: Map<string, ModelDecl<any>>;
+  /** Lazy loading state (lazy.ts); inert without a loader or model load. */
+  private readonly lazyState: Lazy;
+  /** Senders whose incoming sets wait for loads, in arrival order. */
+  private readonly lazyQueues = new Map<string, Promise<void>>();
+  /** Local writes whose loads have run: not gated again. */
+  private readonly lazyPrepared = new WeakSet<LocalWrite>();
   // A participant's home counts as below its server's home: a walk that
   // reaches a participant address goes on at its server (coverage only).
   private readonly index = new ContainmentIndex(
@@ -586,6 +600,23 @@ export class MeshPeer implements PeerCore {
     // This peer's own home: the root of its tree. Put like a hydrate, before
     // any transport starts, so nothing is sent.
     this.models = compileModels(cfg.models);
+    this.lazyState = new Lazy(
+      {
+        modelOf: (rtype) => this.collections.get(rtype)?.cfg ?? this.models.get(rtype),
+        holds: (rtype, id) => {
+          const r = this.collections.get(rtype)?.replica;
+          return !!r && (r.has(id) || r.isTombstoned(id));
+        },
+        parentOf: (id) => this.index.parentOf(id) ?? null,
+        rtypeOf: (id) => this.index.rtypeOf(id),
+        subtree: (id) => this.index.subtree(id),
+        held: (root, ids) => this.lazyHeld(root, ids),
+        unloadLocal: (rtype, id) => this.lazyUnloadLocal(rtype, id),
+        now: () => this.now(),
+      },
+      { loader: cfg.loader, unloadIdleMs: cfg.unloadIdleMs },
+      [...this.models.values()].some((m) => m.load !== undefined)
+    );
     for (const builtin of [HOME_RTYPE, SHARE_RTYPE])
       if (this.models.has(builtin))
         throw new Error(`'${builtin}' is a built-in mesh type`);
@@ -1620,6 +1651,7 @@ export class MeshPeer implements PeerCore {
   }
 
   close(): void {
+    this.lazyState.close();
     for (const t of this.transports) t.stop();
     for (const p of this.pendingAcks.values()) clearTimeout(p.timer);
     this.pendingAcks.clear();
@@ -2061,11 +2093,22 @@ export class MeshPeer implements PeerCore {
     origin: string,
     /** The document to compose onto (a set checks each op against what the
      *  ops before it leave behind) and the rest of the validate context. */
-    base: { doc: unknown } & Pick<
+    base: { doc: unknown; hydrate?: boolean } & Pick<
       ValidateContext<Record<string, unknown>>,
       'decides' | 'store' | 'afterCommit'
     >
   ): { data: unknown; corrected: boolean } | undefined {
+    // A write this peer decides is never decided on what isn't loaded (a
+    // loader's own puts excepted: they are what loading is).
+    if (base.decides && !base.hydrate && this.lazyState.active) {
+      const why = this.lazyState.refusal(
+        col.rtype,
+        id,
+        op === 'upsert' && !path
+      );
+      if (why) throw why;
+      base = { ...base, store: this.lazyState.guard(base.store) };
+    }
     if (!col.cfg.validate) return undefined;
     const cur = base.doc;
     const candidate = this.composeCandidate(col, op, id, path, data, cur);
@@ -2351,6 +2394,148 @@ export class MeshPeer implements PeerCore {
   /** PeerCore: can a write to `decider` leave this peer right now? */
   reachable(decider: string): boolean {
     return decider === 'self' || this.hopToward(decider) !== undefined;
+  }
+
+  // --- lazy loading (lazy.ts) ------------------------------------------------
+
+  /** Loading on demand: ensure, retain, unload, completeness. */
+  get lazy(): LazyApi {
+    return this.lazyState;
+  }
+
+  /** Does this peer decide (ref.rtype, ref.id): is it in our tree? A
+   *  document not in memory may be: storage answers (a load that finds
+   *  nothing records it absent, and the write is decided as before). */
+  private lazyDecides(ref: { rtype: string; id: string }): boolean {
+    const col = this.collections.get(ref.rtype);
+    if (!col) return false;
+    if (!this.index.has(ref.id) && !this.upstream) return true;
+    return this.deciderFor(col, ref.id) === 'self';
+  }
+
+  /** What a write we decide waits for before it is decided, or undefined
+   *  when nothing: its document, the parent it names, and the reads its
+   *  type's check declares (see Lazy.prepare). */
+  private lazyWait(
+    col: AnyCollection,
+    op: DocOp,
+    id: string,
+    path: string | undefined,
+    data: unknown
+  ): Promise<void> | undefined {
+    const lazy = this.lazyState;
+    if (!lazy.active || !this.lazyDecides({ rtype: col.rtype, id }))
+      return undefined;
+    const after = (): unknown =>
+      op === 'remove'
+        ? undefined
+        : this.composeCandidate(col, op, id, path, data);
+    const parentOf = () => {
+      const doc = after();
+      if (doc === undefined) return undefined;
+      try {
+        const p = col.cfg.parent?.(doc as never);
+        return p && p.rtype !== HOME_RTYPE ? p : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const reads = () => {
+      const doc = after();
+      if (doc === undefined || !col.cfg.reads) return [];
+      try {
+        return col.cfg.reads(doc as never, {
+          prev: col.replica.raw(id) as never,
+          op,
+        });
+      } catch {
+        return [];
+      }
+    };
+    const p = parentOf();
+    const needed =
+      lazy.needsLoad(col.rtype, id) ||
+      (p !== undefined && lazy.needsLoad(p.rtype, p.id)) ||
+      reads().some((r) =>
+        (r.scope ?? 'node') === 'subtree'
+          ? !lazy.isComplete(r.id)
+          : !lazy.known(r.rtype, r.id)
+      );
+    if (!needed) return undefined;
+    const wait = lazy.prepare({ rtype: col.rtype, id }, parentOf, reads);
+    // Callers may attach their handler a tick later (behind a sender's queue);
+    // the refusal itself is decided by checkWrite.
+    wait.catch(() => {});
+    return wait;
+  }
+
+  /** Does anything hold `ids` (the unit under `root`) in memory: a
+   *  subscription covering it, a write awaiting its ack, a local observer? */
+  private lazyHeld(root: string, ids: ReadonlySet<string>): boolean {
+    for (const list of this.inSubs.values())
+      for (const { sub } of list) {
+        if (sub.root) {
+          if (ids.has(sub.root.id) || this.isDescendant(root, sub.root.id))
+            return true;
+        } else
+          for (const id of ids) {
+            const t = this.index.rtypeOf(id);
+            if (t && sub.types.includes(t)) return true;
+          }
+      }
+    for (const p of this.pendingAcks.values()) if (ids.has(p.id)) return true;
+    for (const f of this.forwardedAcks.values())
+      if (ids.has(f.key.slice(f.key.indexOf('\0') + 1))) return true;
+    const above = new Set<string>();
+    for (let cur = this.index.parentOf(root); cur; cur = this.index.parentOf(cur))
+      above.add(cur);
+    for (const col of this.collections.values())
+      if (col.observesAny(ids, above)) return true;
+    return false;
+  }
+
+  /** Drop a document from memory as unloading does: no taps (storage keeps
+   *  it), no observers, no peers (nothing holds it). */
+  private lazyUnloadLocal(rtype: string, id: string): void {
+    const col = this.collections.get(rtype);
+    col?.replica.forget(id, { origin: this.id, channel: col.retainedChannel ?? 'committed' });
+    this.indexRemove(id, rtype);
+  }
+
+  /** PeerCore: a read of (rtype, id) found it (`hit`) or not. A miss of a
+   *  document we decide starts loading it; observers hear when it arrives. */
+  lazyRead(rtype: string, id: string, hit: boolean): void {
+    const lazy = this.lazyState;
+    if (!lazy.active) return;
+    if (hit) return lazy.touch(id);
+    if (!lazy.affected(rtype) || lazy.known(rtype, id)) return;
+    if (!this.lazyDecides({ rtype, id })) return;
+    lazy.ensure({ rtype, id }, 'node').catch(() => {});
+  }
+
+  /** PeerCore: something listed below `id`; an incomplete node we decide
+   *  starts loading its subtree. */
+  lazyList(id: string): void {
+    const lazy = this.lazyState;
+    if (!lazy.active || lazy.isComplete(id)) return;
+    const rtype = this.index.rtypeOf(id);
+    if (!rtype || !this.lazyDecides({ rtype, id })) return;
+    lazy.ensure({ rtype, id }, 'subtree').catch(() => {});
+  }
+
+  /** PeerCore: load (rtype, id) now (see Collection.load). */
+  lazyEnsure(rtype: string, id: string, scope: 'node' | 'subtree'): Promise<void> {
+    if (!this.lazyState.active || !this.lazyDecides({ rtype, id }))
+      return Promise.resolve();
+    return this.lazyState.ensure({ rtype, id }, scope);
+  }
+
+  lazyIsLoading(id: string): boolean {
+    return this.lazyState.isLoading(id);
+  }
+
+  lazyIsComplete(id: string): boolean {
+    return !this.lazyState.active || this.lazyState.isComplete(id);
   }
 
   /** The committed documents this peer holds, as `validate` sees them
@@ -2660,6 +2845,19 @@ export class MeshPeer implements PeerCore {
 
     // A guarded write is always part of a set: its own, if none is open.
     const guarded = ch.ack === 'authority' && !w.hydrateV;
+    // A write this peer decides waits for what it needs loaded (lazy.ts).
+    // Inside an open set it can't wait: what isn't loaded is refused there
+    // (checkWrite), so code writing in a set ensures first.
+    if (guarded && !this.currentSet && this.lazyState.active) {
+      const wait = this.lazyWait(col, w.op, w.id, w.path, w.data);
+      if (wait && !this.lazyPrepared.has(w)) {
+        const again = (): Promise<WriteOutcome> => {
+          this.lazyPrepared.add(w);
+          return this.localWrite(c, w).ack;
+        };
+        return { ack: wait.then(again, again) };
+      }
+    }
     if (guarded && !this.currentSet)
       return this.runLocalSet(() => this.writeStamped(col, ch, w, meta));
     return this.writeStamped(col, ch, w, meta);
@@ -2729,6 +2927,7 @@ export class MeshPeer implements PeerCore {
           this.id,
           {
             doc: col.replica.raw(w.id),
+            hydrate: !!w.hydrateV,
             decides: decider === 'self',
             store: this.replicaView,
             afterCommit: (fn) => after.push(fn),
@@ -3221,7 +3420,30 @@ export class MeshPeer implements PeerCore {
   /** Apply an incoming set with observer notifications held until all of it
    *  is in and what we pass on bundled per recipient; then its `afterCommit`
    *  callbacks. */
-  private applySet(senderId: string, ops: OpEnvelope[]): void {
+  private applySet(senderId: string, ops: OpEnvelope[], loaded = false): void {
+    // Sets this peer decides wait for what they need loaded (lazy.ts); a
+    // sender's later sets wait behind them, so its writes keep their order.
+    if (this.lazyState.active && !loaded) {
+      const queued = this.lazyQueues.get(senderId);
+      const waits = ops.flatMap((env) => {
+        const col = this.collections.get(env.rtype);
+        if (!col || env.origin === this.id) return [];
+        const w = this.lazyWait(col, env.op, env.id, env.path, env.data);
+        return w ? [w] : [];
+      });
+      if (queued || waits.length) {
+        const run = () => this.applySet(senderId, ops, true);
+        const next = (queued ?? Promise.resolve())
+          .then(() => Promise.allSettled(waits))
+          .then(run, run);
+        const tail = next.finally(() => {
+          if (this.lazyQueues.get(senderId) === tail)
+            this.lazyQueues.delete(senderId);
+        });
+        this.lazyQueues.set(senderId, tail);
+        return;
+      }
+    }
     const notes: (() => void)[] = [];
     const outerNotes = this.heldNotes;
     this.heldNotes = notes;
@@ -3646,7 +3868,32 @@ export class MeshPeer implements PeerCore {
   /** Admitted when some read grant overlaps the subscription; what it then
    *  receives — snapshot included — is projected per message at egress. One
    *  no grant covers yet is held, and admitted when one appears. */
-  private handleSub(senderId: string, msg: SubscribeMsg): void {
+  private handleSub(
+    senderId: string,
+    msg: SubscribeMsg,
+    loaded = false
+  ): void {
+    // A subscription rooted in our tree is served whole: its subtree is
+    // loaded first, while the subscriber waits (lazy.ts).
+    const root = msg.sub.root;
+    if (
+      !loaded &&
+      root &&
+      this.lazyState.active &&
+      !this.lazyState.isComplete(root.id) &&
+      this.lazyDecides(root)
+    ) {
+      this.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
+      const run = () => this.handleSub(senderId, msg, true);
+      this.lazyState.ensure(root, 'subtree').then(run, () =>
+        this.sendTo(senderId, {
+          t: 'sub_err',
+          subId: msg.subId,
+          reason: 'load-failed',
+        })
+      );
+      return;
+    }
     if (this.admitSub(senderId, msg)) return;
     const waiting = this.pendingIn.get(senderId) ?? [];
     waiting.push(msg);
@@ -3698,7 +3945,7 @@ export class MeshPeer implements PeerCore {
     const msg = { subId, sub };
     const docs: SnapshotDoc[] = [];
     const tombstones: SnapshotTombstone[] = [];
-    const complete = this.completeScopes();
+    const complete = this.completeScopes(sub);
     for (const [rtype, col] of this.collections) {
       if (!col.retainedChannel) continue;
       if (!this.channelOk(msg.sub, col.retainedChannel, col)) continue;
@@ -3947,8 +4194,18 @@ export class MeshPeer implements PeerCore {
    *  linked), and on a server each cached subtree whose subscription to its
    *  home is active. A participant (a tab) vouches for its own home only:
    *  over a direct link it relays nothing. */
-  private completeScopes(): SnapshotScope[] {
-    const out: SnapshotScope[] = [{ home: this.id, root: null }];
+  private completeScopes(sub?: SubscriptionRequest): SnapshotScope[] {
+    const out: SnapshotScope[] = [];
+    if (!this.lazyState.active) out.push({ home: this.id, root: null });
+    else {
+      // A peer that loads vouches only for what is loaded whole (point 6 of
+      // lazy-types.md): the subscription's root once complete; its
+      // participants' homes, which it caches and never loads.
+      const r = sub?.root;
+      if (r && this.lazyState.isComplete(r.id) && this.lazyDecides(r))
+        out.push({ home: this.id, root: { rtype: r.rtype, id: r.id } });
+      for (const tab of this.tabHomes.keys()) out.push({ home: tab, root: null });
+    }
     if (this.upstream) return out;
     const seen = new Set<string>();
     for (const interest of this.interests.values()) {
@@ -4833,6 +5090,11 @@ function makeUndoEntry(
 const RIGHTS: Right[] = ['read', 'update', 'create', 'delete'];
 
 function errMsg(e: unknown): string {
+  if (e instanceof LazyRefusal) {
+    // The reason is the contract; the detail says what to declare or fix.
+    console.warn(`[mesh] write refused: ${e.message}`);
+    return e.reason;
+  }
   return e instanceof Error ? e.message : String(e);
 }
 

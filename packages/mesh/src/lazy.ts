@@ -1,0 +1,389 @@
+/**
+ * Per-type lazy loading (plan: dev-notes/plans/lazy-types.md). A type declared
+ * `lazy` is a load boundary: a peer with a loader keeps only what it was asked
+ * for in memory, and brings the rest in through the model's `load` or the
+ * peer's loader before it reads, decides or serves it.
+ *
+ * - A `'node'` load brings a document's load unit (its nearest lazy
+ *   ancestor-or-self and the non-lazy documents below it, down to the next
+ *   lazy ones) and the path from it up to the root; a `'subtree'` load brings
+ *   everything below a document. Loaders put documents through `put` /
+ *   `putTombstone`.
+ * - Every node is incomplete until a `'subtree'` load covered it or the app
+ *   marked it complete. Checks that read under an incomplete node, or a
+ *   document not known, refuse the write ('incomplete'); a load that fails
+ *   refuses the writes waiting on it ('load-failed').
+ * - A load that finds nothing records the id as absent until it is unloaded.
+ *   Only a peer that loads acts on `lazy`, and it decides its tree, so every
+ *   write to the tree passes through it.
+ * - A subtree nothing holds (subscriptions, pending writes, local observers,
+ *   retains) can be unloaded; its ancestors become incomplete.
+ *
+ * The peer owns the replica and the containment index; this module keeps the
+ * loading state and asks the peer through `LazyHost`.
+ */
+import type {
+  LoadRequest,
+  ModelDecl,
+  ReadDecl,
+  StoreView,
+} from "./collection.js";
+
+/** A loader for every type whose model has no `load` of its own (or whose
+ *  `load` returned `undefined`). */
+export interface MeshLoader {
+  load(
+    req: LoadRequest,
+  ): Promise<null | undefined | void> | null | undefined | void;
+}
+
+export interface NodeRef {
+  rtype: string;
+  id: string;
+}
+
+export interface UnloadResult {
+  unloaded: boolean;
+  /** Why not: something holds it, it is loading, or its type is not lazy
+   *  (nor below a lazy one), so it is always in memory. */
+  reason?: "held" | "loading" | "not-lazy";
+  /** The ids dropped from memory. */
+  ids?: string[];
+}
+
+/** The public face, `peer.lazy`. */
+export interface LazyApi {
+  /** Is loading on here (a loader, or a model with `load`)? */
+  readonly active: boolean;
+  /** Bring `ref` into memory: its load unit (`'node'`) or everything below
+   *  it (`'subtree'`). Resolves at once when already there. */
+  ensure(ref: NodeRef, scope?: "node" | "subtree"): Promise<void>;
+  /** Load `ref`'s subtree and keep it in memory until the returned release
+   *  is called (server code reading or writing outside any subscription). */
+  retain(ref: NodeRef): Promise<() => void>;
+  /** Drop `ref`'s subtree from memory now, if nothing holds it. */
+  unload(ref: NodeRef): UnloadResult;
+  /** Mark nodes complete: the app knows nothing below them is left in
+   *  storage only (during a load, or at startup). */
+  markComplete(ids: Iterable<string>): void;
+  isComplete(id: string): boolean;
+  isLoading(id: string): boolean;
+  /** Fires after an unload with the unit and the ids dropped. */
+  onUnload(cb: (ref: NodeRef, ids: string[]) => void): () => void;
+}
+
+/** Why a write was refused by lazy loading; becomes the rejection reason. */
+export class LazyRefusal extends Error {
+  constructor(
+    readonly reason: "incomplete" | "load-failed",
+    detail: string,
+  ) {
+    super(`${reason}: ${detail}`);
+  }
+}
+
+/** What lazy loading needs from the peer. */
+export interface LazyHost {
+  modelOf(rtype: string): ModelDecl<any> | undefined;
+  /** In memory: the document, or its tombstone. */
+  holds(rtype: string, id: string): boolean;
+  parentOf(id: string): string | null;
+  rtypeOf(id: string): string | undefined;
+  /** `id` and everything below it in the containment index. */
+  subtree(id: string): string[];
+  /** Does anything hold one of `ids` in memory (a subscription covering it,
+   *  a pending write, a local observer)? `root` is the unit's root. */
+  held(root: string, ids: ReadonlySet<string>): boolean;
+  /** Drop (rtype, id) from memory without telling taps, observers or peers. */
+  unloadLocal(rtype: string, id: string): void;
+  now(): number;
+}
+
+export interface LazyOptions {
+  loader?: MeshLoader;
+  unloadIdleMs?: number;
+}
+
+export class Lazy implements LazyApi {
+  readonly active: boolean;
+  private readonly complete = new Set<string>();
+  private readonly absent = new Set<string>();
+  private readonly failed = new Set<string>();
+  private readonly inflight = new Map<string, Promise<void>>();
+  private readonly retains = new Map<string, number>();
+  /** Lazy unit roots in memory, with when they were last used. */
+  private readonly units = new Map<string, number>();
+  private readonly unloadObservers: ((ref: NodeRef, ids: string[]) => void)[] =
+    [];
+  private sweepTimer: ReturnType<typeof setInterval> | undefined;
+
+  constructor(
+    private readonly host: LazyHost,
+    private readonly opts: LazyOptions,
+    hasModelLoad: boolean,
+  ) {
+    this.active = !!opts.loader || hasModelLoad;
+    if (this.active && opts.unloadIdleMs !== undefined) {
+      const every = Math.max(10, Math.floor(opts.unloadIdleMs / 2));
+      this.sweepTimer = setInterval(() => this.sweep(), every);
+      (this.sweepTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  close(): void {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+  }
+
+  // --- what is where ---------------------------------------------------------
+
+  /** Is `rtype` loaded on demand here: lazy itself, or below a lazy type
+   *  (through its declared parent type)? */
+  affected(rtype: string): boolean {
+    if (!this.active) return false;
+    const seen = new Set<string>();
+    for (let t: string | undefined = rtype; t && !seen.has(t);) {
+      seen.add(t);
+      const m = this.host.modelOf(t);
+      if (!m) return false;
+      if (m.lazy) return true;
+      t = m.parentType;
+    }
+    return false;
+  }
+
+  /** In memory, or known not to exist. */
+  known(rtype: string, id: string): boolean {
+    return this.host.holds(rtype, id) || this.absent.has(id);
+  }
+
+  isComplete(id: string): boolean {
+    return this.complete.has(id);
+  }
+
+  isLoading(id: string): boolean {
+    return (
+      this.inflight.has(key(id, "node")) ||
+      this.inflight.has(key(id, "subtree"))
+    );
+  }
+
+  markComplete(ids: Iterable<string>): void {
+    for (const id of ids) this.complete.add(id);
+  }
+
+  /** The nearest lazy ancestor-or-self of `id` in memory: its unit root. */
+  private unitOf(id: string): string | undefined {
+    const seen = new Set<string>();
+    for (let cur: string | null = id; cur && !seen.has(cur);) {
+      seen.add(cur);
+      const t = this.host.rtypeOf(cur);
+      if (t && this.host.modelOf(t)?.lazy) return cur;
+      cur = this.host.parentOf(cur);
+    }
+    return undefined;
+  }
+
+  /** `id` was read or written: its unit's idle time starts over. */
+  touch(id: string): void {
+    if (this.opts.unloadIdleMs === undefined) return;
+    const u = this.unitOf(id);
+    if (u !== undefined) this.units.set(u, this.host.now());
+  }
+
+  // --- loading ---------------------------------------------------------------
+
+  ensure(ref: NodeRef, scope: "node" | "subtree" = "node"): Promise<void> {
+    if (!this.active) return Promise.resolve();
+    if (scope === "node" && this.known(ref.rtype, ref.id)) {
+      this.touch(ref.id);
+      return Promise.resolve();
+    }
+    if (scope === "subtree" && this.complete.has(ref.id)) {
+      this.touch(ref.id);
+      return Promise.resolve();
+    }
+    const k = key(ref.id, scope);
+    let p = this.inflight.get(k);
+    if (!p) {
+      p = this.run({ rtype: ref.rtype, id: ref.id, scope }).finally(() =>
+        this.inflight.delete(k),
+      );
+      this.inflight.set(k, p);
+    }
+    return p;
+  }
+
+  private async run(req: LoadRequest): Promise<void> {
+    let found: null | undefined | void = undefined;
+    try {
+      const own = this.host.modelOf(req.rtype)?.load;
+      if (own) found = await own(req);
+      if (found === undefined && this.opts.loader)
+        found = await this.opts.loader.load(req);
+    } catch (e) {
+      this.failed.add(req.id);
+      throw e;
+    }
+    this.failed.delete(req.id);
+    if (found === null || !this.host.holds(req.rtype, req.id)) {
+      if (!this.host.holds(req.rtype, req.id)) this.absent.add(req.id);
+      return;
+    }
+    if (req.scope === "subtree")
+      for (const id of this.host.subtree(req.id)) this.complete.add(id);
+    // Every lazy unit now in memory under (or at) what was loaded.
+    const now = this.host.now();
+    const roots =
+      req.scope === "subtree" ? this.host.subtree(req.id) : [req.id];
+    for (const id of roots) {
+      const u = this.unitOf(id);
+      if (u !== undefined) this.units.set(u, now);
+    }
+  }
+
+  /** The loads a write needs before it can be decided: its document, the
+   *  parent it names, and what its type's check declares it reads. */
+  async prepare(
+    target: NodeRef,
+    parentOf: () => NodeRef | null | undefined,
+    reads: () => ReadDecl[],
+  ): Promise<void> {
+    if (this.affected(target.rtype)) await this.ensure(target, "node");
+    const p = parentOf();
+    if (p && this.affected(p.rtype)) await this.ensure(p, "node");
+    for (const r of reads()) await this.ensure(r, r.scope ?? "node");
+  }
+
+  /** Would deciding a write to (rtype, id) here need a load first? */
+  needsLoad(rtype: string, id: string): boolean {
+    return this.affected(rtype) && !this.known(rtype, id);
+  }
+
+  /** Why a write this peer decides can't be checked yet, if it can't. */
+  refusal(
+    rtype: string,
+    id: string,
+    wholeDoc: boolean,
+  ): LazyRefusal | undefined {
+    if (!this.affected(rtype)) return undefined;
+    if (this.failed.has(id))
+      return new LazyRefusal(
+        "load-failed",
+        `${rtype}/${id} could not be loaded`,
+      );
+    if (!wholeDoc && !this.known(rtype, id))
+      return new LazyRefusal("incomplete", `${rtype}/${id} is not loaded`);
+    return undefined;
+  }
+
+  /** `store` for a check this peer decides: reading what is not loaded
+   *  throws, so a write is never decided on partial data. */
+  guard(store: StoreView): StoreView {
+    if (!this.active) return store;
+    return {
+      get: <D>(rtype: string, id: string) => {
+        const v = store.get<D>(rtype, id);
+        if (v === undefined && this.affected(rtype) && !this.known(rtype, id))
+          throw new LazyRefusal(
+            "incomplete",
+            `the check read ${rtype}/${id}, which is not loaded; declare it in reads`,
+          );
+        return v;
+      },
+      descendants: (rootId: string, rtype?: string) => {
+        if (!this.complete.has(rootId))
+          throw new LazyRefusal(
+            "incomplete",
+            `the check listed below ${rootId}, which is not complete; declare it in reads with scope 'subtree'`,
+          );
+        return store.descendants(rootId, rtype);
+      },
+    };
+  }
+
+  // --- holding and unloading -------------------------------------------------
+
+  async retain(ref: NodeRef): Promise<() => void> {
+    await this.ensure(ref, "subtree");
+    this.retains.set(ref.id, (this.retains.get(ref.id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const n = (this.retains.get(ref.id) ?? 1) - 1;
+      if (n > 0) this.retains.set(ref.id, n);
+      else this.retains.delete(ref.id);
+      this.touch(ref.id);
+    };
+  }
+
+  /** Is `root`'s unit (ids) held by a retain at or above it? */
+  private retained(root: string, ids: ReadonlySet<string>): boolean {
+    for (const r of this.retains.keys()) {
+      if (ids.has(r)) return true;
+      for (
+        let cur = this.host.parentOf(root);
+        cur;
+        cur = this.host.parentOf(cur)
+      )
+        if (cur === r) return true;
+    }
+    return false;
+  }
+
+  unload(ref: NodeRef): UnloadResult {
+    const root = this.unitOf(ref.id);
+    if (root === undefined || !this.active)
+      return { unloaded: false, reason: "not-lazy" };
+    const ids = this.host.subtree(root);
+    const set = new Set(ids);
+    const ancestors: string[] = [];
+    for (let cur = this.host.parentOf(root); cur; cur = this.host.parentOf(cur))
+      ancestors.push(cur);
+    for (const id of ids)
+      if (this.isLoading(id)) return { unloaded: false, reason: "loading" };
+    if (this.retained(root, set) || this.host.held(root, set))
+      return { unloaded: false, reason: "held" };
+    // Children first, so no document is ever in memory without its parent.
+    for (const id of [...ids].reverse()) {
+      const t = this.host.rtypeOf(id);
+      if (t) this.host.unloadLocal(t, id);
+      this.complete.delete(id);
+      this.absent.delete(id);
+      this.units.delete(id);
+    }
+    // Its ancestors now have something below them left in storage only.
+    for (const a of ancestors) this.complete.delete(a);
+    const unitRef = { rtype: this.host.rtypeOf(root) ?? ref.rtype, id: root };
+    for (const cb of [...this.unloadObservers]) cb(unitRef, ids);
+    return { unloaded: true, ids };
+  }
+
+  private sweep(): void {
+    const idle = this.opts.unloadIdleMs;
+    if (idle === undefined) return;
+    const now = this.host.now();
+    for (const [root, at] of [...this.units]) {
+      if (now - at < idle) continue;
+      const t = this.host.rtypeOf(root);
+      if (!t) {
+        this.units.delete(root);
+        continue;
+      }
+      const r = this.unload({ rtype: t, id: root });
+      if (r.unloaded || r.reason === "not-lazy") this.units.delete(root);
+    }
+  }
+
+  onUnload(cb: (ref: NodeRef, ids: string[]) => void): () => void {
+    this.unloadObservers.push(cb);
+    return () => {
+      const i = this.unloadObservers.indexOf(cb);
+      if (i >= 0) this.unloadObservers.splice(i, 1);
+    };
+  }
+}
+
+function key(id: string, scope: "node" | "subtree"): string {
+  return `${scope}\0${id}`;
+}
