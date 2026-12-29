@@ -46,6 +46,35 @@ const h = notes.create({ id: 'n1', text: 'hello' });
 await h.ack; // { status: 'acked' } once the server applied it
 ```
 
+### Class models
+
+The same type, declared as a class. The decorators only describe it; a peer gets
+its models as a list. `@field` kinds are storage hints for adapters. Reads are
+plain objects typed as the class's fields; `static instances = true` makes them
+instances of the class.
+
+```ts
+import { field, model, type ModelFields } from '@fennsorenn/mesh';
+
+@model('note')
+class Note {
+  @field('uuid') id!: string;
+  @field('string') text!: string;
+  @field('uuid') parentId?: string;
+
+  static parent(d: ModelFields<Note>) {
+    return d.parentId ? { rtype: 'note', id: d.parentId } : { rtype: 'home', id: 'srv' };
+  }
+  static validate(d: ModelFields<Note>) {
+    if (!d.text) throw new Error('a note needs text');
+    return d;
+  }
+}
+
+const server = createMeshPeer({ identity: { peerId: 'srv' }, models: [Note], transports: [link.a] });
+const notes = tab.collection(Note); // typed from the class
+```
+
 See `packages/mesh/test/*.test.ts` for complete, runnable scenarios and
 [dev-notes/modules/mesh.md](dev-notes/modules/mesh.md) for the design.
 

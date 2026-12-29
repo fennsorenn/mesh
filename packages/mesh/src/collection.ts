@@ -13,6 +13,7 @@ import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
 import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
 import type { DocOp } from './wire.js';
+import type { FieldDecl } from './model.js';
 
 export type WriteOutcome =
   | { status: 'acked' }
@@ -120,6 +121,41 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
   mountOf?: (
     doc: T
   ) => { home: string; root: { rtype: string; id: string } } | null;
+  /** The declared fields, with their storage kinds (class models; see
+   *  model.ts). */
+  fields?: readonly FieldDecl[];
+  /** The model class (class models). Reads return its instances when
+   *  `instances` is on; writes given an instance store its fields. */
+  ctor?: new (...args: any[]) => T;
+  /** Reads return instances of `ctor` (overrides the peer's `instances`). */
+  instances?: boolean;
+  /** A load boundary on a peer that loads (see lazy.ts). */
+  lazy?: boolean;
+  /** The type of this type's parent, when it is always the same: how the
+   *  mesh knows a type sits below a lazy one (set by `@parent`). */
+  parentType?: string;
+  /** What a check of this type reads beyond the document, loaded before it
+   *  runs on a peer that loads (lazy.ts). */
+  reads?: (doc: T, ctx: { prev?: T; op: DocOp }) => ReadDecl[];
+  /** This type's own loader: `undefined` hands the request to the peer's
+   *  loader, `null` means the document does not exist (lazy.ts). */
+  load?: (
+    req: LoadRequest
+  ) => Promise<null | undefined | void> | null | undefined | void;
+}
+
+/** A document a check reads beyond the one it checks (lazy-types.md). */
+export interface ReadDecl {
+  rtype: string;
+  id: string;
+  scope?: 'node' | 'subtree';
+}
+
+/** What a loader is asked to bring into memory (lazy-types.md). */
+export interface LoadRequest {
+  rtype: string;
+  id: string;
+  scope: 'node' | 'subtree';
 }
 
 export type CollectionConfig<T extends object> = ModelDecl<T>;
@@ -197,6 +233,17 @@ export interface PeerCore {
   /** Run an observer notification now, or — while a tx is being applied —
    *  once the whole tx is in, so observers never see half of it. */
   notifyLater(fn: () => void): void;
+  /** Lazy loading (lazy.ts): a read found (rtype, id) or missed it. */
+  lazyRead?(rtype: string, id: string, hit: boolean): void;
+  /** Lazy loading: something listed below `id`. */
+  lazyList?(id: string): void;
+  lazyEnsure?(
+    rtype: string,
+    id: string,
+    scope: 'node' | 'subtree'
+  ): Promise<void>;
+  lazyIsLoading?(id: string): boolean;
+  lazyIsComplete?(id: string): boolean;
 }
 
 interface Observer<T> {
@@ -213,6 +260,10 @@ export class Collection<T extends object> {
   readonly allowedChannels: readonly string[];
   private readonly observers: Observer<T>[] = [];
   private readonly taps: ((change: AppliedChange<T>) => void)[] = [];
+  /** Instance per composed document. The replica keeps a composed document
+   *  until it changes, so an instance is the same object until then. */
+  private readonly instances = new WeakMap<object, T>();
+  private readonly asInstances: boolean;
 
   constructor(
     private readonly peer: PeerCore,
@@ -221,32 +272,84 @@ export class Collection<T extends object> {
   ) {
     this.allowedChannels = cfg.channels ?? ['committed', 'preview'];
     this.retainedChannel = peer.channels.retainedOf(this.allowedChannels);
+    this.asInstances = !!cfg.instances && !!cfg.ctor;
   }
 
   // --- reads -----------------------------------------------------------------
 
+  /** The document, if it is in memory. On a peer that loads (lazy.ts), a
+   *  miss starts loading it, and observers of `id` hear when it arrives;
+   *  `isLoading(id)` tells "loading" from "absent", `load(id)` waits. */
   get(id: string): T | undefined {
-    return this.replica.get(id);
+    const doc = this.replica.get(id);
+    this.peer.lazyRead?.(this.rtype, id, doc !== undefined);
+    return this.out(doc);
+  }
+
+  /** Load the document if needed, then read it. */
+  async load(id: string): Promise<T | undefined> {
+    await this.peer.lazyEnsure?.(this.rtype, id, 'node');
+    return this.get(id);
+  }
+
+  /** Is the document being loaded (lazy.ts)? */
+  isLoading(id: string): boolean {
+    return this.peer.lazyIsLoading?.(id) ?? false;
+  }
+
+  /** Is everything below `id` in memory (lazy.ts)? Always true on a peer
+   *  that doesn't load. */
+  isComplete(id: string): boolean {
+    return this.peer.lazyIsComplete?.(id) ?? true;
   }
 
   all(): T[] {
-    return this.replica.ids().map((id) => this.replica.get(id) as T);
+    return this.replica.ids().map((id) => this.out(this.replica.get(id)) as T);
   }
 
   children(id: string): T[] {
+    this.peer.lazyList?.(id);
     return this.peer
       .childrenIds(id, this.rtype)
-      .map((cid) => this.replica.get(cid))
+      .map((cid) => this.out(this.replica.get(cid)))
       .filter((d): d is T => d !== undefined);
   }
 
   /** Docs of THIS collection within the (cross-type) subtree under `rootId`,
    *  including the root itself when it belongs to this collection. */
   subtree(rootId: string): T[] {
+    this.peer.lazyList?.(rootId);
     return this.peer
       .subtreeIds(rootId)
-      .map((sid) => this.replica.get(sid))
+      .map((sid) => this.out(this.replica.get(sid)))
       .filter((d): d is T => d !== undefined);
+  }
+
+  /** What a read hands out: the document, or with instances on, the
+   *  instance of the model class made from it. */
+  private out(doc: T | undefined): T | undefined {
+    if (!this.asInstances || doc === undefined || doc === null) return doc;
+    let inst = this.instances.get(doc);
+    if (!inst) {
+      inst = Object.assign(Object.create(this.cfg.ctor!.prototype), doc) as T;
+      this.instances.set(doc, inst);
+    }
+    return inst;
+  }
+
+  /** What a write stores: an instance of the model class becomes a plain
+   *  object of its declared fields (all own fields when none are declared).
+   *  Anything else passes through. */
+  private plain(value: unknown): unknown {
+    const ctor = this.cfg.ctor;
+    if (!ctor || !(value instanceof ctor)) return value;
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    const names = this.cfg.fields?.length
+      ? this.cfg.fields.map((f) => f.name)
+      : Object.keys(src);
+    for (const n of names) if (src[n] !== undefined) out[n] = src[n];
+    return out;
   }
 
   // --- writes ----------------------------------------------------------------
@@ -255,7 +358,7 @@ export class Collection<T extends object> {
     return this.peer.localWrite(this, {
       op: 'upsert',
       id: this.idOf(doc),
-      data: doc,
+      data: this.plain(doc),
       channel: this.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
@@ -267,7 +370,7 @@ export class Collection<T extends object> {
     return this.peer.localWrite(this, {
       op: 'patch',
       id,
-      data: partial,
+      data: this.plain(partial),
       channel: this.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
@@ -280,7 +383,7 @@ export class Collection<T extends object> {
       op: path === '' ? 'upsert' : 'patch',
       id,
       path: path === '' ? undefined : path,
-      data: value,
+      data: path === '' ? this.plain(value) : value,
       channel: this.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
@@ -344,7 +447,7 @@ export class Collection<T extends object> {
     this.peer.localWrite(this, {
       op: 'upsert',
       id,
-      data: doc,
+      data: this.plain(doc),
       channel: this.requireRetained('put'),
       hydrateV: opts.v,
     });
@@ -546,8 +649,21 @@ export class Collection<T extends object> {
       : (doc as T);
   }
 
+  /** @internal Does a local observer watch one of `ids`, or a subtree
+   *  rooted at one of them or at one of `above` (their ancestors)? A '**'
+   *  observer watches everything and holds nothing (lazy.ts). */
+  observesAny(ids: ReadonlySet<string>, above: ReadonlySet<string>): boolean {
+    return this.observers.some((o) =>
+      typeof o.sel === 'string'
+        ? o.sel !== '**' && ids.has(o.sel)
+        : ids.has(o.sel.subtree) || above.has(o.sel.subtree)
+    );
+  }
+
   /** @internal Notify observers of a (possibly restored) change. */
   notify(change: AppliedChange<T>, preChain?: string[]): void {
+    if (this.asInstances && change.doc !== undefined)
+      change = { ...change, doc: this.out(change.doc) };
     for (const o of [...this.observers]) {
       if (o.sel === '**') o.cb(change);
       else if (typeof o.sel === 'string') {

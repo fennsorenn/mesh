@@ -114,9 +114,29 @@ Not carried over (kept in git history, dev c02a378):
 - **This repo's own blob transfer** — vspark's is taken instead.
 - **The stale preview bench** — stale.
 
-Observed, not decided: `delegateGrants: false` and the public `grants.batch(fn)` from
-`bugfix/grant-changes` are not in the code either; the switch plan proposed porting
-them, unconfirmed by the user.
+`delegateGrants: false` and the public `grants.batch(fn)` from `bugfix/grant-changes`
+were then ported (a669873; **decided**, user, 2026-12-25: rpg_manager uses both).
 
 Breaking: grants are `{ grantee, root, types, rights }`, subscriptions
 `{ types, root? }`; `authority` overrides, `beforeTx` and `evict` are gone.
+
+## 2026-12-25 — Class models, lazy loading, storage adapters (planned)
+
+Plans: [class-models.md](class-models.md), [lazy-types.md](lazy-types.md),
+[store-adapters.md](store-adapters.md). Decided by the user:
+
+- **Models are classes registered with annotations** (decorators).
+- **Loading is a model's callback or a dedicated loader class** that is passed the
+  request; they coexist, and the loader is called when the model's load returns
+  nothing.
+- **Documents can optionally be class instances**, configurable; vspark keeps plain
+  objects for now.
+- **One declaration**: the mesh model is what the storage side uses, so documents are
+  not declared twice; the default load is wired to an ORM, or an ORM is easily wired
+  through the loader class.
+- **Field decorators carry storage hints** from the start, so per-type tables can be
+  generated later.
+
+The concrete shapes in the three plans (standard decorators, explicit model lists,
+`undefined` vs `null` hand-over, load scopes, incomplete-by-default, the
+`DocumentStore` interface) are proposals awaiting review.

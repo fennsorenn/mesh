@@ -58,6 +58,8 @@ import type {
   MeshMessage,
   OpEnvelope,
   PongMsg,
+  RosterMsg,
+  LinksMsg,
   SignalMsg,
   SnapshotDoc,
   SnapshotTombstone,
@@ -66,6 +68,19 @@ import type {
   SubscriptionRequest,
 } from './wire.js';
 import { MESH_PROTOCOL } from './wire.js';
+import { Lazy, LazyRefusal, type LazyApi, type MeshLoader } from './lazy.js';
+import {
+  DirectRoutes,
+  SIBLING_DEFAULTS,
+  SiblingPairs,
+  type DirectSiblingsConfig,
+} from './siblings.js';
+import {
+  isModelClass,
+  modelOf,
+  type ModelClass,
+  type ModelRead,
+} from './model.js';
 
 import {
   BlobService,
@@ -80,7 +95,18 @@ export interface MeshPeerConfig {
   /** Document types, declared once and shared by every peer (typically from
    *  app-wide shared code). `collection(rtype)` opens a declared type; what a
    *  peer passes there is added on top (its own checks). */
-  models?: Record<string, ModelDecl<any>>;
+  models?: Record<string, ModelDecl<any>> | readonly ModelClass[];
+  /** Loads what a lazy type's model does not load itself (see lazy.ts and
+   *  dev-notes/plans/lazy-types.md). A peer with no loader and no model
+   *  `load` never loads: lazy data reaches it through subscriptions. */
+  loader?: MeshLoader;
+  /** Unload a lazy unit nothing holds after it has been idle this long
+   *  (ms). Default: never on a timer (`peer.lazy.unload` still works). */
+  unloadIdleMs?: number;
+  /** Reads of class-model types return instances of their class (see
+   *  model.ts); a model's own `instances` option overrides this. Default
+   *  false: plain objects. */
+  instances?: boolean;
   /** Channels beyond the built-in four, declared once like the models. */
   channels?: Record<string, ChannelProps>;
   transports?: MeshTransport[];
@@ -123,6 +149,13 @@ export interface MeshPeerConfig {
    *  delivery also tells every tab which documents the other participants
    *  may see. */
   delegateGrants?: boolean;
+  /** Server: let two of its own tabs link to each other directly (WebRTC,
+   *  signalled through it) once they exchange a stream of preview or
+   *  control traffic and the relay through it costs at least `minGainMs`
+   *  (see siblings.ts). Off by default; `true` uses the defaults. Only
+   *  unretained traffic takes such a link: documents keep going through the
+   *  server. */
+  directSiblings?: boolean | DirectSiblingsConfig;
 }
 
 export type UndoPolicy = 'guarded' | 'naive';
@@ -291,6 +324,9 @@ interface ExpiredAck {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/** How often sibling rosters and kept links are re-checked. */
+const SIBLING_TICK_MS = 1_000;
+
 /** How long, in ack timeouts, a timed-out write waits for a late ack. */
 const LATE_ACK_GRACE = 10;
 
@@ -406,6 +442,15 @@ export class MeshPeer implements PeerCore {
 
   private readonly cfg: MeshPeerConfig;
   private readonly collections = new Map<string, AnyCollection>();
+  /** The declared models by type, from `MeshPeerConfig.models` in either
+   *  form. */
+  private readonly models: Map<string, ModelDecl<any>>;
+  /** Lazy loading state (lazy.ts); inert without a loader or model load. */
+  private readonly lazyState: Lazy;
+  /** Senders whose incoming sets wait for loads, in arrival order. */
+  private readonly lazyQueues = new Map<string, Promise<void>>();
+  /** Local writes whose loads have run: not gated again. */
+  private readonly lazyPrepared = new WeakSet<LocalWrite>();
   // A participant's home counts as below its server's home: a walk that
   // reaches a participant address goes on at its server (coverage only).
   private readonly index = new ContainmentIndex(
@@ -468,6 +513,14 @@ export class MeshPeer implements PeerCore {
   private readonly directLinks = new Map<string, Set<string>>();
   /** Rosters delivered to us, by sender (see RosterMsg). */
   private readonly rosters = new Map<string, string[]>();
+  /** Server: pairs of its own tabs that should link (undefined when
+   *  `directSiblings` is off). */
+  private readonly pairs: SiblingPairs | undefined;
+  /** Tab: which sibling links carry traffic (see siblings.ts). */
+  private readonly routes: DirectRoutes;
+  private readonly siblingTimer: ReturnType<typeof setInterval> | undefined;
+  /** The links message we last sent our server, so it isn't resent. */
+  private linksSent = '';
   /** What we last told each peer, so an unchanged roster isn't resent. */
   private readonly rosterSent = new Map<string, string>();
   private readonly wantedObservers = new Set<(peers: string[]) => void>();
@@ -572,11 +625,26 @@ export class MeshPeer implements PeerCore {
       this.channels.define(name, props);
     // This peer's own home: the root of its tree. Put like a hydrate, before
     // any transport starts, so nothing is sent.
+    this.models = compileModels(cfg.models);
+    this.lazyState = new Lazy(
+      {
+        modelOf: (rtype) => this.collections.get(rtype)?.cfg ?? this.models.get(rtype),
+        holds: (rtype, id) => {
+          const r = this.collections.get(rtype)?.replica;
+          return !!r && (r.has(id) || r.isTombstoned(id));
+        },
+        parentOf: (id) => this.index.parentOf(id) ?? null,
+        rtypeOf: (id) => this.index.rtypeOf(id),
+        subtree: (id) => this.index.subtree(id),
+        held: (root, ids) => this.lazyHeld(root, ids),
+        unloadLocal: (rtype, id) => this.lazyUnloadLocal(rtype, id),
+        now: () => this.now(),
+      },
+      { loader: cfg.loader, unloadIdleMs: cfg.unloadIdleMs },
+      [...this.models.values()].some((m) => m.load !== undefined)
+    );
     for (const builtin of [HOME_RTYPE, SHARE_RTYPE])
-      if (
-        cfg.models &&
-        Object.prototype.hasOwnProperty.call(cfg.models, builtin)
-      )
+      if (this.models.has(builtin))
         throw new Error(`'${builtin}' is a built-in mesh type`);
     const displayName = cfg.identity.displayName;
     this.collection<HomeDoc>(HOME_RTYPE).put(
@@ -589,6 +657,37 @@ export class MeshPeer implements PeerCore {
     );
     // What other homes share with this peer (see share.ts).
     this.collection(SHARE_RTYPE);
+    const sib = cfg.directSiblings
+      ? {
+          ...SIBLING_DEFAULTS,
+          ...(typeof cfg.directSiblings === 'object' ? cfg.directSiblings : {}),
+        }
+      : undefined;
+    this.pairs =
+      sib && !this.upstream
+        ? new SiblingPairs(sib, (p) => this.clockRtt(p), this.now)
+        : undefined;
+    this.routes = new DirectRoutes(
+      (p) =>
+        !!this.upstream &&
+        p !== this.upstream &&
+        participantServer(p) === this.upstream,
+      // A tab's own `directSiblings.idleMs`, if it sets one.
+      sib?.idleMs ?? SIBLING_DEFAULTS.idleMs,
+      this.now
+    );
+    // Rosters age (streams stop, kept pairs lapse) and a tab's traffic goes
+    // idle without any message saying so: re-check both now and then. A tab
+    // can't know whether its server links siblings, so it always checks
+    // (announceLinks sends only what changed).
+    this.siblingTimer =
+      this.pairs || this.upstream
+        ? setInterval(() => {
+            if (this.pairs?.active()) this.sendRosters();
+            if (this.upstream) this.announceLinks();
+          }, SIBLING_TICK_MS)
+        : undefined;
+    (this.siblingTimer as { unref?: () => void } | undefined)?.unref?.();
     this.transports = [];
     for (const t of cfg.transports ?? []) this.addTransport(t);
   }
@@ -651,10 +750,24 @@ export class MeshPeer implements PeerCore {
    *  `models` brings its declaration; `local` adds what only this peer
    *  contributes, and can only be given when the collection is opened. A
    *  local `validate` runs after the declared one, on its result. */
+  collection<C extends ModelClass>(
+    model: C,
+    local?: CollectionConfig<ModelRead<C>>
+  ): Collection<ModelRead<C>>;
   collection<T extends object>(
     rtype: string,
     local?: CollectionConfig<T>
+  ): Collection<T>;
+  collection<T extends object>(
+    which: string | ModelClass,
+    local?: CollectionConfig<T>
   ): Collection<T> {
+    // A class opens its type: the peer's declared model of that type if it
+    // has one (say a backend subclass adding `load`), else the class itself.
+    let rtype: string;
+    let fromClass: ModelDecl<T> | undefined;
+    if (typeof which === 'string') rtype = which;
+    else ({ rtype, decl: fromClass } = modelOf(which));
     const open = this.collections.get(rtype);
     if (open) {
       if (local) throw new Error(`collection '${rtype}' already defined`);
@@ -668,9 +781,10 @@ export class MeshPeer implements PeerCore {
         ? HOME_MODEL
         : rtype === SHARE_RTYPE
           ? SHARE_MODEL
-          : this.cfg.models?.[rtype]
+          : (this.models.get(rtype) ?? fromClass)
     ) as ModelDecl<T> | undefined;
     const cfg: CollectionConfig<T> = { ...model, ...local };
+    cfg.instances ??= this.cfg.instances ?? false;
     if (model?.validate && local.validate) {
       const shared = model.validate;
       const own = local.validate;
@@ -906,9 +1020,11 @@ export class MeshPeer implements PeerCore {
 
   /** The linked peers that can serve `sub`: those that granted us read on any
    *  of it, and their own participants (who serve on their server's behalf
-   *  over a direct link). Never another tab of our own server: we meet those
-   *  through it. A grant one of our own participants issued us (on its
-   *  home) serves only the interest in that home (`tabHome`). */
+   *  over a direct link). Another tab of our own server only while its
+   *  direct link beats the relay through that server (siblings.ts), and then
+   *  only for its unretained traffic. A grant one of our own participants
+   *  issued us (on its home) serves only the interest in that home
+   *  (`tabHome`). */
   private sourcesFor(sub: SubscriptionRequest, tabHome?: string): Set<string> {
     const out = new Set<string>();
     const ownServer = participantServer(this.id);
@@ -921,10 +1037,11 @@ export class MeshPeer implements PeerCore {
         if (peer === this.id) continue;
         // Not before the link's first clock sample (see ClockState.ready).
         if (!this.clocks.get(peer)?.ready) continue;
+        if (this.routes.isSibling(peer) && !this.routes.prefers(peer)) continue;
         if (peer === g.issuer) out.add(peer);
         else if (
           participantServer(peer) === g.issuer &&
-          participantServer(peer) !== ownServer
+          (participantServer(peer) !== ownServer || this.routes.prefers(peer))
         )
           out.add(peer);
       }
@@ -965,35 +1082,88 @@ export class MeshPeer implements PeerCore {
   /** The roster `peer` gets from us: our own participants if it is a server
    *  we share with; everyone the servers we share with reported if it is one
    *  of our participants; nothing otherwise. */
-  private rosterFor(peer: string): string[] {
-    if (peer === this.id || this.upstream) return [];
+  private rosterFor(peer: string): RosterMsg {
+    if (peer === this.id || this.upstream) return { t: 'roster', peers: [] };
     if (participantServer(peer) === this.id) {
       const out = new Set<string>();
       for (const [server, list] of this.rosters)
         if (this.links.has(server) && this.sharesWith(server))
           for (const p of list) if (participantServer(p) === server) out.add(p);
-      return [...out].sort();
+      // Siblings, when the relay through us costs enough (siblings.ts),
+      // with what the relay leg to each costs: the tab weighs its direct
+      // link against it.
+      let cost: Record<string, number> | undefined;
+      if (this.pairs)
+        for (const q of this.pairs.wantedFor(peer, this.ownParticipants())) {
+          const c = this.pairs.legCost(q);
+          if (c === undefined) continue;
+          out.add(q);
+          (cost ??= {})[q] = c;
+        }
+      return { t: 'roster', peers: [...out].sort(), ...(cost && { cost }) };
     }
-    if (participantServer(peer) !== peer || !this.sharesWith(peer)) return [];
-    return [...this.links.keys()]
-      .filter((p) => p !== this.id && participantServer(p) === this.id)
-      .sort();
+    if (participantServer(peer) !== peer || !this.sharesWith(peer))
+      return { t: 'roster', peers: [] };
+    return { t: 'roster', peers: this.ownParticipants().sort() };
+  }
+
+  /** Our connected participants. */
+  private ownParticipants(): string[] {
+    return [...this.links.keys()].filter(
+      (p) => p !== this.id && participantServer(p) === this.id
+    );
   }
 
   private sendRosters(): void {
     for (const peer of this.links.keys()) {
-      const peers = this.rosterFor(peer);
-      const key = peers.join('\n');
+      const msg = this.rosterFor(peer);
+      const key = `${msg.peers.join('\n')}|${JSON.stringify(msg.cost ?? {})}`;
       if (this.rosterSent.get(peer) === key) continue;
       this.rosterSent.set(peer, key);
-      this.transmit(peer, { t: 'roster', peers });
+      this.transmit(peer, msg);
     }
   }
 
-  private handleRoster(senderId: string, peers: string[]): void {
-    this.rosters.set(senderId, peers);
-    if (senderId === this.upstream) this.notifyWanted();
-    else this.sendRosters();
+  private handleRoster(senderId: string, msg: RosterMsg): void {
+    this.rosters.set(senderId, msg.peers);
+    if (senderId === this.upstream) {
+      this.routes.setCosts(msg.cost);
+      this.reevaluateRoutes();
+      this.notifyWanted();
+    } else this.sendRosters();
+  }
+
+  /** Re-weigh every sibling link against the relay (after an RTT sample or
+   *  a new roster); a flipped choice moves subscriptions and link state. */
+  private reevaluateRoutes(only?: string): void {
+    const up = this.upstream;
+    if (!up) return;
+    let changed = false;
+    for (const peer of only ? [only] : [...this.links.keys()]) {
+      if (peer === up || !this.routes.isSibling(peer)) continue;
+      if (this.routes.evaluate(peer, this.clockRtt(peer), this.clockRtt(up)))
+        changed = true;
+    }
+    if (!changed) return;
+    this.reconcileInterests();
+    this.announceLinks();
+    this.notifyStatus();
+  }
+
+  /** Server: we passed unretained traffic from `a` on to `b`; two of our own
+   *  participants streaming through us may be worth a direct link. */
+  private noteRelay(a: string, b: string): void {
+    if (!this.pairs || a === b) return;
+    if (a === this.id || b === this.id) return;
+    if (participantServer(a) !== this.id || participantServer(b) !== this.id)
+      return;
+    if (this.pairs.noteRelay(a, b)) this.sendRosters();
+  }
+
+  /** Tab: we exchanged traffic with `peer` (any path), which keeps a
+   *  sibling link from going idle. */
+  private noteSiblingTraffic(peer: string): void {
+    if (this.routes.isSibling(peer)) this.routes.noteTraffic(peer);
   }
 
   /** Who we may link to directly: what our server reported. */
@@ -1576,6 +1746,9 @@ export class MeshPeer implements PeerCore {
     state.offset = best.offset;
     state.rtt = best.rtt;
     this.clockReady(senderId, state);
+    // A new RTT for a sibling link (or for the relay leg) may flip routing.
+    if (senderId === this.upstream) this.reevaluateRoutes();
+    else if (this.routes.isSibling(senderId)) this.reevaluateRoutes(senderId);
   }
 
   /** The handshake's clock step is done for a link: subscribe over it. */
@@ -1594,6 +1767,8 @@ export class MeshPeer implements PeerCore {
   }
 
   close(): void {
+    this.lazyState.close();
+    clearInterval(this.siblingTimer);
     for (const t of this.transports) t.stop();
     for (const p of this.pendingAcks.values()) clearTimeout(p.timer);
     this.pendingAcks.clear();
@@ -2035,11 +2210,22 @@ export class MeshPeer implements PeerCore {
     origin: string,
     /** The document to compose onto (a set checks each op against what the
      *  ops before it leave behind) and the rest of the validate context. */
-    base: { doc: unknown } & Pick<
+    base: { doc: unknown; hydrate?: boolean } & Pick<
       ValidateContext<Record<string, unknown>>,
       'decides' | 'store' | 'afterCommit'
     >
   ): { data: unknown; corrected: boolean } | undefined {
+    // A write this peer decides is never decided on what isn't loaded (a
+    // loader's own puts excepted: they are what loading is).
+    if (base.decides && !base.hydrate && this.lazyState.active) {
+      const why = this.lazyState.refusal(
+        col.rtype,
+        id,
+        op === 'upsert' && !path
+      );
+      if (why) throw why;
+      base = { ...base, store: this.lazyState.guard(base.store) };
+    }
     if (!col.cfg.validate) return undefined;
     const cur = base.doc;
     const candidate = this.composeCandidate(col, op, id, path, data, cur);
@@ -2134,8 +2320,15 @@ export class MeshPeer implements PeerCore {
     const delegated = up ? this.received.get(up) : undefined;
     if (delegated?.length) {
       const candidates = granteeCandidates(participant);
+      // A sibling is also covered by what was granted to all of our
+      // server's participants (grantee: the server or '*'), which reached
+      // us as our own grants rather than delegated ones.
+      const sibling = this.routes.isSibling(participant);
       const extra = delegated.filter(
-        (g) => g.kind === 'delegated' && candidates.includes(g.grantee)
+        (g) =>
+          candidates.includes(g.grantee) &&
+          (g.kind === 'delegated' ||
+            (sibling && g.kind === 'yours' && g.grantee !== this.id))
       );
       if (extra.length) base = [...base, ...extra];
     }
@@ -2325,6 +2518,148 @@ export class MeshPeer implements PeerCore {
   /** PeerCore: can a write to `decider` leave this peer right now? */
   reachable(decider: string): boolean {
     return decider === 'self' || this.hopToward(decider) !== undefined;
+  }
+
+  // --- lazy loading (lazy.ts) ------------------------------------------------
+
+  /** Loading on demand: ensure, retain, unload, completeness. */
+  get lazy(): LazyApi {
+    return this.lazyState;
+  }
+
+  /** Does this peer decide (ref.rtype, ref.id): is it in our tree? A
+   *  document not in memory may be: storage answers (a load that finds
+   *  nothing records it absent, and the write is decided as before). */
+  private lazyDecides(ref: { rtype: string; id: string }): boolean {
+    const col = this.collections.get(ref.rtype);
+    if (!col) return false;
+    if (!this.index.has(ref.id) && !this.upstream) return true;
+    return this.deciderFor(col, ref.id) === 'self';
+  }
+
+  /** What a write we decide waits for before it is decided, or undefined
+   *  when nothing: its document, the parent it names, and the reads its
+   *  type's check declares (see Lazy.prepare). */
+  private lazyWait(
+    col: AnyCollection,
+    op: DocOp,
+    id: string,
+    path: string | undefined,
+    data: unknown
+  ): Promise<void> | undefined {
+    const lazy = this.lazyState;
+    if (!lazy.active || !this.lazyDecides({ rtype: col.rtype, id }))
+      return undefined;
+    const after = (): unknown =>
+      op === 'remove'
+        ? undefined
+        : this.composeCandidate(col, op, id, path, data);
+    const parentOf = () => {
+      const doc = after();
+      if (doc === undefined) return undefined;
+      try {
+        const p = col.cfg.parent?.(doc as never);
+        return p && p.rtype !== HOME_RTYPE ? p : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const reads = () => {
+      const doc = after();
+      if (doc === undefined || !col.cfg.reads) return [];
+      try {
+        return col.cfg.reads(doc as never, {
+          prev: col.replica.raw(id) as never,
+          op,
+        });
+      } catch {
+        return [];
+      }
+    };
+    const p = parentOf();
+    const needed =
+      lazy.needsLoad(col.rtype, id) ||
+      (p !== undefined && lazy.needsLoad(p.rtype, p.id)) ||
+      reads().some((r) =>
+        (r.scope ?? 'node') === 'subtree'
+          ? !lazy.isComplete(r.id)
+          : !lazy.known(r.rtype, r.id)
+      );
+    if (!needed) return undefined;
+    const wait = lazy.prepare({ rtype: col.rtype, id }, parentOf, reads);
+    // Callers may attach their handler a tick later (behind a sender's queue);
+    // the refusal itself is decided by checkWrite.
+    wait.catch(() => {});
+    return wait;
+  }
+
+  /** Does anything hold `ids` (the unit under `root`) in memory: a
+   *  subscription covering it, a write awaiting its ack, a local observer? */
+  private lazyHeld(root: string, ids: ReadonlySet<string>): boolean {
+    for (const list of this.inSubs.values())
+      for (const { sub } of list) {
+        if (sub.root) {
+          if (ids.has(sub.root.id) || this.isDescendant(root, sub.root.id))
+            return true;
+        } else
+          for (const id of ids) {
+            const t = this.index.rtypeOf(id);
+            if (t && sub.types.includes(t)) return true;
+          }
+      }
+    for (const p of this.pendingAcks.values()) if (ids.has(p.id)) return true;
+    for (const f of this.forwardedAcks.values())
+      if (ids.has(f.key.slice(f.key.indexOf('\0') + 1))) return true;
+    const above = new Set<string>();
+    for (let cur = this.index.parentOf(root); cur; cur = this.index.parentOf(cur))
+      above.add(cur);
+    for (const col of this.collections.values())
+      if (col.observesAny(ids, above)) return true;
+    return false;
+  }
+
+  /** Drop a document from memory as unloading does: no taps (storage keeps
+   *  it), no observers, no peers (nothing holds it). */
+  private lazyUnloadLocal(rtype: string, id: string): void {
+    const col = this.collections.get(rtype);
+    col?.replica.forget(id, { origin: this.id, channel: col.retainedChannel ?? 'committed' });
+    this.indexRemove(id, rtype);
+  }
+
+  /** PeerCore: a read of (rtype, id) found it (`hit`) or not. A miss of a
+   *  document we decide starts loading it; observers hear when it arrives. */
+  lazyRead(rtype: string, id: string, hit: boolean): void {
+    const lazy = this.lazyState;
+    if (!lazy.active) return;
+    if (hit) return lazy.touch(id);
+    if (!lazy.affected(rtype) || lazy.known(rtype, id)) return;
+    if (!this.lazyDecides({ rtype, id })) return;
+    lazy.ensure({ rtype, id }, 'node').catch(() => {});
+  }
+
+  /** PeerCore: something listed below `id`; an incomplete node we decide
+   *  starts loading its subtree. */
+  lazyList(id: string): void {
+    const lazy = this.lazyState;
+    if (!lazy.active || lazy.isComplete(id)) return;
+    const rtype = this.index.rtypeOf(id);
+    if (!rtype || !this.lazyDecides({ rtype, id })) return;
+    lazy.ensure({ rtype, id }, 'subtree').catch(() => {});
+  }
+
+  /** PeerCore: load (rtype, id) now (see Collection.load). */
+  lazyEnsure(rtype: string, id: string, scope: 'node' | 'subtree'): Promise<void> {
+    if (!this.lazyState.active || !this.lazyDecides({ rtype, id }))
+      return Promise.resolve();
+    return this.lazyState.ensure({ rtype, id }, scope);
+  }
+
+  lazyIsLoading(id: string): boolean {
+    return this.lazyState.isLoading(id);
+  }
+
+  lazyIsComplete(id: string): boolean {
+    return !this.lazyState.active || this.lazyState.isComplete(id);
   }
 
   /** The committed documents this peer holds, as `validate` sees them
@@ -2612,6 +2947,7 @@ export class MeshPeer implements PeerCore {
       if (w.to !== undefined && w.to !== this.id) {
         const hop = this.nextHop(w.to);
         if (!hop) return done({ status: 'rejected', reason: 'unreachable' });
+        this.noteSiblingTraffic(w.to);
         // Not applied here, so not placed by applyOp: place an unstored
         // document by the parent it carries, or egress could not project it
         // to a recipient whose grant covers only that subtree.
@@ -2634,6 +2970,19 @@ export class MeshPeer implements PeerCore {
 
     // A guarded write is always part of a set: its own, if none is open.
     const guarded = ch.ack === 'authority' && !w.hydrateV;
+    // A write this peer decides waits for what it needs loaded (lazy.ts).
+    // Inside an open set it can't wait: what isn't loaded is refused there
+    // (checkWrite), so code writing in a set ensures first.
+    if (guarded && !this.currentSet && this.lazyState.active) {
+      const wait = this.lazyWait(col, w.op, w.id, w.path, w.data);
+      if (wait && !this.lazyPrepared.has(w)) {
+        const again = (): Promise<WriteOutcome> => {
+          this.lazyPrepared.add(w);
+          return this.localWrite(c, w).ack;
+        };
+        return { ack: wait.then(again, again) };
+      }
+    }
     if (guarded && !this.currentSet)
       return this.runLocalSet(() => this.writeStamped(col, ch, w, meta));
     return this.writeStamped(col, ch, w, meta);
@@ -2703,6 +3052,7 @@ export class MeshPeer implements PeerCore {
           this.id,
           {
             doc: col.replica.raw(w.id),
+            hydrate: !!w.hydrateV,
             decides: decider === 'self',
             store: this.replicaView,
             afterCommit: (fn) => after.push(fn),
@@ -2931,7 +3281,13 @@ export class MeshPeer implements PeerCore {
     for (const s of this.outSubs.values())
       if (s.peer !== server && s.status === 'active' && this.links.has(s.peer))
         peers.add(s.peer);
-    this.transmit(server, { t: 'links', peers: [...peers] });
+    const msg: LinksMsg = { t: 'links', peers: [...peers].sort() };
+    const keep = this.routes.kept();
+    if (keep.length) msg.keep = keep;
+    const key = JSON.stringify(msg);
+    if (key === this.linksSent) return;
+    this.linksSent = key;
+    this.transmit(server, msg);
   }
 
   private onPeerDisconnected(peerId: string): void {
@@ -2943,7 +3299,11 @@ export class MeshPeer implements PeerCore {
     this.inSubs.delete(peerId);
     this.pendingIn.delete(peerId);
     this.directLinks.delete(peerId);
+    this.pairs?.forget(peerId);
+    this.routes.drop(peerId);
     this.rosterSent.delete(peerId);
+    // Our server again (a new link): it has heard nothing from us yet.
+    if (peerId === this.upstream) this.linksSent = '';
     if (this.rosters.delete(peerId) && peerId === this.upstream)
       this.notifyWanted();
     this.sendRosters();
@@ -2980,11 +3340,13 @@ export class MeshPeer implements PeerCore {
         return this.blobService.handleCancel(senderId, msg);
       case 'links':
         this.directLinks.set(senderId, new Set(msg.peers));
+        if (this.isOwnParticipant(senderId) && this.pairs?.setKept(senderId, msg.keep))
+          this.sendRosters();
         return;
       case 'grants':
         return this.handleGrants(senderId, msg.grants);
       case 'roster':
-        return this.handleRoster(senderId, msg.peers);
+        return this.handleRoster(senderId, msg);
       case 'signal':
         return this.routeSignal(msg, senderId);
       case 'sub_wait': {
@@ -2996,12 +3358,14 @@ export class MeshPeer implements PeerCore {
         return;
       }
       case 'op':
+        if (!msg.v) this.noteSiblingTraffic(msg.origin);
         this.blobService.noteIngress(senderId, msg);
         return this.handleOp(senderId, msg);
       case 'tx':
         this.blobService.noteIngress(senderId, msg);
         return this.handleTx(senderId, msg.ops);
       case 'drop':
+        if (this.routes.isSibling(senderId)) return;
         return this.handleDrop(senderId, msg);
       case 'sub':
         return this.handleSub(senderId, msg);
@@ -3029,6 +3393,7 @@ export class MeshPeer implements PeerCore {
         return;
       }
       case 'ack':
+        if (this.routes.isSibling(senderId)) return;
         return this.handleAck(senderId, msg);
       case 'ping':
         // Answer immediately — any handling delay inflates the rtt estimate.
@@ -3049,6 +3414,8 @@ export class MeshPeer implements PeerCore {
     const col = this.collections.get(env.rtype);
     const ch = this.channels.get(env.ch);
     if (!col || !ch) return;
+    if (this.routes.isSibling(senderId) && !this.siblingOpOk(senderId, env))
+      return;
     if (env.origin === this.id) return; // loop suppression
     if (!ch.stamped && this.alreadySeen(env)) return; // arrived over another path
 
@@ -3064,6 +3431,7 @@ export class MeshPeer implements PeerCore {
         };
       if (env.to !== undefined && env.to !== this.id) {
         const hop = this.nextHop(env.to, senderId);
+        if (hop === env.to) this.noteRelay(env.origin, env.to);
         if (hop) this.transmit(hop, env, ch.transport === 'lossy');
       } else this.handleReply(env);
       return;
@@ -3105,6 +3473,7 @@ export class MeshPeer implements PeerCore {
     // Addressed to someone else: pass it on toward them, apply nothing here.
     if (env.to !== undefined && env.to !== this.id) {
       const hop = this.nextHop(env.to, senderId);
+      if (hop === env.to && !env.v) this.noteRelay(env.origin, env.to);
       if (hop) this.transmit(hop, env, ch.transport === 'lossy');
       else if (env.mid !== undefined)
         this.transmit(
@@ -3170,6 +3539,10 @@ export class MeshPeer implements PeerCore {
   // (`MeshPeerConfig.commitSet`): a tap that throws refuses all of it.
 
   private handleTx(senderId: string, ops: OpEnvelope[]): void {
+    if (this.routes.isSibling(senderId)) {
+      for (const e of ops) if (e.t === 'op') this.handleOp(senderId, e);
+      return;
+    }
     // Only stamped, retained writes travel together. Anything else in a set
     // (an older or newer sender) is handled one by one.
     const together = ops.every((e) => {
@@ -3195,7 +3568,30 @@ export class MeshPeer implements PeerCore {
   /** Apply an incoming set with observer notifications held until all of it
    *  is in and what we pass on bundled per recipient; then its `afterCommit`
    *  callbacks. */
-  private applySet(senderId: string, ops: OpEnvelope[]): void {
+  private applySet(senderId: string, ops: OpEnvelope[], loaded = false): void {
+    // Sets this peer decides wait for what they need loaded (lazy.ts); a
+    // sender's later sets wait behind them, so its writes keep their order.
+    if (this.lazyState.active && !loaded) {
+      const queued = this.lazyQueues.get(senderId);
+      const waits = ops.flatMap((env) => {
+        const col = this.collections.get(env.rtype);
+        if (!col || env.origin === this.id) return [];
+        const w = this.lazyWait(col, env.op, env.id, env.path, env.data);
+        return w ? [w] : [];
+      });
+      if (queued || waits.length) {
+        const run = () => this.applySet(senderId, ops, true);
+        const next = (queued ?? Promise.resolve())
+          .then(() => Promise.allSettled(waits))
+          .then(run, run);
+        const tail = next.finally(() => {
+          if (this.lazyQueues.get(senderId) === tail)
+            this.lazyQueues.delete(senderId);
+        });
+        this.lazyQueues.set(senderId, tail);
+        return;
+      }
+    }
     const notes: (() => void)[] = [];
     const outerNotes = this.heldNotes;
     this.heldNotes = notes;
@@ -3555,8 +3951,13 @@ export class MeshPeer implements PeerCore {
     exists = col.replica.has(env.id)
   ): boolean {
     // Data from where we may read it: the issuer of our read grant (or one
-    // of its own participants) is the source of what it sends.
-    if (this.isSourceFor(senderId, env.rtype, env.id)) return true;
+    // of its own participants) is the source of what it sends. A sibling is
+    // checked as our server would check it: by what its grants let it write.
+    if (
+      !this.routes.isSibling(senderId) &&
+      this.isSourceFor(senderId, env.rtype, env.id)
+    )
+      return true;
     const grants = this.grantsFor(env.origin);
     const can = (need: Right): boolean =>
       this.allows(grants, env.rtype, env.id, need);
@@ -3620,7 +4021,32 @@ export class MeshPeer implements PeerCore {
   /** Admitted when some read grant overlaps the subscription; what it then
    *  receives — snapshot included — is projected per message at egress. One
    *  no grant covers yet is held, and admitted when one appears. */
-  private handleSub(senderId: string, msg: SubscribeMsg): void {
+  private handleSub(
+    senderId: string,
+    msg: SubscribeMsg,
+    loaded = false
+  ): void {
+    // A subscription rooted in our tree is served whole: its subtree is
+    // loaded first, while the subscriber waits (lazy.ts).
+    const root = msg.sub.root;
+    if (
+      !loaded &&
+      root &&
+      this.lazyState.active &&
+      !this.lazyState.isComplete(root.id) &&
+      this.lazyDecides(root)
+    ) {
+      this.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
+      const run = () => this.handleSub(senderId, msg, true);
+      this.lazyState.ensure(root, 'subtree').then(run, () =>
+        this.sendTo(senderId, {
+          t: 'sub_err',
+          subId: msg.subId,
+          reason: 'load-failed',
+        })
+      );
+      return;
+    }
     if (this.admitSub(senderId, msg)) return;
     const waiting = this.pendingIn.get(senderId) ?? [];
     waiting.push(msg);
@@ -3672,7 +4098,7 @@ export class MeshPeer implements PeerCore {
     const msg = { subId, sub };
     const docs: SnapshotDoc[] = [];
     const tombstones: SnapshotTombstone[] = [];
-    const complete = this.completeScopes();
+    const complete = this.completeScopes(sub);
     for (const [rtype, col] of this.collections) {
       if (!col.retainedChannel) continue;
       if (!this.channelOk(msg.sub, col.retainedChannel, col)) continue;
@@ -3718,6 +4144,9 @@ export class MeshPeer implements PeerCore {
     entry.status = 'active';
     this.unsettledLegs.delete(entry);
     if (senderId !== this.upstream) this.announceLinks();
+    // A sibling serves the subscription's unretained traffic only: its
+    // snapshot carries nothing, and the server's answers the subscribe().
+    if (this.routes.isSibling(senderId)) return;
     this.clock.observe(msg.watermark);
 
     // Where the snapshot is complete, and what it does not decide there.
@@ -3921,8 +4350,18 @@ export class MeshPeer implements PeerCore {
    *  linked), and on a server each cached subtree whose subscription to its
    *  home is active. A participant (a tab) vouches for its own home only:
    *  over a direct link it relays nothing. */
-  private completeScopes(): SnapshotScope[] {
-    const out: SnapshotScope[] = [{ home: this.id, root: null }];
+  private completeScopes(sub?: SubscriptionRequest): SnapshotScope[] {
+    const out: SnapshotScope[] = [];
+    if (!this.lazyState.active) out.push({ home: this.id, root: null });
+    else {
+      // A peer that loads vouches only for what is loaded whole (point 6 of
+      // lazy-types.md): the subscription's root once complete; its
+      // participants' homes, which it caches and never loads.
+      const r = sub?.root;
+      if (r && this.lazyState.isComplete(r.id) && this.lazyDecides(r))
+        out.push({ home: this.id, root: { rtype: r.rtype, id: r.id } });
+      for (const tab of this.tabHomes.keys()) out.push({ home: tab, root: null });
+    }
     if (this.upstream) return out;
     const seen = new Set<string>();
     for (const interest of this.interests.values()) {
@@ -4458,6 +4897,7 @@ export class MeshPeer implements PeerCore {
     if (this.channels.get(env.ch)?.transport === 'lossy')
       for (const t of [...targets])
         if (this.directLinks.get(t)?.has(env.origin)) targets.delete(t);
+    if (!env.v) for (const t of targets) this.noteRelay(env.origin, t);
     this.deliver(env, targets);
   }
 
@@ -4465,6 +4905,7 @@ export class MeshPeer implements PeerCore {
     const lossy = this.channels.get(env.ch)?.transport === 'lossy';
     for (const t of targets) {
       if (t === this.id) continue;
+      if (!env.v) this.noteSiblingTraffic(t);
       // Inside a tx scope, stamped ops wait to go out together.
       if (this.txOut && env.v && !lossy) {
         const list = this.txOut.get(t);
@@ -4492,6 +4933,11 @@ export class MeshPeer implements PeerCore {
 
   /** What `peerId` may receive of `msg`, or null for nothing. */
   private egress(peerId: string, msg: MeshMessage): MeshMessage | null {
+    if (this.routes.isSibling(peerId)) {
+      const m = this.unretainedOnly(msg);
+      if (!m) return null;
+      msg = m;
+    }
     switch (msg.t) {
       case 'op':
         // A reply goes toward its addressee: to it, its server, or our own
@@ -4603,6 +5049,50 @@ export class MeshPeer implements PeerCore {
     };
   }
 
+  // --- sibling links: unretained traffic only --------------------------------------------
+  //
+  // Decided (user, 2026-12-25): a direct link between two tabs of one server
+  // carries what isn't a document (preview and control ops, replies, blobs);
+  // documents keep going through the server. Both ends enforce it.
+
+  /** Is `env` document state (a stamped write, or on its type's retained
+   *  channel)? */
+  private isRetainedOp(env: OpEnvelope): boolean {
+    return (
+      env.v !== undefined ||
+      env.ch === this.collections.get(env.rtype)?.retainedChannel
+    );
+  }
+
+  /** What of `msg` may go to a sibling, or null for nothing. */
+  private unretainedOnly(msg: MeshMessage): MeshMessage | null {
+    switch (msg.t) {
+      case 'op':
+        return this.isRetainedOp(msg) ? null : msg;
+      case 'tx': {
+        const ops = msg.ops.filter((e) => !this.isRetainedOp(e));
+        if (!ops.length) return null;
+        return ops.length === msg.ops.length ? msg : { ...msg, ops };
+      }
+      case 'sub_ok':
+        // The subscription itself (its preview and control traffic) stands;
+        // its documents come from the server, and so does any claim that a
+        // snapshot is complete.
+        return { ...msg, docs: [], tombstones: [], complete: [] };
+      case 'drop':
+      case 'ack':
+        return null;
+      default:
+        return msg;
+    }
+  }
+
+  /** May this op from a sibling be handled at all? Unretained, and its own:
+   *  a tab passes nothing on. */
+  private siblingOpOk(senderId: string, env: OpEnvelope): boolean {
+    return !this.isRetainedOp(env) && env.origin === senderId;
+  }
+
   // --- addressed delivery + request/reply ------------------------------------------------
   //
   // The routing seam: `nextHop` is where a destination participant becomes a
@@ -4611,7 +5101,12 @@ export class MeshPeer implements PeerCore {
 
   private nextHop(to: string, exclude?: string): string | undefined {
     for (const c of [to, participantServer(to), this.upstream])
-      if (c && c !== exclude && c !== this.id && this.links.has(c)) return c;
+      if (c && c !== exclude && c !== this.id && this.links.has(c)) {
+        // A sibling's link only while it beats the relay (siblings.ts).
+        if (c === to && this.routes.isSibling(to) && !this.routes.prefers(to))
+          continue;
+        return c;
+      }
     return undefined;
   }
 
@@ -4807,5 +5302,35 @@ function makeUndoEntry(
 const RIGHTS: Right[] = ['read', 'update', 'create', 'delete'];
 
 function errMsg(e: unknown): string {
+  if (e instanceof LazyRefusal) {
+    // The reason is the contract; the detail says what to declare or fix.
+    console.warn(`[mesh] write refused: ${e.message}`);
+    return e.reason;
+  }
   return e instanceof Error ? e.message : String(e);
+}
+
+/** `MeshPeerConfig.models` in either form, by type. A list holds model
+ *  classes (and may name a type once); a record maps types to `ModelDecl`s. */
+function compileModels(
+  models: MeshPeerConfig['models']
+): Map<string, ModelDecl<any>> {
+  const out = new Map<string, ModelDecl<any>>();
+  if (!models) return out;
+  if (Array.isArray(models)) {
+    for (const cls of models) {
+      if (!isModelClass(cls))
+        throw new Error('models: every entry must be a class decorated with @model');
+      const { rtype, decl } = modelOf(cls);
+      if (out.has(rtype))
+        throw new Error(`models: type '${rtype}' is declared twice`);
+      out.set(rtype, decl);
+    }
+    return out;
+  }
+  for (const [rtype, decl] of Object.entries(
+    models as Record<string, ModelDecl<any>>
+  ))
+    out.set(rtype, decl);
+  return out;
 }

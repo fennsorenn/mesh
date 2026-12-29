@@ -22,9 +22,29 @@ export { HOME_MODEL, HOME_RTYPE } from './home.js';
 export type { HomeDoc } from './home.js';
 export { SHARE_MODEL, SHARE_RTYPE } from './share.js';
 export type { ShareDoc } from './share.js';
+export {
+  model,
+  field,
+  parent,
+  clockField,
+  modelOf,
+  isModelClass,
+} from './model.js';
+export type {
+  FieldKind,
+  FieldDecl,
+  ModelOptions,
+  ModelClass,
+  ModelFields,
+  ModelRead,
+} from './model.js';
+export { LazyRefusal } from './lazy.js';
+export type { LazyApi, MeshLoader, UnloadResult } from './lazy.js';
 export type {
   CollectionConfig,
   ModelDecl,
+  ReadDecl,
+  LoadRequest,
   RequestOutcome,
   Selector,
   StoreView,
@@ -92,7 +112,8 @@ export type {
   StoredBlob,
 } from './blobs.js';
 export { createLoopbackPair } from './loopback.js';
-export type { LoopbackPair } from './loopback.js';
+export type { LoopbackPair, LoopbackOptions } from './loopback.js';
+export type { DirectSiblingsConfig } from './siblings.js';
 export { deepEqual, flattenToLeaves, getPath, setPath } from './paths.js';
 // The core sync model: HLC, participants, addressing, grants, subscriptions.
 export {

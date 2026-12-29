@@ -1,6 +1,6 @@
 # Plan: Lazy, cost-routed direct links between sibling tabs
 
-> **Not in the code since 4f4fa8b** (the repo took vspark's redesigned mesh, 2026-12-24). Sibling direct links and TURN detection were deferred (no gain on a local server); they are kept in git history (dev c02a378). The blob-transfer follow-up below was replaced by vspark's blob transfer. The text below describes the removed implementation.
+> **Ported back in 50a58b0** (feature/lazy-types, 2026-12-25) for volleyball, onto the redesigned mesh, with two changes the user decided: off unless the server sets `directSiblings`, and a sibling link carries unretained traffic only (documents keep going through the server). TURN detection, bulk `prefer: 'direct'` and `allowDirect` were not ported. Current behaviour: dev-notes/modules/mesh.md, "Sibling links". The text below describes the original implementation (removed in 4f4fa8b, kept in git history at dev c02a378).
 
 > Branch: `feature/sibling-direct-links` · Status: ready
 > Follow-up branch: `feature/blob-transfer` (see the end). First consumer: volleyball

@@ -175,8 +175,9 @@ while the direct path is unavailable.
 
 What the code does today: tabs of **different** servers link directly (see
 [Direct links (tabs)](#direct-links-tabs)); tabs of the same server meet
-through it. The lazy, cost-gated sibling links this repo had before 4f4fa8b are
-not in the code (see [Not in the code](#not-in-the-code-since-4f4fa8b)).
+through it, unless the server turns on sibling links (`directSiblings`, see
+[Sibling links](#sibling-links-tabs-of-one-server)), which carry their
+unretained traffic only.
 
 ### 9. Authenticated participants, whitelist grants
 
@@ -834,8 +835,10 @@ or below `root` if one is given (`Subscription` in `sync.ts`;
 the source lets the subscriber read; the source filters each document at
 egress. The peer serves it from every linked peer that granted it read
 overlapping it (`sourcesFor`), plus that issuer's own participants over a
-direct link, who serve on their server's behalf. It never subscribes to another
-tab of its own server: those meet through the server. The set of sources
+direct link, who serve on their server's behalf. Another tab of its own server
+is a source only over a sibling link that beats the relay, and then only for
+unretained traffic (see [Sibling links](#sibling-links-tabs-of-one-server)).
+The set of sources
 follows grants and links as they change (`reconcileInterest`), and the caller
 keeps one handle throughout, across reconnects. `subscribe()` resolves when the
 first source has sent its snapshot. `subscribe(sub, { signal })` ends the
@@ -1012,6 +1015,46 @@ participants to whom it gets data from first-hand (from `links` messages).
 
 Tests: `packages/mesh-transports/test/webrtc.test.ts` (fake
 `RTCPeerConnection`), `packages/mesh/test/roster.test.ts`.
+
+#### Sibling links (tabs of one server)
+
+`MeshPeerConfig.directSiblings` (server; off by default, `true` or
+`{ minGainMs, idleMs }`) lets two tabs of one server link directly. Ported in
+50a58b0 from this repo's pre-redesign `siblings.ts`, for volleyball, whose
+server is a remote rendezvous: every relayed message pays two internet legs.
+
+- **Offer.** The server (`SiblingPairs`) counts what it relays between two of
+  its tabs: unstamped ops it fans out from one to the other (`relay`), and
+  addressed ops and replies passing through it (`handleOp`). At 8 messages
+  within 5 s the pair streams; if `rtt(S,A) + rtt(S,B) >= minGainMs`
+  (default 10 ms) each gets the other in its roster, with the relay leg's cost
+  (`RosterMsg.cost`). A shared collection alone links nobody.
+- **Use.** A tab (`DirectRoutes`) prefers the link only while its RTT beats
+  `upstream RTT + cost` by 2 ms for 3 clock samples in a row; until then the
+  link stays open, unused. `nextHop` (addressed traffic) and `sourcesFor`
+  (subscriptions) follow the preference.
+- **Idle.** Tabs report the siblings they exchanged traffic with in
+  `idleMs` (default 120 s) as `LinksMsg.keep`; a pair nobody keeps and the
+  server no longer relays for leaves the rosters, and the transport closes
+  it. Rosters and `links` are re-checked every second.
+- **What travels.** **Decided** (user, 2026-12-25): unretained traffic only
+  (preview and control ops, replies, blobs fetched from a sibling that sent
+  the reference); documents keep going through the server. Both ends enforce
+  it: `unretainedOnly` in egress sends a sibling no stamped or
+  retained-channel op, no `drop` or `ack`, and a `sub_ok` without documents,
+  tombstones or complete scopes; on receipt a tab ignores such ops, `tx`
+  sets, drops and acks from a sibling (`siblingOpOk`), and a sibling's
+  `sub_ok` neither applies anything nor resolves `subscribe()`.
+- **Grants.** A sibling's op is checked as the server would check it: by what
+  the sibling may write (`admitOp` skips `isSourceFor` for siblings), with
+  `grantsFor` counting, for a sibling, the grants to the server or `'*'` that
+  reached us as our own. Its origin must be the sibling itself.
+- **Not ported:** `prefer: 'direct'` for bulk requests, TURN detection
+  (`PeerLink.info()`), and `allowDirect: false` per tab. Blob bytes take a
+  sibling link only when the sibling sent the reference; avatar blobs
+  referenced in documents come through the server (pull-through, streamed).
+
+Tests: `packages/mesh/test/siblings.test.ts`.
 
 ### Snapshot & apply
 
@@ -1503,8 +1546,21 @@ recent first, then from its upstream. A peer asked for a blob it doesn't hold
 fetches it in its own name and serves it from its cache (**pull-through**), so
 bytes only pass the two endpoints' servers (principle 8). The hash is verified
 before caching. Idle timeout per source 15 s (`BLOB_IDLE_TIMEOUT_MS`), then the
-next source. Pull-through fetches a blob fully before serving it (not
-progressive).
+next source.
+
+Pull-through streams (0fdb004): each chunk goes on to the requesters as soon as
+it is written here, read back through `BlobWriter.read` (optional; both
+built-in stores have it, a store without it serves after the commit). So the
+requester's progress is real and its idle timeout fires only when bytes stop.
+Requesters of one blob share one fetch (`pulls`), a failover to another source
+continues where each serve stands (same hash, same bytes), and a failed fetch
+ends every serve waiting on it with `not_found`. The requester checks the hash
+itself. When the peer our own fetch is waiting on asks us for the same blob,
+it doesn't have it either: with another source left we take that as its
+`not_found`, fail over, and let it join our fetch; with none we answer
+`not_found` at once, since otherwise the two would wait on each other until
+the idle timeout (1054dfd, refined after a three-tab case). Longer cycles (through several servers) are only broken by that
+timeout.
 
 **Hashing.** Incremental SHA-256 (`createSha256`, `@noble/hashes`, a dependency
 of `@fennsorenn/mesh`), updated chunk by chunk; injectable via
@@ -1930,6 +1986,42 @@ or document shape another peer relies on.
 committed write reaches storage, and the containment parent is what you
 intended. Those three catch every wiring break above; behaviour tests do not.
 
+### Two forms: a record or a class
+
+A type is declared either as a `ModelDecl` record
+(`models: { note: { parent, validate, … } }`) or as a class with standard
+decorators (`src/model.ts`; plan: [class-models.md](../plans/class-models.md)),
+passed as a list (`models: [Note, Scene]`). The decorators only attach
+metadata (`Symbol.metadata`, shimmed by `model.ts` where the runtime lacks it);
+`modelOf(cls)` compiles a class to the same `ModelDecl`, so both forms behave
+the same and can't be mixed in one `models` value (a list or a record).
+
+- `@model(rtype, { lazy?, channels? })` on the class; `@field(kind)` on each
+  stored field, with a storage hint (`'string' | 'number' | 'boolean' |
+  'uuid' | 'json' | 'timestamp'`) kept in `ModelDecl.fields` for storage
+  adapters; `@parent(rtype)` on the field holding the parent id (empty: the
+  document is a root), or a static `parent(doc)` when the parent depends on
+  the document; `@clockField()` for `clockFields`.
+- Statics `validate`, `reads`, `mountOf`, `load` become the matching
+  `ModelDecl` entries. They receive the document's fields
+  (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` drive lazy
+  loading (below); `@parent(rtype)` also sets `parentType`.
+- A subclass inherits the declaration and adds statics or fields without
+  changing its base: shared code declares `Scene`, a backend lists
+  `SceneStore extends Scene` with `load`. `peer.collection(Scene)` opens the
+  peer's declared model of that type (the subclass); a class nobody declared
+  is its own model.
+- **Instances (optional).** With `static instances = true` on the class, or
+  the peer's `instances: true`, reads (`get`, `all`, `children`, `subtree`,
+  observer payloads) return instances of the class, made from the replica's
+  plain documents and kept per composed document (the same object until the
+  document changes). Writes given an instance store its declared fields as a
+  plain object; assigning to an instance writes nothing. Replicas, taps and
+  checks only ever hold plain objects. Reads are typed as instances only with
+  the static flag (TypeScript sees it); otherwise they are typed as the
+  fields, which instances also have. **Decided** (user, 2026-12-25):
+  configurable, vspark keeps plain objects for now.
+
 ### Three constraints on the doc shape
 
 - **A list of things is a keyed map, never an array.** An array field is ONE
@@ -1987,13 +2079,40 @@ write says nothing (a toast per keystroke-commit would be worse than silence),
 and a **preview-channel write is unguarded by construction** — its outcome is
 never `rejected`, so a gesture never raises one.
 
-## Lazy loading (planned)
+## Lazy loading
 
-Per-type lazy loading: a `lazy: true` model declaration makes the type a load
-boundary, at node and subtree granularity, for peers with a `load` callback.
-**Decided** design (user, 2026-12-24) and open points:
-[plans/lazy-types.md](../plans/lazy-types.md). It replaces the residency this
-repo had before 4f4fa8b.
+A model declared `lazy` is a load boundary on a peer that loads: one with
+`createMeshPeer({ loader })` or a model with a static `load`. Other peers
+ignore `lazy`; lazy data reaches them through subscriptions. It replaces the
+residency this repo had before 4f4fa8b. **Decided** design points (user,
+2026-12-24) and what was inferred while building:
+[plans/lazy-types.md](../plans/lazy-types.md).
+
+- **Units.** A non-lazy type below a lazy one (through `parentType`, set by
+  `@parent`) loads with its nearest lazy ancestor. Requests are
+  `{ rtype, id, scope: 'node' | 'subtree' }`; a model's `load` answers first,
+  `undefined` hands over to the peer's loader, `null` means absent. Loaders put
+  documents with `put` / `putTombstone`.
+- **Triggers.** A `get` miss starts a `'node'` load (observers hear when it
+  arrives; `isLoading(id)`, `await collection.load(id)`); `children` /
+  `subtree` of an incomplete node start a `'subtree'` load. A write this peer
+  decides — local or incoming — waits for its document, the parent it names and
+  its type's declared `reads`; incoming sets from one sender keep their order.
+  A rooted subscription waits for a `'subtree'` load of its root (`sub_wait`,
+  then the snapshot; `sub_err` `'load-failed'` if the load fails). A rootless
+  one is served from memory.
+- **Checks.** On a write this peer decides, the `StoreView` given to
+  `validate` throws on a `get` of something not loaded and on `descendants`
+  below a node that is not complete; the write is refused `'incomplete'`. A
+  write whose load failed is refused `'load-failed'`.
+- **Completeness.** A node is complete after a `'subtree'` load or
+  `peer.lazy.markComplete(ids)`; snapshots are marked complete only for a
+  complete subscription root (and participants' homes).
+- **Unloading.** `peer.lazy.unload(ref)` or the `unloadIdleMs` sweep drops a
+  unit's whole subtree when nothing holds any of it (incoming subscriptions,
+  pending writes, `peer.lazy.retain(ref)`, local observers other than `'**'`),
+  without taps, tombstones or messages; its ancestors become incomplete;
+  `onUnload` fires. Subtree deletes stay with the app (point 8).
 
 ## Not in the code since 4f4fa8b
 
@@ -2007,10 +2126,9 @@ These were in this repo's `dev` (c02a378) and are kept in git history there.
   [plans/lazy-types.md](../plans/lazy-types.md)).
 - **Revision history** (`history.ts`, opt-in per collection) — deferred; no
   vspark need ([plans/versioning.md](../plans/versioning.md)).
-- **Sibling direct links** (lazy, cost-gated WebRTC between tabs of the same
-  server, `siblings.ts`) and **TURN detection** (`PeerLink.info()`) — deferred;
-  no gain on a local server
-  ([plans/sibling-direct-links.md](../plans/sibling-direct-links.md)).
+- **TURN detection** (`PeerLink.info()`) and bulk `prefer: 'direct'` —
+  deferred. Sibling links themselves are back since 50a58b0 (see
+  [Sibling links](#sibling-links-tabs-of-one-server)).
 - **This repo's own blob transfer** (`BlobStore` over `control`) — vspark's is
   taken instead; caller cancellation was ported onto it.
 - **The preview bench** (`bench/preview.bench.ts`) — stale.

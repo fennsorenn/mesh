@@ -24,7 +24,17 @@ export interface LoopbackPair {
   flush(): Promise<void>;
 }
 
-export function createLoopbackPair(aId: string, bId: string): LoopbackPair {
+export interface LoopbackOptions {
+  /** One-way delay of every message (ms; default 0): a link with a
+   *  measurable round trip. */
+  delayMs?: number;
+}
+
+export function createLoopbackPair(
+  aId: string,
+  bId: string,
+  opts: LoopbackOptions = {}
+): LoopbackPair {
   let connected = true;
   let inFlight = 0;
   let ha: TransportHandlers | null = null;
@@ -38,7 +48,7 @@ export function createLoopbackPair(aId: string, bId: string): LoopbackPair {
       } finally {
         inFlight--;
       }
-    }, 0);
+    }, opts.delayMs ?? 0);
   };
 
   const linkTo = (
