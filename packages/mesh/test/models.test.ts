@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { ModelDecl } from '../src/collection.js';
+import type { MeshTransport } from '../src/transport.js';
+import { home, homeParent } from './grantShapes.js';
 
 interface Inst {
   id: string;
@@ -32,7 +34,7 @@ const MODELS: Record<string, ModelDecl<any>> = {
 
 const RUCD = { read: true, update: true, create: true, delete: true };
 
-/** A (authority) and B (writer with a grant), both opening the declared model. */
+/** A (decides: the docs hang off its home) and B (writer with a grant), both opening the declared model. */
 async function pair(opts?: {
   localValidate?: (doc: unknown) => Inst;
   skewB?: number;
@@ -50,25 +52,20 @@ async function pair(opts?: {
     ...(opts?.skewB ? { now: () => Date.now() + opts.skewB! } : {}),
   });
   const ia = a.collection<Inst>('inst', {
-    authority: 'self',
+    parent: homeParent('A'),
     ...(opts?.localValidate ? { validate: opts.localValidate } : {}),
   });
-  const ib = b.collection<Inst>('inst', { authority: 'A' });
+  const ib = b.collection<Inst>('inst', {
+    parent: homeParent('A'),
+  });
   a.grants.grant({
     grantee: 'B',
-    entityRtype: 'inst',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
+    root: home('A'),
+    types: ['inst'],
     rights: RUCD,
   });
   await lb.flush();
-  await b.subscribe({
-    entityRtype: 'inst',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
-  });
+  await b.subscribe({ types: ['inst'] });
   const close = () => [a, b].forEach((p: MeshPeer) => p.close());
   return { a, b, ia, ib, flush: lb.flush, close };
 }
@@ -125,7 +122,7 @@ describe('one validator, every write shape', () => {
     }
   });
 
-  it('the authority refuses a patch the author could not check, and the author rolls back', async () => {
+  it('the deciding peer refuses a patch the author could not check, and the author rolls back', async () => {
     // Only A knows the rule: B opens the type without the declared validator.
     const lb = createLoopbackPair('A', 'B');
     const a = createMeshPeer({
@@ -134,23 +131,20 @@ describe('one validator, every write shape', () => {
       models: MODELS,
     });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
-    const ia = a.collection<Inst>('inst', { authority: 'self' });
-    const ib = b.collection<Inst>('inst', { authority: 'A' });
+    const ia = a.collection<Inst>('inst', {
+      parent: homeParent('A'),
+    });
+    const ib = b.collection<Inst>('inst', {
+      parent: homeParent('A'),
+    });
     a.grants.grant({
       grantee: 'B',
-      entityRtype: 'inst',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
+      root: home('A'),
+      types: ['inst'],
       rights: RUCD,
     });
     await lb.flush();
-    await b.subscribe({
-      entityRtype: 'inst',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    await b.subscribe({ types: ['inst'] });
     try {
       ia.create({ id: 'i1', sceneId: 'S', sourceSceneId: 'T' });
       await lb.flush();
@@ -246,6 +240,108 @@ describe('clock fields', () => {
       expect(t.ia.get('i1')?.startEpoch).toBe(before);
     } finally {
       t.close();
+    }
+  });
+});
+
+describe('clock handshake', () => {
+  /** Wraps a transport so the pongs it sends arrive `ms` late: a link whose
+   *  first clock sample lands after the grants (as when one side's socket
+   *  opened first). */
+  function delayPongs(inner: MeshTransport, ms: number): MeshTransport {
+    return {
+      ...inner,
+      start: (h) =>
+        inner.start({
+          ...h,
+          peerConnected: (id, link) =>
+            h.peerConnected(id, {
+              ...link,
+              send: (msg) =>
+                msg.t === 'pong'
+                  ? void setTimeout(() => link.send(msg), ms)
+                  : link.send(msg),
+            }),
+        }),
+    };
+  }
+
+  it('the first snapshot already carries clock fields on the receiver’s clock', async () => {
+    const SKEW = 5000; // B's clock runs 5s ahead of A's
+    const lb = createLoopbackPair('A', 'B');
+    const a = createMeshPeer({
+      identity: { peerId: 'A' },
+      transports: [delayPongs(lb.a, 40)],
+      models: MODELS,
+    });
+    const ia = a.collection<Inst>('inst', {
+      parent: homeParent('A'),
+    });
+    a.grants.grant({
+      grantee: 'B',
+      root: home('A'),
+      types: ['inst'],
+      rights: RUCD,
+    });
+    const onA = Date.now() + 2000;
+    ia.create({ id: 'i1', sceneId: 'S', sourceSceneId: 'T', startEpoch: onA });
+
+    const b = createMeshPeer({
+      identity: { peerId: 'B' },
+      transports: [lb.b],
+      models: MODELS,
+      now: () => Date.now() + SKEW,
+    });
+    const ib = b.collection<Inst>('inst', {
+      parent: homeParent('A'),
+    });
+    try {
+      await b.subscribe({ types: ['inst'] });
+      await new Promise((r) => setTimeout(r, 400));
+      await lb.flush();
+      expect(
+        Math.abs((ib.get('i1')?.startEpoch ?? 0) - (onA + SKEW))
+      ).toBeLessThan(50);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
+  it('subscribes anyway when the peer never answers pings', async () => {
+    const lb = createLoopbackPair('A', 'B');
+    const a = createMeshPeer({
+      identity: { peerId: 'A' },
+      transports: [delayPongs(lb.a, 60_000)],
+      models: MODELS,
+    });
+    const ia = a.collection<Inst>('inst', {
+      parent: homeParent('A'),
+    });
+    a.grants.grant({
+      grantee: 'B',
+      root: home('A'),
+      types: ['inst'],
+      rights: RUCD,
+    });
+    ia.create({ id: 'i1', sceneId: 'S', sourceSceneId: 'T' });
+    const b = createMeshPeer({
+      identity: { peerId: 'B' },
+      transports: [lb.b],
+      models: MODELS,
+      clockHandshakeTimeoutMs: 100,
+    });
+    const ib = b.collection<Inst>('inst', {
+      parent: homeParent('A'),
+    });
+    try {
+      await b.subscribe({ types: ['inst'] });
+      await new Promise((r) => setTimeout(r, 300));
+      await lb.flush();
+      expect(ib.get('i1')?.sceneId).toBe('S');
+    } finally {
+      a.close();
+      b.close();
     }
   });
 });

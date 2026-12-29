@@ -1,7 +1,11 @@
 # mesh-svelte — Svelte 5 bindings (`@fennsorenn/mesh-svelte`)
 
 **Status:** implemented. Tests: `packages/mesh-svelte/test/` (runes via
-`$effect.root` + `flushSync`, one mounted component under jsdom).
+`$effect.root` + `flushSync`, one mounted component under jsdom). Since
+4f4fa8b the test helpers (`test/helpers.ts`) use the redesigned mesh API:
+notes declare a `parent` (top-level notes under `{ rtype: 'home', id }`), the
+server grants `{ grantee, root, types, rights }` and the tab subscribes
+`{ types: ['note'] }`. The bindings' `src/` needed no change.
 Depends on [mesh](mesh.md) (Collection observe/read/write API, peer status).
 
 Mirrors the `@fennsorenn/mesh-react` surface for Svelte 5 runes. Peer dependency
@@ -11,7 +15,7 @@ Mirrors the `@fennsorenn/mesh-react` surface for Svelte 5 runes. Peer dependency
 
 | mesh-react | mesh-svelte | returns |
 |---|---|---|
-| `useMeshSelector(col, sel, compute, {skip})` | `meshSelector(...)` / `new MeshSelector(...)` | `{ current }` |
+| `useMeshSelector(col, sel, compute, {skip, deps})` | `meshSelector(col, sel, compute, {skip})` / `new MeshSelector(...)` | `{ current }` |
 | `useMeshDoc(col, id)` | `meshDoc(col, id)` | `{ current: T \| undefined }` |
 | `useMeshSubtree` / `useMeshChildren` / `useMeshAll` | `meshSubtree` / `meshChildren` / `meshAll` | `{ current: T[] }` |
 | `useMeshValue(col, id, path, defaults)` → `[v, set]` | `meshValue(...)` | `{ current (get/set), set(v, opts) }` |
@@ -49,7 +53,10 @@ id, create the binding inside `$derived`:
 
 A new id gives a new binding (and a field with no stale draft); the old one
 unsubscribes when nothing reads it. This replaces React's effect that resets the
-draft on `(col, id, path)` change.
+draft on `(col, id, path)` change, and it is why `meshSelector` has no `deps`
+option: mesh-react's `useMeshSelector` needs `deps` because it caches one
+selector per `(rtype, selector)` key across renders, while a Svelte binding is
+created anew for new arguments.
 
 **Fields.** `meshField` is the `.svelte.ts` module (`field.svelte.ts`): the draft
 is `$state.raw`, so values are not deep-proxied. Semantics are identical to

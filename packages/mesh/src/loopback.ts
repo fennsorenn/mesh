@@ -3,12 +3,14 @@
  * Delivery is asynchronous (macrotask) to mimic a real link; `disconnect()` /
  * `connect()` simulate outages; `flush()` resolves once all in-flight
  * messages (including cascades they trigger) have been delivered.
- * `delayMs` adds one-way latency, so routing that weighs link RTTs can be
- * tested; `info` is what the link reports about its path (PeerLink.info).
  *
  * Test infrastructure, but also the reference MeshTransport implementation.
  */
-import type { MeshTransport, PeerLink, TransportHandlers } from './transport.js';
+import type {
+  MeshTransport,
+  PeerLink,
+  TransportHandlers,
+} from './transport.js';
 import type { MeshMessage } from './wire.js';
 
 export interface LoopbackPair {
@@ -22,16 +24,7 @@ export interface LoopbackPair {
   flush(): Promise<void>;
 }
 
-export interface LoopbackOptions {
-  delayMs?: number;
-  info?: () => { relayed?: boolean };
-}
-
-export function createLoopbackPair(
-  aId: string,
-  bId: string,
-  opts: LoopbackOptions = {}
-): LoopbackPair {
+export function createLoopbackPair(aId: string, bId: string): LoopbackPair {
   let connected = true;
   let inFlight = 0;
   let ha: TransportHandlers | null = null;
@@ -45,7 +38,7 @@ export function createLoopbackPair(
       } finally {
         inFlight--;
       }
-    }, opts.delayMs ?? 0);
+    }, 0);
   };
 
   const linkTo = (
@@ -58,14 +51,27 @@ export function createLoopbackPair(
         if (connected) handlers()?.message(fromId, msg);
       });
     },
+    sendBinary: (frame: Uint8Array) => {
+      if (!connected) return;
+      // A real link delivers a copy; so does this one.
+      const copy = frame.slice();
+      post(() => {
+        if (connected) handlers()?.binary?.(fromId, copy);
+      });
+    },
     // Loopback never backpressures; lossy === reliable here.
-    ...(opts.info && { info: opts.info }),
   });
 
   const tryConnect = (): void => {
     if (!connected || !ha || !hb) return;
-    ha.peerConnected(bId, linkTo(aId, () => hb));
-    hb.peerConnected(aId, linkTo(bId, () => ha));
+    ha.peerConnected(
+      bId,
+      linkTo(aId, () => hb)
+    );
+    hb.peerConnected(
+      aId,
+      linkTo(bId, () => ha)
+    );
   };
 
   // `set` stores the handler and attempts the handshake itself.

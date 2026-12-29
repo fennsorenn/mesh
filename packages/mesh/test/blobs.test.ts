@@ -1,185 +1,516 @@
 /**
- * Content-addressed blob transfer (blobs.ts): a server S and tabs S#a, S#b,
- * relayed through S (no direct links here; routing is siblings.test.ts).
+ * Blobs (W5 core): content-addressed bytes on the mesh links, access derived
+ * at egress, pull-through across servers, verified by hash.
  */
-import { afterEach, describe, expect, it } from 'vitest';
-import { createHash } from 'node:crypto';
-import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
+import { describe, expect, it } from 'vitest';
+import {
+  BLOB_CHUNK_BYTES,
+  BLOB_WINDOW_CHUNKS,
+  BlobObjectStore,
+  BlobService,
+  MemoryBlobStore,
+  blobSource,
+  createSha256,
+  type BlobHost,
+  UNRETAINED_ACCESS_MS,
+  collectBlobRefs,
+  decodeFrame,
+  encodeFrame,
+  isBlobRef,
+  sha256Hex,
+  type BlobRef,
+  type BlobStore,
+} from '../src/blobs.js';
+import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
-import { BlobError, BlobStore, sha256Hex } from '../src/blobs.js';
+import type { Collection } from '../src/collection.js';
+import { home, homeParent } from './grantShapes.js';
 
-const peers: MeshPeer[] = [];
-afterEach(() => {
-  for (const p of peers.splice(0)) p.close();
-});
-
-function world() {
-  const legs: LoopbackPair[] = [];
-  const s = createMeshPeer({ identity: { peerId: 'S' } });
-  peers.push(s);
-  s.grants.grant({
-    grantee: 'S',
-    entityRtype: '_blob',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
-    rights: { read: true, update: true, create: true, delete: true },
-  });
-  s.collection('_blob', { channels: ['control'] });
-  const tab = (name: string) => {
-    const id = `S#${name}`;
-    const lb = createLoopbackPair('S', id);
-    legs.push(lb);
-    s.addTransport(lb.a);
-    const p = createMeshPeer({ identity: { peerId: id }, transports: [lb.b] });
-    peers.push(p);
-    return { peer: p, leg: lb };
-  };
-  const a = tab('a');
-  const b = tab('b');
-  const flush = async () => {
-    for (let i = 0; i < 3; i++) for (const l of legs) await l.flush();
-  };
-  return { s, a, b, flush, tab };
+interface Doc {
+  id: string;
+  audio?: BlobRef;
+  [k: string]: unknown;
 }
 
-const bytes = (n: number, seed = 1) => {
-  const out = new Uint8Array(n);
-  let x = seed;
-  for (let i = 0; i < n; i++) {
-    x = (x * 1103515245 + 12345) >>> 0;
-    out[i] = x >>> 24;
-  }
-  return out;
+const bytesOf = (n: number, seed = 1): Uint8Array => {
+  const b = new Uint8Array(n);
+  for (let i = 0; i < n; i++) b[i] = (i * 31 + seed) & 0xff;
+  return b;
 };
 
-describe('BlobStore', () => {
-  it('hashes like sha256 (WebCrypto and the plain fallback)', async () => {
-    for (const n of [0, 1, 55, 56, 64, 1000, 100_003]) {
-      const b = bytes(n, n + 7);
-      const want = createHash('sha256').update(b).digest('hex');
-      expect(await sha256Hex(b)).toBe(want);
-      const subtle = globalThis.crypto.subtle;
-      Object.defineProperty(globalThis.crypto, 'subtle', { value: undefined, configurable: true });
-      try {
-        expect(await sha256Hex(b)).toBe(want);
-      } finally {
-        Object.defineProperty(globalThis.crypto, 'subtle', { value: subtle, configurable: true });
-      }
-    }
-  });
+/** Await `p` while pumping the loopback links (delivery is macrotask-based and
+ *  hashing is async). */
+async function settle<T>(
+  p: Promise<T>,
+  flush: () => Promise<void>
+): Promise<T> {
+  let done = false;
+  const out = p.finally(() => (done = true));
+  out.catch(() => {});
+  for (let i = 0; i < 5000 && !done; i++) {
+    await flush();
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  return out;
+}
 
-  it('fetches a blob in chunks from the tab that put it, verified', async () => {
-    const t = world();
-    const sa = new BlobStore(t.a.peer, { chunkBytes: 1000, inFlight: 3 });
-    const sb = new BlobStore(t.b.peer);
-    await t.flush();
-    const data = bytes(10_500);
-    const hash = await sa.put(data);
-    const progress: number[] = [];
-    const got = await sb.fetch(hash, {
-      from: 'S#a',
-      onProgress: (r) => progress.push(r),
+/** A grant on `rtype` everywhere under `server`'s home. */
+const under = (server: string, rtype: string) => ({
+  root: home(server),
+  types: [rtype],
+});
+
+/** Server S with tabs S#t1, S#t2; `cue` on control, `doc` committed. */
+function star(opts: { now?: () => number; store?: BlobStore } = {}) {
+  const s = createMeshPeer({
+    identity: { peerId: 'S' },
+    transports: [],
+    now: opts.now,
+    blobStore: opts.store,
+  });
+  const parent = homeParent('S');
+  const sCue = s.collection<Doc>('cue', { channels: ['control'], parent });
+  const sDoc = s.collection<Doc>('doc', { parent });
+  const gids: Record<string, string> = {};
+  for (const rtype of ['cue', 'doc'])
+    gids[rtype] = s.grants.grant({
+      grantee: 'S',
+      ...under('S', rtype),
+      rights: { read: true },
     });
-    expect(got).toEqual(data);
-    expect(progress.at(-1)).toBe(10_500);
-    expect(progress.length).toBe(12); // 0, then 11 chunks
-    // B serves it now too, and has it without the network.
-    expect(await sb.has(hash)).toBe(true);
-  });
-
-  it('shares one transfer between concurrent fetches', async () => {
-    const t = world();
-    const sa = new BlobStore(t.a.peer, { chunkBytes: 1000 });
-    const sb = new BlobStore(t.b.peer);
-    let asked = 0;
-    t.a.peer.collection('_blob').observe('**', (c) => {
-      if (c.request) asked++;
+  const flushes: (() => Promise<void>)[] = [];
+  const tabs: Record<string, MeshPeer> = {};
+  const cols: Record<string, { cue: Collection<Doc>; doc: Collection<Doc> }> =
+    {};
+  for (const name of ['t1', 't2']) {
+    const id = `S#${name}`;
+    const lb = createLoopbackPair('S', id);
+    s.addTransport(lb.a);
+    const peer = createMeshPeer({
+      identity: { peerId: id },
+      transports: [lb.b],
     });
-    await t.flush();
-    const hash = await sa.put(bytes(4000));
-    const [x, y] = await Promise.all([
-      sb.fetch(hash, { from: 'S#a' }),
-      sb.fetch(hash, { from: 'S#a' }),
-    ]);
-    expect(x).toBe(y);
-    expect(asked).toBe(1 + 4);
-  });
-
-  it('rejects bytes that are not what the hash says', async () => {
-    const t = world();
-    const sa = new BlobStore(t.a.peer, { chunkBytes: 1000 });
-    const sb = new BlobStore(t.b.peer);
-    await t.flush();
-    const hash = await sa.put(bytes(3000));
-    // A lies: serves other bytes of the same size under that hash.
-    (sa as unknown as { memory: Map<string, Uint8Array> }).memory.set(hash, bytes(3000, 99));
-    await expect(sb.fetch(hash, { from: 'S#a' })).rejects.toMatchObject({ code: 'corrupt' });
-    expect(await sb.has(hash)).toBe(false);
-  });
-
-  it('refuses blobs over maxBytes on both sides', async () => {
-    const t = world();
-    const sa = new BlobStore(t.a.peer, { maxBytes: 5000 });
-    const sb = new BlobStore(t.b.peer, { maxBytes: 2000 });
-    await t.flush();
-    await expect(sa.put(bytes(6000))).rejects.toBeInstanceOf(BlobError);
-    const hash = await sa.put(bytes(3000));
-    await expect(sb.fetch(hash, { from: 'S#a' })).rejects.toMatchObject({ code: 'too-large' });
-  });
-
-  it('reports a hash the owner does not have', async () => {
-    const t = world();
-    new BlobStore(t.a.peer);
-    const sb = new BlobStore(t.b.peer);
-    await t.flush();
-    await expect(sb.fetch('00'.repeat(32), { from: 'S#a' })).rejects.toMatchObject({ code: 'missing' });
-  });
-
-  it('fails when the owner leaves mid-transfer', async () => {
-    const t = world();
-    const sa = new BlobStore(t.a.peer, { chunkBytes: 100, inFlight: 1 });
-    const sb = new BlobStore(t.b.peer, { timeoutMs: 200 });
-    await t.flush();
-    const hash = await sa.put(bytes(5000));
-    const p = sb.fetch(hash, {
-      from: 'S#a',
-      onProgress: (r) => {
-        if (r >= 1000) t.a.leg.disconnect();
-      },
-    });
-    await expect(p).rejects.toBeInstanceOf(BlobError);
-    expect(await sb.has(hash)).toBe(false);
-  });
-
-  it('keeps blobs in the given cache', async () => {
-    const t = world();
-    const disk = new Map<string, Uint8Array>();
-    const cache = { get: (h: string) => disk.get(h), put: (h: string, b: Uint8Array) => void disk.set(h, b) };
-    const sa = new BlobStore(t.a.peer);
-    const sb = new BlobStore(t.b.peer, { cache });
-    await t.flush();
-    const hash = await sa.put(bytes(100));
-    await sb.fetch(hash, { from: 'S#a' });
-    expect(disk.get(hash)).toEqual(bytes(100));
-    // A fresh store over the same cache has it without asking anyone.
-    const again = new BlobStore(t.tab('c').peer, { cache });
-    expect(await again.fetch(hash, { from: 'nobody' })).toEqual(bytes(100));
-  });
-
-  it('reads a cached blob once while serving it chunk by chunk', async () => {
-    const t = world();
-    const disk = new Map<string, Uint8Array>();
-    let reads = 0;
-    const cache = {
-      get: (h: string) => (reads++, disk.get(h)),
-      put: (h: string, b: Uint8Array) => void disk.set(h, b),
+    cols[name] = {
+      cue: peer.collection<Doc>('cue', {
+        channels: ['control'],
+        parent,
+      }),
+      doc: peer.collection<Doc>('doc', { parent }),
     };
-    const sa = new BlobStore(t.a.peer, { cache, chunkBytes: 100 });
-    const sb = new BlobStore(t.b.peer);
-    await t.flush();
-    const hash = await sa.put(bytes(2000));
-    await sb.fetch(hash, { from: 'S#a' });
-    expect(reads).toBe(1);
+    tabs[name] = peer;
+    flushes.push(lb.flush);
+  }
+  const flush = async () => {
+    for (let i = 0; i < 3; i++) for (const f of flushes) await f();
+  };
+  const subscribe = async (name: string, rtype: string) => {
+    const p = tabs[name].subscribe({ types: [rtype] });
+    await settle(p, flush);
+  };
+  return { s, sCue, sDoc, gids, tabs, cols, flush, subscribe };
+}
+
+describe('blob refs and frames', () => {
+  it('finds references anywhere in a value', () => {
+    const ref = { $blob: 'a'.repeat(64), mime: 'audio/wav', size: 3 };
+    expect(isBlobRef(ref)).toBe(true);
+    expect(isBlobRef({ $blob: 'nothex', mime: 'x', size: 1 })).toBe(false);
+    const found = collectBlobRefs({ a: [{ b: ref }], c: 1 });
+    expect([...found.keys()]).toEqual(['a'.repeat(64)]);
+  });
+
+  it('round-trips a frame', () => {
+    const f = encodeFrame(
+      { t: 'blob_chunk', rid: 'r' },
+      new Uint8Array([1, 2, 3])
+    );
+    const d = decodeFrame(f)!;
+    expect(d.header).toEqual({ t: 'blob_chunk', rid: 'r' });
+    expect([...d.payload]).toEqual([1, 2, 3]);
+    expect(decodeFrame(new Uint8Array([0, 0, 0, 99]))).toBeNull();
+  });
+});
+
+describe('MemoryBlobStore', () => {
+  it('expires entries and evicts the least recently used past its cap', () => {
+    let now = 0;
+    const st = new MemoryBlobStore(10, () => now);
+    st.put('a', bytesOf(4), 'x', 1000);
+    st.put('b', bytesOf(4), 'x', 1000);
+    st.stat('a'); // a is now the most recent
+    st.put('c', bytesOf(4), 'x', 1000);
+    expect(st.stat('b')).toBeUndefined();
+    expect(st.stat('a')).toBeDefined();
+    now = 2000;
+    expect(st.stat('a')).toBeUndefined();
+    expect(st.size()).toBe(0);
+  });
+});
+
+describe('blobs over the mesh', () => {
+  it('a tab fetches a multi-chunk blob it was sent a reference to', async () => {
+    const { s, sCue, tabs, flush, subscribe } = star();
+    await subscribe('t1', 'cue');
+    const bytes = bytesOf(BLOB_CHUNK_BYTES * 3 + 17);
+    const ref = await s.blobs.put(bytes, 'audio/wav');
+    expect(ref).toEqual({
+      $blob: await sha256Hex(bytes),
+      mime: 'audio/wav',
+      size: bytes.length,
+    });
+    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    await flush();
+    const got = await settle(tabs.t1.blobs.fetch(ref), flush);
+    expect(got.mime).toBe('audio/wav');
+    expect(got.bytes).toEqual(bytes);
+    // Cached on the tab now.
+    expect(await tabs.t1.blobs.read(ref.$blob, 0, bytes.length)).toEqual(bytes);
+  });
+
+  it('an empty blob travels as one empty chunk', async () => {
+    const { s, sCue, tabs, flush, subscribe } = star();
+    await subscribe('t1', 'cue');
+    const ref = await s.blobs.put(new Uint8Array(0), 'audio/wav');
+    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    await flush();
+    const got = await settle(tabs.t1.blobs.fetch(ref), flush);
+    expect(got.bytes.length).toBe(0);
+  });
+
+  it('a peer that was never sent the reference is refused', async () => {
+    const { s, sCue, tabs, flush, subscribe } = star();
+    await subscribe('t1', 'cue');
+    const ref = await s.blobs.put(bytesOf(100), 'audio/wav');
+    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    await flush();
+    // t2 never subscribed, so S never sent it the cue.
+    await expect(settle(tabs.t2.blobs.fetch(ref), flush)).rejects.toMatchObject(
+      {
+        reason: 'denied',
+      }
+    );
+  });
+
+  it('access from an unretained message lapses', async () => {
+    let now = 1_000_000;
+    const { s, sCue, tabs, flush, subscribe } = star({ now: () => now });
+    await subscribe('t1', 'cue');
+    const ref = await s.blobs.put(bytesOf(100), 'audio/wav', {
+      ttlMs: UNRETAINED_ACCESS_MS * 10,
+    });
+    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    await flush();
+    now += UNRETAINED_ACCESS_MS + 1;
+    await expect(settle(tabs.t1.blobs.fetch(ref), flush)).rejects.toMatchObject(
+      {
+        reason: 'denied',
+      }
+    );
+  });
+
+  it('access from a retained document follows the read grant', async () => {
+    const { s, sDoc, gids, tabs, flush, subscribe } = star();
+    await subscribe('t1', 'doc');
+    const ref = await s.blobs.put(bytesOf(100), 'audio/wav');
+    sDoc.set('d1', '', { id: 'd1', audio: ref });
+    await flush();
+    s.grants.revoke(gids.doc);
+    await flush();
+    await expect(settle(tabs.t1.blobs.fetch(ref), flush)).rejects.toMatchObject(
+      {
+        reason: 'denied',
+      }
+    );
+  });
+
+  it('a source with bytes that fail the hash check is rejected', async () => {
+    const bytes = bytesOf(100);
+    const hash = await sha256Hex(bytes);
+    const mem = new MemoryBlobStore();
+    const liar: BlobStore = {
+      stat: (h) => (h === hash ? { size: 100, mime: 'audio/wav' } : undefined),
+      read: async (h, o, l) =>
+        h === hash ? bytesOf(100, 7).subarray(o, o + l) : mem.read(h, o, l),
+      put: () => {},
+      writer: (size, mime) => mem.writer(size, mime),
+    };
+    const { sCue, tabs, flush, subscribe } = star({ store: liar });
+    await subscribe('t1', 'cue');
+    const ref: BlobRef = { $blob: hash, mime: 'audio/wav', size: 100 };
+    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    await flush();
+    await expect(settle(tabs.t1.blobs.fetch(ref), flush)).rejects.toMatchObject(
+      {
+        reason: 'corrupt',
+      }
+    );
+  });
+
+  it('a tab of another server gets it through its own server (pull-through)', async () => {
+    // A ── B ── B#t
+    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [] });
+    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [] });
+    const ab = createLoopbackPair('A', 'B');
+    a.addTransport(ab.a);
+    b.addTransport(ab.b);
+    const bt = createLoopbackPair('B', 'B#t');
+    b.addTransport(bt.a);
+    const t = createMeshPeer({
+      identity: { peerId: 'B#t' },
+      transports: [bt.b],
+    });
+    const cue = { channels: ['control'], parent: homeParent('A') };
+    const aCue = a.collection<Doc>('cue', cue);
+    b.collection<Doc>('cue', cue);
+    const tCue = t.collection<Doc>('cue', cue);
+    a.grants.grant({
+      grantee: 'B',
+      ...under('A', 'cue'),
+      rights: { read: true },
+    });
+    b.grants.grant({
+      grantee: 'B',
+      ...under('B', 'cue'),
+      rights: { read: true },
+    });
+    const flush = async () => {
+      for (let i = 0; i < 3; i++) {
+        await ab.flush();
+        await bt.flush();
+      }
+    };
+    await settle(b.subscribe({ types: ['cue'] }), flush);
+    await settle(t.subscribe({ types: ['cue'] }), flush);
+
+    const seen: Doc[] = [];
+    tCue.observe('**', (c) => c.doc && seen.push(c.doc));
+    const bytes = bytesOf(BLOB_CHUNK_BYTES + 5);
+    const ref = await a.blobs.put(bytes, 'audio/wav');
+    aCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    await flush();
+    expect(seen.at(-1)?.audio).toEqual(ref);
+
+    const got = await settle(t.blobs.fetch(ref), flush);
+    expect(got.bytes).toEqual(bytes);
+    // B cached it on the way.
+    expect(b.blobs.stat(ref.$blob)?.size).toBe(bytes.length);
+  });
+});
+
+describe('streaming blobs', () => {
+  it('the incremental hasher matches crypto.subtle', async () => {
+    const bytes = bytesOf(100_000);
+    const h = createSha256();
+    h.update(bytes.subarray(0, 12345));
+    h.update(bytes.subarray(12345));
+    expect(h.digestHex()).toBe(await sha256Hex(bytes));
+  });
+
+  it('BlobObjectStore streams a write into a Blob and reads ranges', async () => {
+    const st = new BlobObjectStore();
+    const bytes = bytesOf(9 * 1024 * 1024 + 3);
+    const w = st.writer(bytes.length, 'application/zip');
+    for (let o = 0; o < bytes.length; o += 1_000_000)
+      await w.write(bytes.subarray(o, o + 1_000_000));
+    await w.commit('h1', 1000);
+    expect(st.stat('h1')).toEqual({
+      size: bytes.length,
+      mime: 'application/zip',
+    });
+    expect(await st.read('h1', 5_000_000, 10)).toEqual(
+      bytes.subarray(5_000_000, 5_000_010)
+    );
+    expect(st.blobOf('h1')?.size).toBe(bytes.length);
+  });
+
+  it('a store without room refuses a writer', () => {
+    const st = new MemoryBlobStore(100);
+    expect(() => st.writer(101, 'x')).toThrow(/too_large/);
+  });
+
+  it('a tab uploads a large blob from a Blob and the server streams it in', async () => {
+    const { s, tabs, flush } = star();
+    await flush(); // links up (hello) and grants delivered before the request
+    const cmd = { channels: ['control'], parent: homeParent('S') };
+    const sCmd = s.collection<Doc>('cmd', cmd);
+    s.grants.grant({
+      grantee: 'S',
+      ...under('S', 'cmd'),
+      rights: { read: true, create: true, update: true },
+    });
+    const progress: number[] = [];
+    let got: Uint8Array | undefined;
+    sCmd.observe('**', (change) => {
+      if (!change.request || !change.doc?.audio) return;
+      const ref = change.doc.audio;
+      void s.blobs
+        .ensure(ref, { onProgress: (g) => progress.push(g) })
+        .then(async (st) => {
+          got = await s.blobs.read(ref.$blob, 0, st.size);
+          sCmd.reply(change, { id: change.id, ok: true });
+        });
+    });
+    const tCmd = tabs.t1.collection<Doc>('cmd', cmd);
+    // More than one window, not a multiple of the chunk size.
+    const bytes = bytesOf(BLOB_CHUNK_BYTES * (BLOB_WINDOW_CHUNKS + 5) + 999, 3);
+    const ref = await tabs.t1.blobs.putStream(
+      blobSource(new Blob([bytes as Uint8Array<ArrayBuffer>])),
+      'application/zip'
+    );
+    expect(ref.$blob).toBe(await sha256Hex(bytes));
+    const out = await settle(
+      tCmd.request(
+        'c1',
+        { id: 'c1', audio: ref },
+        { to: 'S', timeoutMs: 10_000 }
+      ),
+      flush
+    );
+    expect(out.status).toBe('replied');
+    expect(got).toEqual(bytes);
+    expect(progress.at(-1)).toBe(bytes.length);
+  }, 30_000);
+});
+
+describe('blob flow control', () => {
+  /** A bare BlobService whose sends are recorded. */
+  function bare(store = new MemoryBlobStore()) {
+    const sent: unknown[] = [];
+    const frames: Uint8Array[] = [];
+    const host: BlobHost = {
+      id: 'S',
+      upstream: () => undefined,
+      linked: () => true,
+      send: (_p, m) => void sent.push(m),
+      sendBinary: (_p, f) => (frames.push(f), true),
+      canRead: () => true,
+      retained: () => false,
+      now: () => Date.now(),
+      uuid: () => 'r',
+    };
+    const svc = new BlobService(host, store);
+    return { svc, sent, frames };
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  async function servable(n: number) {
+    const b = bare();
+    const bytes = bytesOf(n);
+    const ref = await b.svc.put(bytes, 'x');
+    // Grant 'T' access as an unretained reference would.
+    b.svc.noteEgress('T', {
+      t: 'op',
+      ch: 'control',
+      rtype: 'cue',
+      id: 'c',
+      data: { audio: ref },
+    } as never);
+    return { ...b, ref, bytes };
+  }
+
+  it('sends only the window, then more on blob_more', async () => {
+    const { svc, frames, ref } = await servable(BLOB_CHUNK_BYTES * 100);
+    svc.handleGet('T', {
+      t: 'blob_get',
+      rid: 'r1',
+      hash: ref.$blob,
+      window: 10,
+    });
+    await tick();
+    expect(frames.length).toBe(10);
+    svc.handleMore('T', { t: 'blob_more', rid: 'r1', upTo: 25 });
+    await tick();
+    expect(frames.length).toBe(25);
+    svc.handleCancel('T', { t: 'blob_cancel', rid: 'r1' });
+    svc.handleMore('T', { t: 'blob_more', rid: 'r1', upTo: 100 });
+    await tick();
+    expect(frames.length).toBe(25);
+  });
+
+  it('a receiver without a window (an older peer) gets every chunk', async () => {
+    const { svc, frames, ref } = await servable(BLOB_CHUNK_BYTES * 5 + 1);
+    svc.handleGet('T', { t: 'blob_get', rid: 'r1', hash: ref.$blob });
+    await tick();
+    expect(frames.length).toBe(6);
+  });
+
+  it('serving can start from an offset', async () => {
+    const { svc, frames, ref } = await servable(BLOB_CHUNK_BYTES * 5);
+    svc.handleGet('T', {
+      t: 'blob_get',
+      rid: 'r1',
+      hash: ref.$blob,
+      offset: BLOB_CHUNK_BYTES * 3,
+      window: 64,
+    });
+    await tick();
+    expect(frames.map((f) => decodeFrame(f)!.header.i)).toEqual([3, 4]);
+  });
+});
+
+describe('cancelling a fetch', () => {
+  /** A bare receiver whose only source is its server 'S', which never
+   *  answers; its sends are recorded. */
+  function receiver() {
+    const sent: { t: string }[] = [];
+    let n = 0;
+    const host: BlobHost = {
+      id: 'S#t',
+      upstream: () => 'S',
+      linked: () => true,
+      send: (_p, m) => void sent.push(m as { t: string }),
+      sendBinary: () => true,
+      canRead: () => true,
+      retained: () => false,
+      now: () => Date.now(),
+      uuid: () => `r${n++}`,
+    };
+    return { svc: new BlobService(host, new MemoryBlobStore()), sent };
+  }
+  const HASH = 'a'.repeat(64);
+
+  it('rejects at once and tells the source to stop', async () => {
+    const { svc, sent } = receiver();
+    const ac = new AbortController();
+    const p = svc.ensure(HASH, { signal: ac.signal });
+    expect(sent.map((m) => m.t)).toEqual(['blob_get']);
+    ac.abort();
+    await expect(p).rejects.toMatchObject({ reason: 'cancelled' });
+    expect(sent.map((m) => m.t)).toEqual(['blob_get', 'blob_cancel']);
+  });
+
+  it('keeps fetching while another caller still waits', async () => {
+    const { svc, sent } = receiver();
+    const ac = new AbortController();
+    const first = svc.ensure(HASH, { signal: ac.signal });
+    const second = svc.ensure(HASH, { signal: new AbortController().signal });
+    ac.abort();
+    await expect(first).rejects.toMatchObject({ reason: 'cancelled' });
+    expect(sent.map((m) => m.t)).toEqual(['blob_get']);
+    void second.catch(() => {});
+  });
+
+  it('an aborted signal rejects without fetching', async () => {
+    const { svc, sent } = receiver();
+    const ac = new AbortController();
+    ac.abort();
+    await expect(svc.ensure(HASH, { signal: ac.signal })).rejects.toMatchObject(
+      { reason: 'cancelled' }
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it('a blob fetched in full resolves every caller', async () => {
+    const { s, sCue, tabs, flush, subscribe } = star();
+    await subscribe('t1', 'cue');
+    const bytes = bytesOf(BLOB_CHUNK_BYTES * 2 + 5);
+    const ref = await s.blobs.put(bytes, 'x');
+    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    await flush();
+    const st = await settle(
+      tabs.t1.blobs.ensure(ref, { signal: new AbortController().signal }),
+      flush
+    );
+    expect(st.size).toBe(bytes.length);
   });
 });

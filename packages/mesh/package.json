@@ -1,6 +1,6 @@
 {
   "name": "@fennsorenn/mesh",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Schema-agnostic replicated document store: peers, links, channels, grant-based projection.",
   "type": "module",
   "license": "UNLICENSED",
@@ -22,7 +22,8 @@
   ],
   "sideEffects": false,
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -33,5 +34,8 @@
   "devDependencies": {
     "typescript": "^5.8.3",
     "vitest": "^3.1.1"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.5.0"
   }
 }

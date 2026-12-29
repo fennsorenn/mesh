@@ -29,7 +29,7 @@ export interface ApplyMeta {
   /** local rollback of an unacked optimistic write — taps skip it too. */
   restored?: boolean;
   /** this op is a request: answer it with `Collection.reply(change, data)`. */
-  request?: { mid: string; from: string; prefer?: 'direct' };
+  request?: { mid: string; from: string };
 }
 
 export interface AppliedChange<T> {
@@ -44,14 +44,30 @@ export interface AppliedChange<T> {
   channel: string;
   hydrate?: boolean;
   restored?: boolean;
-  /** remove only: the document was taken away from this peer because it may
-   *  no longer read it (a grant changed) — not deleted. Taps never see it. */
-  retracted?: boolean;
   /** remove only: the removed doc's ancestor ids, nearest first, as they were
    *  before the removal (a durable peer persists them with the tombstone). */
   ancestors?: string[];
   /** this op is a request: answer it with `Collection.reply(change, data)`. */
-  request?: { mid: string; from: string; prefer?: 'direct' };
+  request?: { mid: string; from: string };
+  /** remove only: the document was forgotten locally, not removed — no
+   *  stamp, no tombstone; it still exists wherever its home holds it. This
+   *  peer stopped holding it because nothing covers it any more: an
+   *  unsubscribe, a lost grant, a complete snapshot that lacked it, a drop
+   *  from the peer it came from, or the link to its short-lived home
+   *  dropping (see `Replica.forget`). Persistence taps see it too, so a
+   *  durable peer deletes its stored copy and writes no tombstone. */
+  dropped?: boolean;
+  /** remove only, taps only (observers never see it): this peer did not
+   *  hold the document, only its tombstone, and forgot that tombstone (a
+   *  complete snapshot for its scope, or a drop). A durable peer deletes
+   *  the stored tombstone. No `doc`, no `v`. */
+  tombstoneCleared?: boolean;
+  /** remove only: the document belongs to another peer's home (its tree
+   *  ends at a home that is not this peer's), so this peer held a cached
+   *  copy. The in-memory tombstone keeps LWW right against ops still in
+   *  flight, but it is not lasting: a durable peer stores no tombstone for
+   *  it. */
+  cached?: boolean;
 }
 
 interface ParkedPatch {
@@ -246,6 +262,45 @@ export class Replica<T extends object> {
     return { op: 'remove', id, v, ...metaFields(meta) };
   }
 
+  /** Forget `id` entirely — document, stamps, overlays, parked patches and
+   *  tombstone — as if this replica had never held it: nothing records that
+   *  it was removed, and any later upsert (of whatever stamp) brings it
+   *  back. Returns a `remove` change marked `dropped` when a document was
+   *  here; null when there was none (a tombstone alone is cleared too). */
+  forget(id: string, meta: ApplyMeta): AppliedChange<T> | null {
+    const had = this.docs.has(id);
+    this.docs.delete(id);
+    this.composed.delete(id);
+    this.rootStamps.delete(id);
+    this.pathStamps.delete(id);
+    this.overlays.delete(id);
+    this.parked.delete(id);
+    this.tombs.delete(id);
+    if (!had) return null;
+    return { op: 'remove', id, ...metaFields(meta), dropped: true };
+  }
+
+  /** Hydration: give `id`, just put with root stamp `root`, the per-field
+   *  stamps it had when it was stored. Only stamps newer than the root
+   *  matter (an older one is covered by the root). */
+  restorePathStamps(id: string, root: HLC, paths: Record<string, HLC>): void {
+    if (!this.docs.has(id) || this.rootStamps.get(id) !== root) return;
+    const m = new Map<string, HLC>();
+    for (const [p, v] of Object.entries(paths))
+      if (p !== '' && compareHLC(v, root) > 0) m.set(p, v);
+    if (m.size) this.pathStamps.set(id, m);
+    else this.pathStamps.delete(id);
+  }
+
+  /** Forget `id`'s stamps (root, fields) but keep its value, so the next
+   *  upsert of any stamp replaces it. Used when a snapshot that is complete
+   *  for the document's scope carries a copy stamped older than ours (the
+   *  sender's clock restarted behind): its copy is the state there. */
+  forgetStamps(id: string): void {
+    this.rootStamps.delete(id);
+    this.pathStamps.delete(id);
+  }
+
   // --- ephemeral writes --------------------------------------------------------
 
   ephemeral(
@@ -340,25 +395,11 @@ export class Replica<T extends object> {
   }
 
   /** Forget a deletion marker (same class of operation as tombstone GC/prune).
-   *  Used when a deletion must stop competing in LWW — e.g. a re-mounted
-   *  collab scene treats the author's snapshot as a fresh epoch, voiding any
-   *  deletions the receiver made to its detached local copy. Returns whether
-   *  a tombstone existed. */
+   *  Used when a deletion stops competing in LWW — e.g. a snapshot complete
+   *  for its scope answers for the document. Returns whether a tombstone
+   *  existed. */
   clearTombstone(id: string): boolean {
     return this.tombs.delete(id);
-  }
-
-  /** Drop every trace of `id` — doc, stamps, overlays, parked patches and
-   *  tombstone — without recording a deletion. Memory management (residency
-   *  eviction), not a write: the next load re-hydrates it from storage. */
-  forget(id: string): void {
-    this.docs.delete(id);
-    this.composed.delete(id);
-    this.rootStamps.delete(id);
-    this.pathStamps.delete(id);
-    this.overlays.delete(id);
-    this.parked.delete(id);
-    this.tombs.delete(id);
   }
 
   applyTombstone(id: string, v: HLC, meta: ApplyMeta): AppliedChange<T> | null {
@@ -423,7 +464,7 @@ function metaFields(meta: ApplyMeta): {
   channel: string;
   hydrate?: boolean;
   restored?: boolean;
-  request?: { mid: string; from: string; prefer?: 'direct' };
+  request?: { mid: string; from: string };
 } {
   return {
     origin: meta.origin,

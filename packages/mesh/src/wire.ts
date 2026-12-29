@@ -3,7 +3,7 @@
  * carry them opaquely. Reuses the HLC + subscription shapes from
  * ./sync.ts.
  */
-import type { Grant, HLC, Subscription } from './sync.js';
+import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
 export type DocOp = 'upsert' | 'patch' | 'remove';
 
@@ -39,9 +39,6 @@ export interface OpEnvelope {
   re?: string;
   /** Reply only: why the request could not be answered (e.g. 'unreachable'). */
   err?: string;
-  /** Bulk traffic: take any direct link that isn't relayed through TURN,
-   *  whatever its RTT (see siblings.ts). A reply mirrors its request's. */
-  pd?: 1;
 }
 
 /** Subscription interest + optional channel selection. Selecting an ephemeral
@@ -74,18 +71,34 @@ export interface SnapshotTombstone {
   v: HLC;
 }
 
+/** Part of a snapshot the sender answers for completely: every document it
+ *  holds there (that the subscription selects) is in `docs`, so what the
+ *  receiver holds there and the snapshot lacks is gone at the sender.
+ *  `root: null` means the whole tree of `home`; on a server that includes
+ *  the homes of its participants (tabs), which it caches while they are
+ *  linked. With a `root`, the scope is the subtree under it, a cache the
+ *  sender holds of another home, listed only while the sender's own
+ *  subscription to that home is active. */
+export interface SnapshotScope {
+  /** A peer address. */
+  home: string;
+  /** The root of the sender's cached subtree, or null for all of `home`. */
+  root: NodeRef | null;
+}
+
 export interface SubOkMsg {
   t: 'sub_ok';
   subId: string;
   docs: SnapshotDoc[];
+  /** Tombstones of documents outside every `complete` scope: inside one,
+   *  the document's absence from `docs` says enough. */
   tombstones: SnapshotTombstone[];
+  /** Where the snapshot is complete (see SnapshotScope). A peer that is not
+   *  a document's home, nor a server caching it under a current
+   *  subscription, never vouches for it: a tab lists only its own home. */
+  complete: SnapshotScope[];
   /** authority clock at snapshot time. */
   watermark: HLC;
-  /** A re-snapshot of an already active subscription, sent because the
-   *  subscriber's grants changed: what it may now see, in full. The receiver
-   *  applies it and RETRACTS what in the subscription's scope it no longer
-   *  contains (whole documents, and fields absent from a projected one). */
-  resync?: boolean;
 }
 
 export interface SubErrMsg {
@@ -101,20 +114,21 @@ export interface SubWaitMsg {
   subId: string;
 }
 
-/** A grant as delivered to the participant it concerns, with the peer that
- *  issued it. */
-export type DeliveredGrant = Grant & {
-  grantor: string;
-  /** Issued by the recipient's own server to someone else: the recipient
-   *  serves that participant on its server's behalf (a direct link). */
-  delegated?: boolean;
-};
+/** How a delivered grant concerns the recipient:
+ *  'yours'     – it lets the recipient (or its server) do something;
+ *  'delegated' – issued by the recipient's upstream to someone else, so the tab
+ *                can check direct peers (principle 8);
+ *  'chain'     – issued by a server to its own tabs, narrowing a grant the
+ *                recipient (or the recipient's upstream) issued, for checking. */
+export type DeliveredGrant = Grant & { kind: 'yours' | 'delegated' | 'chain' };
 
 /** Grant delivery: everything the sender knows that concerns the recipient,
  *  replacing what it delivered before. Sent when the link comes up and on
  *  every change. A peer delivers the grants it issued that cover the
- *  recipient; to its own participants also the grants it received from
- *  others that cover them, and (delegated) the grants it issued to others. */
+ *  recipient ('yours'); to a server, the grants it issued its own tabs that
+ *  narrow a grant that server issued ('chain'); to its own participants also
+ *  the grants it received that cover them, the grants it issued to others
+ *  ('delegated') and the chain grants it received. */
 export interface GrantsMsg {
   t: 'grants';
   grants: DeliveredGrant[];
@@ -159,17 +173,11 @@ export interface PongMsg {
 }
 
 /** Link state: the participants the sender currently reaches over a direct
- *  link (principle 8). Sent to its home on every change, so the home stops
- *  relaying lossy traffic the sender already receives first-hand. */
+ *  link (principle 8). Sent to its server on every change, so the server
+ *  stops relaying lossy traffic the sender already receives first-hand. */
 export interface LinksMsg {
   t: 'links';
   peers: string[];
-  /** Siblings (same server) the sender still exchanges traffic with, over
-   *  any path: keeps an offered sibling pair linked (see siblings.ts). */
-  keep?: string[];
-  /** The sender takes no direct links at all (it keeps its address from
-   *  other participants): leave it out of every roster. */
-  noDirect?: true;
 }
 
 /** Who the recipient may open a direct link to (principle 8). A server tells
@@ -179,10 +187,6 @@ export interface LinksMsg {
 export interface RosterMsg {
   t: 'roster';
   peers: string[];
-  /** For siblings in `peers` (same server as the recipient): the server's
-   *  round trip to each, so the recipient can weigh a direct link against the
-   *  relay. Peers without an entry are cross-server. */
-  cost?: Record<string, number>;
 }
 
 /** Link-setup data (e.g. WebRTC offer/answer/ICE) for a participant we have
@@ -195,7 +199,90 @@ export interface SignalMsg {
   data: unknown;
 }
 
+/** Ask a peer for a blob's bytes (see blobs.ts). They come back as binary
+ *  frames carrying `rid`, or as a {@link BlobErrMsg}. */
+export interface BlobGetMsg {
+  t: 'blob_get';
+  rid: string;
+  hash: string;
+  /** Byte offset to start from (a multiple of the chunk size); default 0. */
+  offset?: number;
+  /** Chunks the sender may send before it waits for a {@link BlobMoreMsg}.
+   *  Absent (an older receiver): send every chunk at once. */
+  window?: number;
+}
+
+/** Receiver → sender: chunks below `upTo` (absolute index) may be sent. */
+export interface BlobMoreMsg {
+  t: 'blob_more';
+  rid: string;
+  upTo: number;
+}
+
+/** Receiver → sender: stop this transfer. */
+export interface BlobCancelMsg {
+  t: 'blob_cancel';
+  rid: string;
+}
+
+export interface BlobErrMsg {
+  t: 'blob_err';
+  rid: string;
+  reason: 'not_found' | 'denied' | 'too_large' | 'unsupported';
+}
+
+/** Several committed writes that belong together — what one
+ *  `MeshPeer.batch` issued (a subtree delete, a paste, a multi-select edit) —
+ *  as ONE message. Its guarded writes have one home, which decides the set
+ *  whole (protocol 4): it checks every op before it applies any, commits an
+ *  accepted set as a unit (persistence included) and acks every op with the
+ *  same verdict; a set whose writes belong to two homes is refused. Every
+ *  receiver applies an accepted set in order with observers notified once it
+ *  is all in, so nobody sees half of it. A peer on the way passes the set on
+ *  toward its home, or refuses it when it is the writer's way there and
+ *  can't reach it. Each op keeps its own `ack`, so writers await their
+ *  writes as before. Only stamped, retained-channel ops travel in a tx. */
+export interface TxMsg {
+  t: 'tx';
+  ops: OpEnvelope[];
+}
+
+/** "Forget these, they are not deleted": the sender stopped holding these
+ *  documents (it dropped a cache: an unsubscribe, a lost grant, a complete
+ *  snapshot that lacked them, a short-lived home whose link dropped). Sent
+ *  to every subscriber that was served them; the receiver forgets them too,
+ *  unless it holds them for another reason, without a tombstone. Accepted
+ *  only from a peer the receiver subscribes to. */
+export interface DropMsg {
+  t: 'drop';
+  docs: { rtype: string; id: string }[];
+}
+
+/** The first message on every new link, both ways: which mesh protocol and
+ *  which application models the sender speaks. Nothing else flows over the
+ *  link until both sides have sent theirs and they match; on a mismatch the
+ *  link stays unused and `MeshStatus.incompatible` reports it. Peers upgrade
+ *  together: there is no negotiation of features. */
+export interface VersionMsg {
+  t: 'version';
+  /** {@link MESH_PROTOCOL} of the sender's mesh package. */
+  protocol: number;
+  /** The application's models version (`MeshPeerConfig.modelsVersion`). */
+  models: string;
+}
+
+/** Version of the wire protocol. Bump it with any change to the messages or
+ *  their meaning that an older peer would misread. */
+export const MESH_PROTOCOL = 6;
+
 export type MeshMessage =
+  | TxMsg
+  | DropMsg
+  | VersionMsg
+  | BlobGetMsg
+  | BlobMoreMsg
+  | BlobCancelMsg
+  | BlobErrMsg
   | RosterMsg
   | SignalMsg
   | LinksMsg

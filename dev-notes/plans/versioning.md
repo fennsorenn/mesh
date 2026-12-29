@@ -1,5 +1,7 @@
 # Plan: per-document revision history (versioning)
 
+> **Not in the code since 4f4fa8b** (the repo took vspark's redesigned mesh, 2026-12-24). Revision history was deferred (no vspark need); it is kept in git history (dev c02a378). The text below describes the removed implementation.
+
 > Branch: `feature/versioning` · Status: implemented (autonomous session, 2026-10-16)
 > This plan is the seed context for a cloud worker. It is a starting point, not an
 > airtight spec — the worker is interactive and may ask to refine it.

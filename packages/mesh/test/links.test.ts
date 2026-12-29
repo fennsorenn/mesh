@@ -17,8 +17,13 @@
 import { describe, expect, it } from 'vitest';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
-import type { MeshMessage, OpEnvelope } from '../src/wire.js';
+import {
+  MESH_PROTOCOL,
+  type MeshMessage,
+  type OpEnvelope,
+} from '../src/wire.js';
 import type { MeshTransport } from '../src/transport.js';
+import { home, homeParent, RUCD } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -44,24 +49,17 @@ function recorded(
   };
 }
 
-const ALL = { read: true, update: true, create: true, delete: true };
+/** A grant on `rtype` everywhere under `root`'s home (S1's by default:
+ *  every document here hangs off S1's home). */
 const grant = (
   grantee: string,
   rtype: string,
-  rights: Record<string, boolean> = ALL
-) => ({
-  grantee,
-  entityRtype: rtype,
-  entityId: '*',
-  includeDescendants: false,
-  pathPrefix: '',
-  rights,
-});
+  rights: Record<string, boolean> = RUCD,
+  root = 'S1'
+) => ({ grantee, root: home(root), types: [rtype], rights });
+const parent = homeParent('S1');
 const sub = (rtype: string, channels?: string[]) => ({
-  entityRtype: rtype,
-  entityId: '*',
-  includeDescendants: false,
-  pathPrefix: '',
+  types: [rtype],
   ...(channels ? { channels } : {}),
 });
 
@@ -92,14 +90,14 @@ function square() {
     identity: { peerId: 'S2#b' },
     transports: [recorded(s2b.b, atB)],
   });
-  const s1Docs = s1.collection<Doc>('doc');
-  s2.collection<Doc>('doc');
-  const aDocs = a.collection<Doc>('doc');
-  const bDocs = b.collection<Doc>('doc');
-  // Each server's tabs may do everything; S1 shares its docs with S2.
+  const s1Docs = s1.collection<Doc>('doc', { parent });
+  const s2Docs = s2.collection<Doc>('doc', { parent });
+  const aDocs = a.collection<Doc>('doc', { parent });
+  const bDocs = b.collection<Doc>('doc', { parent });
+  // Each server's tabs may do everything at home; S1 shares its docs with S2.
   const s2Grant = s1.grants.grant(grant('S2', 'doc'));
   s1.grants.grant(grant('S1', 'doc'));
-  s2.grants.grant(grant('S2', 'doc'));
+  s2.grants.grant(grant('S2', 'doc', RUCD, 'S2'));
 
   let direct: LoopbackPair | undefined;
   const linkDirect = () => {
@@ -116,6 +114,7 @@ function square() {
     a,
     b,
     s1Docs,
+    s2Docs,
     aDocs,
     bDocs,
     s2Grant,
@@ -180,7 +179,7 @@ describe('sources follow grants', () => {
     });
     t.s1.addTransport(lbZ.a);
     t.a.addTransport(az.a);
-    z.collection<Doc>('doc');
+    z.collection<Doc>('doc', { parent });
     await t.flush();
     const s = await z.subscribe(sub('doc'));
     await t.flush();
@@ -233,10 +232,11 @@ describe('link state', () => {
 
   it('an addressed message takes the direct link when there is one', async () => {
     const t = await shared();
-    const aCmds = t.a.collection<Doc>('cmd', { channels: ['control'] });
-    const bCmds = t.b.collection<Doc>('cmd', { channels: ['control'] });
-    t.s1.collection<Doc>('cmd', { channels: ['control'] });
-    t.s2.collection<Doc>('cmd', { channels: ['control'] });
+    const cmd = { channels: ['control'], parent };
+    const aCmds = t.a.collection<Doc>('cmd', cmd);
+    const bCmds = t.b.collection<Doc>('cmd', cmd);
+    t.s1.collection<Doc>('cmd', cmd);
+    t.s2.collection<Doc>('cmd', cmd);
     t.s1.grants.grant(grant('S2', 'cmd', { read: true }));
     t.linkDirect();
     await t.flush();
@@ -312,7 +312,8 @@ describe('direct links and grants', () => {
     await t.flush();
     expect(arrived(t.atB, 'S1#a', 'S1#a')).toBe(0);
     expect(arrived(t.atB, 'S2', 'S1#a')).toBe(0);
-    expect(t.bDocs.get('d1')?.x).not.toBe(7);
+    // No grant covers it here any more: B forgets its copy.
+    expect(t.bDocs.get('d1')).toBeUndefined();
   });
 });
 
@@ -324,12 +325,15 @@ describe('subscriptions survive reconnects', () => {
       identity: { peerId: 'S#t' },
       transports: [lb.b],
     });
-    const sd = s.collection<Doc>('doc');
-    s.grants.grant(grant('S', 'doc'));
-    const td = t.collection<Doc>('doc');
+    const sd = s.collection<Doc>('doc', { parent: homeParent('S') });
+    s.grants.grant(grant('S', 'doc', RUCD, 'S'));
+    const td = t.collection<Doc>('doc', { parent: homeParent('S') });
     sd.create({ id: 'd1', x: 1 });
     await t.subscribe(sub('doc'));
     expect(td.get('d1')?.x).toBe(1);
+    // Nothing in flight when the link drops (the loopback would deliver it
+    // over the new link, before the version messages).
+    await lb.flush();
 
     lb.disconnect();
     sd.set('d1', 'x', 2); // missed while offline
@@ -341,5 +345,205 @@ describe('subscriptions survive reconnects', () => {
     sd.set('d1', 'x', 3); // and live again
     await lb.flush();
     expect(td.get('d1')?.x).toBe(3);
+  });
+});
+
+/** A bare peer `self` linked to `target` (id `targetId`): it speaks the
+ *  version message, then sends only what the test hands it. */
+function rawPeer(
+  t: ReturnType<typeof square>,
+  self: string,
+  target: ReturnType<typeof createMeshPeer>,
+  targetId: string
+): (m: MeshMessage) => void {
+  const lb = t.link(self, targetId);
+  target.addTransport(lb.b);
+  let send: (m: MeshMessage) => void = () => {};
+  lb.a.start({
+    peerConnected: (_id, link) => {
+      link.send({ t: 'version', protocol: MESH_PROTOCOL, models: '0' });
+      send = (m) => link.send(m);
+    },
+    peerDisconnected: () => {},
+    message: () => {},
+    directory: {
+      self,
+      wanted: () => [],
+      onWanted: () => () => {},
+      signal: () => {},
+      onSignal: () => () => {},
+    },
+  });
+  return (m) => send(m);
+}
+
+let q = 0;
+/** A preview patch of d1.x as written by `origin`. */
+const patchX = (origin: string, x: number): OpEnvelope => ({
+  t: 'op',
+  rtype: 'doc',
+  op: 'patch',
+  id: 'd1',
+  path: 'x',
+  data: x,
+  origin,
+  ch: 'preview',
+  qe: 1,
+  q: ++q,
+});
+
+describe('delegation chains', () => {
+  it("a server keeps a 'via:' grant for its tabs under each grant it holds", async () => {
+    const t = await shared();
+    const via = t.s2.grants.list().find((g) => g.id.startsWith('via:'));
+    expect(via).toMatchObject({
+      id: `via:S1:${t.s2Grant}`,
+      issuer: 'S2',
+      grantee: 'S2',
+      root: home('S1'),
+      types: ['doc'],
+      narrows: t.s2Grant,
+    });
+    // Through it, a tab of S2 writing directly to S1's tab is accepted.
+    const send = rawPeer(t, 'S2#x', t.a, 'S1#a');
+    await t.flush();
+    send(patchX('S2#x', 21));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(21);
+  });
+
+  it("(a) a narrower grant for one tab holds at the other server's tab", async () => {
+    const t = await shared();
+    const narrow = (grantee: string, rights: Record<string, boolean>) =>
+      t.s2.grants.grant({
+        grantee,
+        root: home('S1'),
+        types: ['doc'],
+        rights,
+        narrows: t.s2Grant,
+      });
+    narrow('S2#x', { read: true });
+    narrow('S2#y', RUCD);
+    await t.flush();
+    // The app narrows S1's grant itself: the mesh keeps no via: grant then.
+    expect(t.s2.grants.list().some((g) => g.id.startsWith('via:'))).toBe(false);
+    const fromX = rawPeer(t, 'S2#x', t.a, 'S1#a');
+    const fromY = rawPeer(t, 'S2#y', t.a, 'S1#a');
+    await t.flush();
+    fromX(patchX('S2#x', 11));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(0); // read only: refused
+    fromY(patchX('S2#y', 12));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(12);
+  });
+
+  it('(b) a chain grant broader than the grant it names is ignored', async () => {
+    const t = await shared();
+    t.s2.grants.grant({
+      grantee: 'S2#x',
+      root: home('S1'),
+      types: ['doc', 'other'],
+      rights: RUCD,
+      narrows: t.s2Grant,
+    });
+    await t.flush();
+    const fromX = rawPeer(t, 'S2#x', t.a, 'S1#a');
+    await t.flush();
+    fromX(patchX('S2#x', 13));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(0);
+  });
+
+  it("(c) revoking the grant to a server ends its via: grant and its tabs' access", async () => {
+    const t = await shared();
+    const fromX = rawPeer(t, 'S2#x', t.a, 'S1#a');
+    await t.flush();
+    t.s1.grants.revoke(t.s2Grant);
+    await t.flush();
+    expect(t.s2.grants.list().some((g) => g.id.startsWith('via:'))).toBe(false);
+    fromX(patchX('S2#x', 14));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(0);
+  });
+
+  it('(d) a chain grant does not make its issuer a source or a write grantor', async () => {
+    const t = await shared();
+    // S1 holds S2's via: grant (read and write on S1's docs) as a chain grant.
+    const s = t.s1.subscribe(sub('doc'));
+    await t.flush();
+    expect(t.s1.status().subscriptions[0]?.sources).toEqual([]);
+    expect(t.s1.deciderFor(t.s1Docs, 'd1')).toBe('self');
+    expect((await t.s1Docs.set('d1', 'x', 2).ack).status).toBe('acked');
+    void s;
+  });
+
+  /** S1 also grants S3, which links to S1 as a bare peer that delivers the
+   *  chain grants it is handed. */
+  async function withS3() {
+    const t = await shared();
+    const s3Grant = t.s1.grants.grant(grant('S3', 'doc'));
+    const s3 = rawPeer(t, 'S3', t.s1, 'S1');
+    await t.flush();
+    const deliverChain = (over: Record<string, unknown>) =>
+      s3({
+        t: 'grants',
+        grants: [
+          {
+            id: 'n3',
+            issuer: 'S3',
+            grantee: 'S3',
+            root: home('S1'),
+            types: ['doc'],
+            rights: RUCD,
+            narrows: s3Grant,
+            kind: 'chain',
+            ...over,
+          },
+        ],
+      } as MeshMessage);
+    const fromZ = rawPeer(t, 'S3#z', t.a, 'S1#a');
+    await t.flush();
+    return { ...t, s3Grant, deliverChain, fromZ };
+  }
+
+  it('(b2) a chain grant naming a grant its issuer was never given is ignored', async () => {
+    const t = await withS3();
+    t.deliverChain({ narrows: 'unknown' });
+    await t.flush();
+    t.fromZ(patchX('S3#z', 16));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(0);
+  });
+
+  it("(f) a grant to a server reaches its tab only through that server's chain", async () => {
+    const t = await withS3();
+    // S3 delivered no chain: its tab is refused, though S2's chain is held.
+    t.fromZ(patchX('S3#z', 17));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(0);
+    t.deliverChain({});
+    await t.flush();
+    t.fromZ(patchX('S3#z', 18));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(18);
+  });
+
+  it('(e) a chain grant to a participant of another server is ignored (no re-sharing)', async () => {
+    const t = await withS3();
+    // S1 granted S3 too, so S3#z has a base grant; a chain grant for it
+    // issued by S2 (not its server) does not count, whoever delivers it.
+    t.s2.grants.grant({
+      grantee: 'S3#z',
+      root: home('S1'),
+      types: ['doc'],
+      rights: RUCD,
+      narrows: t.s2Grant,
+    });
+    t.deliverChain({ issuer: 'S2', grantee: 'S3#z' });
+    await t.flush();
+    t.fromZ(patchX('S3#z', 15));
+    await t.flush();
+    expect(t.aDocs.get('d1')?.x).toBe(0);
   });
 });

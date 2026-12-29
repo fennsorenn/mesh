@@ -13,16 +13,17 @@ export interface PeerLink {
   /** Lossy, latest-wins (drop on backpressure). Falls back to `send` when a
    *  transport has no lossy lane (plain WS). */
   sendLossy?(msg: MeshMessage): void;
-  /** What the transport knows about the path, if anything. `relayed`: the
-   *  bytes go through a relay server (WebRTC over TURN), so bulk traffic
-   *  gains nothing from this link over the mesh's own relay. */
-  info?(): { relayed?: boolean };
+  /** Reliable, ordered with `send`: one binary frame (blob bytes, see
+   *  blobs.ts). A transport paces these itself under backpressure. */
+  sendBinary?(frame: Uint8Array): void;
 }
 
 export interface TransportHandlers {
   peerConnected(peerId: string, link: PeerLink): void;
   peerDisconnected(peerId: string): void;
   message(peerId: string, msg: MeshMessage): void;
+  /** A binary frame arrived (see `PeerLink.sendBinary`). */
+  binary?(peerId: string, frame: Uint8Array): void;
   /** For transports that dial peers themselves (direct links): whom to dial,
    *  and a channel to them for link setup before the link exists. */
   directory: PeerDirectory;

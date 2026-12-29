@@ -13,12 +13,9 @@
  * Glare: the smaller id dials, the larger only answers. A dialer whose link
  * fails while the peer is still wanted dials again after `redialMs`, doubling
  * the wait for each failure in a row (up to `maxRedialMs`), so a pair whose
- * NATs never connect stops re-signaling through the servers every 2 s.
- *
- * `PeerLink.info()` reports whether the selected ICE candidate pair goes
- * through a TURN relay (refreshed from `getStats()`), so the mesh can keep
- * bulk traffic off TURN.
+ * networks never connect stops re-signaling through the servers every 2 s.
  */
+import { BinaryPacer, asBytes } from './pacing.js';
 import {
   encode,
   type MeshMessage,
@@ -37,13 +34,11 @@ export interface WebRtcTransportOptions {
   iceServers?: RTCIceServer[] | (() => RTCIceServer[]);
   /** The platform's RTCPeerConnection (injectable for tests). */
   RTCPeerConnection?: typeof RTCPeerConnection;
+  /** Wait before the first redial after a failed link (default 2000). */
   redialMs?: number;
   /** Cap for the doubling redial wait (default 60 000). */
   maxRedialMs?: number;
 }
-
-/** How often a link re-reads which candidate pair it uses. */
-const INFO_REFRESH_MS = 10_000;
 
 interface Link {
   pc: RTCPeerConnection;
@@ -52,9 +47,6 @@ interface Link {
   announced: boolean;
   remoteSet: boolean;
   pendingIce: RTCIceCandidateInit[];
-  /** The selected candidate pair goes through TURN (undefined: unknown). */
-  relayed?: boolean;
-  infoTimer?: ReturnType<typeof setInterval>;
 }
 
 export class WebRtcTransport implements MeshTransport {
@@ -84,6 +76,7 @@ export class WebRtcTransport implements MeshTransport {
     for (const off of this.offs.splice(0)) off();
     for (const t of this.redials.values()) clearTimeout(t);
     this.redials.clear();
+    this.failures.clear();
     for (const id of [...this.links.keys()]) this.drop(id);
     this.handlers = null;
     this.dir = null;
@@ -167,31 +160,6 @@ export class WebRtcTransport implements MeshTransport {
     );
   }
 
-  /** Read from the ICE stats whether the link goes through TURN. */
-  private async refreshInfo(link: Link): Promise<void> {
-    if (typeof link.pc.getStats !== 'function') return;
-    try {
-      const stats = await link.pc.getStats();
-      const byId = new Map<string, any>();
-      stats.forEach((r: any) => byId.set(r.id, r));
-      let pair: any;
-      for (const r of byId.values())
-        if (r.type === 'transport' && r.selectedCandidatePairId)
-          pair = byId.get(r.selectedCandidatePairId);
-      if (!pair)
-        for (const r of byId.values())
-          if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.nominated)
-            pair = r;
-      if (!pair) return;
-      const local = byId.get(pair.localCandidateId);
-      const remote = byId.get(pair.remoteCandidateId);
-      link.relayed =
-        local?.candidateType === 'relay' || remote?.candidateType === 'relay';
-    } catch {
-      /* closed meanwhile */
-    }
-  }
-
   private async onSignal(from: string, data: Signal): Promise<void> {
     if (!this.wanted(from)) return;
     if (data.kind === 'offer') {
@@ -227,16 +195,23 @@ export class WebRtcTransport implements MeshTransport {
   private wire(id: string, link: Link, dc: RTCDataChannel): void {
     if (dc.label === 'mesh-lossy') link.lossy = dc;
     else link.reliable = dc;
+    dc.binaryType = 'arraybuffer';
+    const pacer = new BinaryPacer(() =>
+      dc.readyState === 'open'
+        ? {
+            get bufferedAmount() {
+              return dc.bufferedAmount;
+            },
+            readyState: dc.readyState,
+            send: (d: Uint8Array) => dc.send(d as Uint8Array<ArrayBuffer>),
+          }
+        : null
+    );
     dc.onopen = () => {
       if (dc !== link.reliable || link.announced) return;
       if (this.links.get(id) !== link) return;
       link.announced = true;
       this.failures.delete(id);
-      void this.refreshInfo(link);
-      link.infoTimer = setInterval(
-        () => void this.refreshInfo(link),
-        INFO_REFRESH_MS
-      );
       this.handlers?.peerConnected(id, {
         send: (m: MeshMessage) => {
           if (dc.readyState === 'open') dc.send(encode(m));
@@ -245,10 +220,11 @@ export class WebRtcTransport implements MeshTransport {
           const ch = link.lossy?.readyState === 'open' ? link.lossy : dc;
           if (ch.readyState === 'open') ch.send(encode(m));
         },
-        info: () => ({ relayed: link.relayed }),
+        sendBinary: (frame: Uint8Array) => pacer.send(frame),
       });
     };
     dc.onclose = () => {
+      pacer.clear();
       if (dc === link.reliable && this.links.get(id) === link) {
         this.drop(id);
         this.scheduleRedial(id);
@@ -256,6 +232,11 @@ export class WebRtcTransport implements MeshTransport {
     };
     dc.onmessage = (e) => {
       if (!link.announced) return;
+      if (typeof e.data !== 'string') {
+        const frame = asBytes(e.data);
+        if (frame && dc === link.reliable) this.handlers?.binary?.(id, frame);
+        return;
+      }
       let msg: MeshMessage;
       try {
         msg = JSON.parse(String(e.data));
@@ -271,7 +252,6 @@ export class WebRtcTransport implements MeshTransport {
     const link = this.links.get(id);
     if (!link) return;
     this.links.delete(id);
-    clearInterval(link.infoTimer);
     try {
       link.reliable?.close();
       link.lossy?.close();

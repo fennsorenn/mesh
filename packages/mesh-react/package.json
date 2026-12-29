@@ -1,6 +1,6 @@
 {
   "name": "@fennsorenn/mesh-react",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "React hooks for @fennsorenn/mesh.",
   "type": "module",
   "license": "UNLICENSED",
@@ -22,7 +22,8 @@
   ],
   "sideEffects": false,
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

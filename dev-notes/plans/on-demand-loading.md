@@ -1,5 +1,7 @@
 # Plan: on-demand loading and eviction (residency)
 
+> **Not in the code since 4f4fa8b** (the repo took vspark's redesigned mesh, 2026-12-24). Residency conflicts with the home of a document's tree deciding it; it is kept in git history (dev c02a378) and **superseded by [lazy-types.md](lazy-types.md)** (per-type lazy loading). The text below describes the removed implementation.
+
 > Branch: `feature/on-demand-loading` · Status: implemented (autonomous session, 2026-10-16)
 > This plan is the seed context for a cloud worker. It is a starting point, not an
 > airtight spec — the worker is interactive and may ask to refine it.

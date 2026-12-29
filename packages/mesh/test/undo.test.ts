@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
+import { home, homeParent, RUCD } from './grantShapes.js';
 
 interface Node {
   id: string;
@@ -17,14 +18,15 @@ interface Node {
   [k: string]: unknown;
 }
 
-/** Self-authority peer, no transport — committed local writes resolve inline. */
+/** A peer that decides its own writes (no home in the chain, no upstream),
+ *  no transport — committed local writes resolve inline. */
 function solo(undo?: { depth?: number; policy?: 'guarded' | 'naive' }) {
   const p = createMeshPeer({ identity: { peerId: 'S' }, undo });
-  const nodes = p.collection<Node>('node', { authority: 'self' });
+  const nodes = p.collection<Node>('node');
   return { p, nodes };
 }
 
-describe('mesh undo/redo — core matrix (self authority)', () => {
+describe('mesh undo/redo — core matrix (decided locally)', () => {
   it('create → undo removes; redo re-creates', () => {
     const { p, nodes } = solo();
     nodes.create({ id: 'n1', name: 'a' });
@@ -210,17 +212,15 @@ function pair(opts?: {
     undo: { policy: opts?.policy },
   });
   const na = a.collection<Node>('node', {
-    authority: 'self',
+    parent: homeParent('A'),
     validate: opts?.validateA,
   });
-  const nb = b.collection<Node>('node', { authority: 'A' });
+  const nb = b.collection<Node>('node', { parent: homeParent('A') });
   a.grants.grant({
     grantee: 'B',
-    entityRtype: 'node',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
-    rights: { read: true, update: true, create: true, delete: true },
+    root: home('A'),
+    types: ['node'],
+    rights: RUCD,
   });
   return { a, b, na, nb, flush: lb.flush };
 }
@@ -229,12 +229,7 @@ describe('mesh undo/redo — collaboration', () => {
   it('remote-authority write logs only once acked', async () => {
     const r = pair();
     // B subscribes so its writes fan home and it observes the acked state.
-    await r.b.subscribe({
-      entityRtype: 'node',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    await r.b.subscribe({ types: ['node'] });
     r.nb.create({ id: 'n1', name: 'a' });
     await r.flush();
     expect(r.b.canUndo()).toBe(true);
@@ -263,12 +258,7 @@ describe('mesh undo/redo — collaboration', () => {
 
   it('undo stacks are per-peer (A cannot undo B’s action)', async () => {
     const r = pair();
-    await r.b.subscribe({
-      entityRtype: 'node',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    await r.b.subscribe({ types: ['node'] });
     r.na.create({ id: 'a1', name: 'A-owned' });
     r.nb.create({ id: 'b1', name: 'B-owned' });
     await r.flush();
@@ -285,12 +275,7 @@ describe('mesh undo/redo — collaboration', () => {
 
   it('guarded undo no-ops when a collaborator changed the doc', async () => {
     const r = pair(); // guarded default
-    await r.b.subscribe({
-      entityRtype: 'node',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    await r.b.subscribe({ types: ['node'] });
     r.na.create({ id: 'n1', name: 'a' });
     await r.flush();
     // B (collaborator) edits the same doc.
@@ -399,7 +384,6 @@ describe('mesh undo/redo — batch()', () => {
   it('leaves no action behind when every write in the batch is rejected', async () => {
     const { p, nodes } = solo();
     const guarded = p.collection<Node>('guarded', {
-      authority: 'self',
       validate: () => {
         throw new Error('nope');
       },
@@ -419,12 +403,7 @@ describe('mesh undo/redo — batch()', () => {
 
   it('groups across async acks from a remote authority', async () => {
     const r = pair();
-    await r.b.subscribe({
-      entityRtype: 'node',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    await r.b.subscribe({ types: ['node'] });
     r.na.create({ id: 'n1', name: 'a' });
     r.na.create({ id: 'n2', name: 'b' });
     await r.flush();
@@ -533,12 +512,7 @@ describe('mesh undo/redo — the undo:false opt-out', () => {
     // The point of the opt-out is undo, not visibility: a Play pressed in one
     // tab has to reach the others.
     const r = pair();
-    await r.b.subscribe({
-      entityRtype: 'node',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    await r.b.subscribe({ types: ['node'] });
     r.na.create({ id: 'n1', name: 'a' }, { undo: false });
     await r.flush();
 
@@ -557,26 +531,19 @@ describe('removeTree', () => {
     });
     type D = { id: string; parentId?: string | null; nodeId?: string };
     const nodeParent = (d: D) =>
-      d.parentId ? { rtype: 'node', id: d.parentId } : null;
+      d.parentId ? { rtype: 'node', id: d.parentId } : home('S');
     const behParent = (d: D) =>
       d.nodeId ? { rtype: 'node', id: d.nodeId } : null;
     const sn = s.collection<D>('node', { parent: nodeParent });
     const sb = s.collection<D>('beh', { parent: behParent });
-    const tn = t.collection<D>('node', { parent: nodeParent, authority: 'S' });
-    const tb = t.collection<D>('beh', { parent: behParent, authority: 'S' });
-    const all = (rtype: string) => ({
-      entityRtype: rtype,
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-    });
+    const tn = t.collection<D>('node', { parent: nodeParent });
+    const tb = t.collection<D>('beh', { parent: behParent });
+    const all = (rtype: string) => ({ types: [rtype] });
     s.grants.grant({
       grantee: 'T',
-      entityRtype: '*',
-      entityId: '*',
-      includeDescendants: false,
-      pathPrefix: '',
-      rights: { read: true, update: true, create: true, delete: true },
+      root: home('S'),
+      types: ['beh', 'guarded', 'node'],
+      rights: RUCD,
     });
     await t.subscribe(all('node'));
     await t.subscribe(all('beh'));
@@ -620,5 +587,38 @@ describe('removeTree', () => {
     expect(behs.get('b')).toBeDefined();
     p.removeTree('n');
     expect(behs.get('b')).toBeUndefined();
+  });
+});
+
+describe('mesh undo/redo — recorded steps', () => {
+  it('a step joins its batch: undo runs it after the inverses, redo before', () => {
+    const { p, nodes } = solo();
+    const log: string[] = [];
+    p.batch(() => {
+      p.recordUndoStep({
+        undo: () => log.push(`undo:${nodes.get('n1') ? 'has' : 'gone'}`),
+        redo: () => log.push(`redo:${nodes.get('n1') ? 'has' : 'gone'}`),
+      });
+      nodes.create({ id: 'n1', name: 'a' });
+    });
+    expect(p.undo()).toBe(true);
+    expect(nodes.get('n1')).toBeUndefined();
+    expect(p.redo()).toBe(true);
+    expect(nodes.get('n1')?.name).toBe('a');
+    // Reverse order on undo (the write's inverse first), forward on redo.
+    expect(log).toEqual(['undo:gone', 'redo:gone']);
+  });
+
+  it('a step alone is an action; the guarded policy never blocks it', () => {
+    const { p, nodes } = solo();
+    nodes.create({ id: 'n1', name: 'a' });
+    let undone = 0;
+    p.recordUndoStep({ undo: () => undone++, redo: () => undone-- });
+    expect(p.undoStatus()).toEqual({ canUndo: true, canRedo: false });
+    expect(p.undo()).toBe(true);
+    expect(undone).toBe(1);
+    expect(nodes.get('n1')).toBeDefined();
+    expect(p.redo()).toBe(true);
+    expect(undone).toBe(0);
   });
 });

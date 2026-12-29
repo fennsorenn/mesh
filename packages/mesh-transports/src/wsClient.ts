@@ -15,6 +15,7 @@
  * Transport info the server sends (the welcome's extra fields, and later
  * `info` frames) goes to `onInfo`.
  */
+import { asBytes } from './pacing.js';
 import {
   encode,
   type MeshMessage,
@@ -69,6 +70,7 @@ export class WsBackendTransport implements MeshTransport {
     const token = await this.opts.token();
     if (this.stopped) return;
     const ws = new WebSocket(this.opts.url);
+    ws.binaryType = 'arraybuffer';
     this.ws = ws;
     ws.onopen = () => {
       ws.send(
@@ -80,6 +82,12 @@ export class WsBackendTransport implements MeshTransport {
       );
     };
     ws.onmessage = (e) => {
+      if (typeof e.data !== 'string') {
+        const frame = asBytes(e.data);
+        if (frame && this.announced)
+          this.handlers?.binary?.(this.opts.serverPeerId, frame);
+        return;
+      }
       let msg: MeshMessage & { t?: string };
       try {
         msg = JSON.parse(String(e.data));
@@ -97,6 +105,10 @@ export class WsBackendTransport implements MeshTransport {
         const link: PeerLink = {
           send: (m: MeshMessage) => {
             if (ws.readyState === WebSocket.OPEN) ws.send(encode(m));
+          },
+          sendBinary: (frame: Uint8Array) => {
+            if (ws.readyState === WebSocket.OPEN)
+              ws.send(frame as BufferSource);
           },
         };
         this.announced = true;

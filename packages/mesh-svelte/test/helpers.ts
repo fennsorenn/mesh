@@ -13,18 +13,25 @@ export interface Note {
   [k: string]: unknown;
 }
 
-export const MODELS: Record<string, ModelDecl<any>> = {
+/** Notes form a tree; top-level notes hang off `home`'s home document,
+ *  which makes that peer decide them. */
+export const modelsFor = (home: string): Record<string, ModelDecl<any>> => ({
   note: {
-    parent: (d: Note) => (d.parentId ? { rtype: 'note', id: d.parentId } : null),
+    parent: (d: Note) =>
+      d.parentId ? { rtype: 'note', id: d.parentId } : { rtype: 'home', id: home },
   },
-};
+});
 
 const RUCD = { read: true, update: true, create: true, delete: true };
 
-/** Self-authority peer, no transport: committed writes resolve inline. */
+/** A peer deciding its own notes, no transport: committed writes resolve
+ *  inline. */
 export function solo() {
-  const peer = createMeshPeer({ identity: { peerId: 'S' }, models: MODELS });
-  const notes = peer.collection<Note>('note', { authority: 'self' });
+  const peer = createMeshPeer({
+    identity: { peerId: 'S' },
+    models: modelsFor('S'),
+  });
+  const notes = peer.collection<Note>('note');
   return { peer, notes };
 }
 
@@ -33,31 +40,24 @@ export async function serverAndTab() {
   const link = createLoopbackPair('srv', 'srv#t');
   const srv = createMeshPeer({
     identity: { peerId: 'srv' },
-    models: MODELS,
+    models: modelsFor('srv'),
     transports: [link.a],
   });
   const tab = createMeshPeer({
     identity: { peerId: 'srv#t' },
-    models: MODELS,
+    models: modelsFor('srv'),
     transports: [link.b],
   });
   const srvNotes = srv.collection<Note>('note');
   srv.grants.grant({
     grantee: 'srv',
-    entityRtype: 'note',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
+    root: { rtype: 'home', id: 'srv' },
+    types: ['note'],
     rights: RUCD,
   });
   const tabNotes = tab.collection<Note>('note');
   await link.flush();
-  await tab.subscribe({
-    entityRtype: 'note',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
-  });
+  await tab.subscribe({ types: ['note'] });
   return { link, srv, tab, srvNotes, tabNotes };
 }
 

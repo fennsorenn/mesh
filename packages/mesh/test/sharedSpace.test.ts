@@ -1,14 +1,21 @@
 /**
  * A space shared one way (plans/mesh-store-surface.md step 2): S1 holds the
- * documents and grants S2 rights on them; S1 decides every write to them,
- * wherever it was made. S2 and its tab B write through S2, which forwards the
- * write — and carries S1's verdict back. Nothing is configured per peer: the
- * authority follows from who granted the write.
+ * documents and grants S2 rights on them; S1 — their home — decides every
+ * write to them, wherever it was made. S2 and its tab B write through S2,
+ * which forwards the write — and carries S1's verdict back. Nothing is
+ * configured per peer.
+ *
+ * The shared document sits in a folder only S1 holds. S1's grant makes S2 a
+ * share document for it (share.ts), under which S2 — and B, which reads S2's
+ * share documents — place it: its home there is the share's home, S1
+ * (`MeshPeer.homeOf`).
  */
 import { describe, expect, it } from 'vitest';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import type { AppliedChange } from '../src/replica.js';
+import { SHARE_RTYPE } from '../src/share.js';
+import { atHome, atNode, home, RUCD } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -16,21 +23,11 @@ interface Doc {
   [k: string]: unknown;
 }
 
-const ALL = { read: true, update: true, create: true, delete: true };
-const grant = (grantee: string, rtype: string, entityId = '*') => ({
-  grantee,
-  entityRtype: rtype,
-  entityId,
-  includeDescendants: false,
-  pathPrefix: '',
-  rights: ALL,
-});
-const sub = (rtype: string) => ({
-  entityRtype: rtype,
-  entityId: '*',
-  includeDescendants: false,
-  pathPrefix: '',
-});
+/** A document sits in the document named in `in`, or else off the home of
+ *  the server that holds it (`home`). */
+const parent = (d: Doc) =>
+  d.in ? { rtype: 'doc', id: String(d.in) } : home(String(d.home));
+const sub = (rtype: string) => ({ types: [rtype] });
 
 /** S1's rule: names are trimmed, and 'forbidden' is refused. */
 const s1Rule = (doc: unknown): Doc => {
@@ -63,30 +60,37 @@ async function space() {
     transports: [s2b.b],
     ackTimeoutMs: 500,
   });
-  const s1Docs = s1.collection<Doc>('doc', { validate: s1Rule });
-  const s2Docs = s2.collection<Doc>('doc');
-  const bDocs = b.collection<Doc>('doc');
+  const s1Docs = s1.collection<Doc>('doc', { parent, validate: s1Rule });
+  const s2Docs = s2.collection<Doc>('doc', { parent });
+  const bDocs = b.collection<Doc>('doc', { parent });
   const s1Saved: string[] = [];
   s1Docs.onCommitted((c: AppliedChange<Doc>) =>
     s1Saved.push(`${c.id}:${c.doc?.name}`)
   );
-  s1.grants.grant(grant('S2', 'doc', 'shared'));
-  s2.grants.grant(grant('S2', 'doc')); // S2's tabs
-  s1Docs.create({ id: 'shared', name: 'original' });
-  s2Docs.create({ id: 'own', name: 'mine' });
+  s1.grants.grant(atNode('shared', 'S2', ['doc'], RUCD, 'doc'));
+  s2.grants.grant(atHome('S2', 'S2', ['doc', SHARE_RTYPE], RUCD)); // S2's tabs
+  s1Docs.create({ id: 'folder', home: 'S1', name: 'folder' });
+  s1Docs.create({ id: 'shared', in: 'folder', name: 'original' });
+  s2Docs.create({ id: 'own', home: 'S2', name: 'mine' });
   const flush = async () => {
     for (let i = 0; i < 6; i++) for (const p of pairs) await p.flush();
   };
   await flush();
   await s2.subscribe(sub('doc'));
-  await b.subscribe(sub('doc'));
+  await b.subscribe({ types: ['doc', SHARE_RTYPE] });
   await flush();
   return { s1, s2, b, s1Docs, s2Docs, bDocs, s1Saved, s1s2, flush };
 }
 
 describe('a space shared one way', () => {
-  it('the grantor decides a write made by a tab of the other server', async () => {
+  it('the home decides a write made by a tab of the other server', async () => {
     const t = await space();
+    // A cached subtree: its home is its share's home.
+    expect(t.s2.homeOf('doc', 'shared')).toBe('S1');
+    expect(t.b.homeOf('doc', 'shared')).toBe('S1');
+    expect(t.s2.deciderFor(t.s2Docs, 'shared')).toBe('S1');
+    expect(t.b.deciderFor(t.bDocs, 'shared')).toBe('S1');
+    expect(t.s1.deciderFor(t.s1Docs, 'shared')).toBe('self');
     expect(t.bDocs.get('shared')?.name).toBe('original');
     const h = t.bDocs.set('shared', 'name', 'renamed');
     await t.flush();
@@ -95,7 +99,7 @@ describe('a space shared one way', () => {
     expect(t.s1Saved).toContain('shared:renamed');
   });
 
-  it("the grantor's refusal reaches the writer and every replica", async () => {
+  it("the home's refusal reaches the writer and every replica", async () => {
     const t = await space();
     const h = t.bDocs.set('shared', 'name', 'forbidden');
     await t.flush();
@@ -105,7 +109,7 @@ describe('a space shared one way', () => {
     expect(t.s1Docs.get('shared')?.name).toBe('original');
   });
 
-  it("the grantor's correction reaches the writer and every replica", async () => {
+  it("the home's correction reaches the writer and every replica", async () => {
     const t = await space();
     const h = t.bDocs.set('shared', 'name', '  padded  ');
     await t.flush();
@@ -114,7 +118,7 @@ describe('a space shared one way', () => {
       expect(c.get('shared')?.name).toBe('padded');
   });
 
-  it("the other server's own writes into the space are decided by the grantor too", async () => {
+  it("the other server's own writes into the space are decided by its home too", async () => {
     const t = await space();
     const h = t.s2Docs.set('shared', 'name', 'forbidden');
     await t.flush();
@@ -131,11 +135,13 @@ describe('a space shared one way', () => {
     expect(t.s1Docs.get('own')).toBeUndefined(); // never shared with S1
   });
 
-  it('the shared space is read-only while its grantor is offline', async () => {
+  it('the shared space is read-only while its home is offline', async () => {
     const t = await space();
     t.s1s2.disconnect();
     await t.flush();
     expect(t.bDocs.canWrite()).toBe(true); // B's own server is there
+    expect(t.bDocs.canWrite('shared')).toBe(true); // the next hop is up
+    expect(t.s2Docs.canWrite('shared')).toBe(false);
     const fromS2 = await t.s2Docs.set('shared', 'name', 'offline edit').ack;
     expect(fromS2).toMatchObject({
       status: 'rejected',

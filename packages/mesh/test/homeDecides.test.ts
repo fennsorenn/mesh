@@ -1,0 +1,562 @@
+/**
+ * The home decides (dev-notes/plans/mesh-home-tree.md, phase 3): who decides
+ * a committed write is the home of the document's tree (`deciderFor`), a
+ * batch is one set decided whole by that home, and `validate` reads the
+ * store as the set leaves it.
+ *
+ * Fixture: server A authors project P → scene S → node N and grants server B
+ * the scene (the collab shape). B mounts it by subscribing; T is B's tab, TA
+ * is A's. B has its own project PB → scene SB → node NB.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import type { ValidateContext, WriteOutcome } from '../src/collection.js';
+import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
+import { createMeshPeer, type MeshPeer } from '../src/peer.js';
+import type { MeshTransport } from '../src/transport.js';
+import type { MeshMessage } from '../src/wire.js';
+import { shareIdFor } from '../src/sync.js';
+import { SHARE_RTYPE } from '../src/share.js';
+import { atHome, home, RUCD } from './grantShapes.js';
+
+interface Doc {
+  id: string;
+  home?: string;
+  project?: string;
+  scene?: string;
+  parentId?: string;
+  name?: string;
+  [k: string]: unknown;
+}
+
+const TYPES = ['project', 'scene', 'node', 'vp', 'ro'];
+const projectParent = (d: Doc) => home(String(d.home));
+const sceneParent = (d: Doc) => ({ rtype: 'project', id: String(d.project) });
+const nodeParent = (d: Doc) =>
+  d.parentId
+    ? { rtype: 'node', id: d.parentId }
+    : { rtype: 'scene', id: String(d.scene) };
+/** Viewer presence: hangs off the home of the page that wrote it. */
+const vpParent = (d: Doc) => home(String(d.home));
+/** A runtime override: runtime channel (stamped, retained, no ack), parented
+ *  to the node it overrides. */
+const roParent = (d: Doc) => ({ rtype: 'node', id: String(d.node) });
+
+/** Records what arrives at the wrapped side. */
+function recording(t: MeshTransport, log: MeshMessage[]): MeshTransport {
+  return {
+    start: (h) =>
+      t.start({
+        ...h,
+        message: (peer, msg) => {
+          log.push(msg);
+          h.message(peer, msg);
+        },
+      }),
+    stop: () => t.stop(),
+  };
+}
+
+const writes = (log: MeshMessage[]) =>
+  log.filter((m) => m.t === 'op' || m.t === 'tx').map((m) => m.t);
+
+async function settle(
+  handles: { ack: Promise<WriteOutcome> }[],
+  flush: () => Promise<void>
+): Promise<WriteOutcome[]> {
+  const all = Promise.all(handles.map((h) => h.ack));
+  await flush();
+  return all;
+}
+
+interface Seen {
+  peer: string;
+  id: string;
+  decides: boolean;
+  parent?: unknown;
+  inScene: string[];
+  removedThere?: boolean;
+}
+
+async function collab() {
+  const pairs: LoopbackPair[] = [];
+  const link = (x: string, y: string) => {
+    const lb = createLoopbackPair(x, y);
+    pairs.push(lb);
+    return lb;
+  };
+  const ab = link('A', 'B');
+  const bt = link('B', 'B#t');
+  const ata = link('A', 'A#ta');
+  const atB: MeshMessage[] = [];
+  const commits: string[] = [];
+  const afterLog: string[] = [];
+  const seen: Seen[] = [];
+  const a = createMeshPeer({
+    identity: { peerId: 'A' },
+    transports: [ab.a, ata.a],
+    ackTimeoutMs: 500,
+    commitSet: (apply) => {
+      commits.push('begin');
+      try {
+        apply();
+        commits.push('commit');
+      } catch (e) {
+        commits.push('rollback');
+        throw e;
+      }
+    },
+  });
+  const b = createMeshPeer({
+    identity: { peerId: 'B' },
+    transports: [recording(ab.b, atB), recording(bt.a, atB)],
+    ackTimeoutMs: 500,
+  });
+  const t = createMeshPeer({
+    identity: { peerId: 'B#t' },
+    transports: [bt.b],
+    ackTimeoutMs: 500,
+  });
+  const ta = createMeshPeer({
+    identity: { peerId: 'A#ta' },
+    transports: [ata.b],
+    ackTimeoutMs: 500,
+  });
+  /** What a node's validate sees, on peer `p`. */
+  const watch =
+    (p: MeshPeer) =>
+    (doc: unknown, ctx: ValidateContext<Doc>): Doc => {
+      const d = doc as Doc;
+      seen.push({
+        peer: p.id,
+        id: d.id,
+        decides: ctx.decides,
+        parent: d.parentId ? ctx.store.get('node', d.parentId) : undefined,
+        inScene: d.scene ? ctx.store.descendants(d.scene, 'node').sort() : [],
+        removedThere: d.scene
+          ? ctx.store.get('node', 'N2') === undefined
+          : undefined,
+      });
+      if (ctx.decides && d.name === 'refused') throw new Error('refused');
+      ctx.afterCommit(() => afterLog.push(`${p.id}:${d.id}`));
+      return d;
+    };
+  const open = (p: MeshPeer) => ({
+    projects: p.collection<Doc>('project', { parent: projectParent }),
+    scenes: p.collection<Doc>('scene', { parent: sceneParent }),
+    nodes: p.collection<Doc>('node', {
+      parent: nodeParent,
+      validate: watch(p),
+    }),
+    vps: p.collection<Doc>('vp', { parent: vpParent }),
+    ros: p.collection<Doc>('ro', { parent: roParent, channels: ['runtime'] }),
+  });
+  const A = open(a);
+  const B = open(b);
+  const T = open(t);
+  const TA = open(ta);
+  // A's persistence: a node named 'boom' can't be stored.
+  A.nodes.onCommitted((c) => {
+    if (c.doc?.name === 'boom') throw new Error('boom');
+  });
+
+  A.projects.create({ id: 'P', home: 'A', name: 'P' });
+  A.scenes.create({ id: 'S', project: 'P', name: 'S' });
+  A.nodes.create({ id: 'N', scene: 'S', name: 'n' });
+  A.nodes.create({ id: 'N2', scene: 'S', name: 'n2' });
+  B.projects.create({ id: 'PB', home: 'B', name: 'PB' });
+  B.scenes.create({ id: 'SB', project: 'PB', name: 'SB' });
+  B.nodes.create({ id: 'NB', scene: 'SB', name: 'nb' });
+
+  a.grants.grant({
+    grantee: 'B',
+    root: { rtype: 'scene', id: 'S' },
+    types: ['scene', 'node', 'ro'],
+    rights: RUCD,
+  });
+  a.grants.grant(atHome('A', 'A', TYPES, RUCD)); // A's tabs
+  // B's tabs, B's share documents included.
+  b.grants.grant(atHome('B', 'B', [...TYPES, SHARE_RTYPE], RUCD));
+  const flush = async () => {
+    for (let i = 0; i < 12; i++) for (const p of pairs) await p.flush();
+  };
+  await flush();
+  void b.subscribe({
+    types: ['scene', 'node', 'ro'],
+    root: { rtype: 'scene', id: 'S' },
+  });
+  await flush();
+  void t.subscribe({ types: [...TYPES, SHARE_RTYPE] });
+  void ta.subscribe({ types: TYPES });
+  await flush();
+  T.vps.create({ id: 'vp:B#t', home: 'B#t', name: 'here' });
+  await flush();
+  for (const p of [a, b, t, ta]) p.clearUndoHistory();
+  atB.length = 0;
+  seen.length = 0;
+  afterLog.length = 0;
+  commits.length = 0;
+  return {
+    a,
+    b,
+    t,
+    ta,
+    A,
+    B,
+    T,
+    TA,
+    ab,
+    atB,
+    commits,
+    afterLog,
+    seen,
+    flush,
+  };
+}
+
+describe('homeOf', () => {
+  function solo() {
+    const p = createMeshPeer({ identity: { peerId: 'P' } });
+    const docs = p.collection<Doc>('doc', {
+      parent: (d) =>
+        d.parentId
+          ? { rtype: 'doc', id: d.parentId }
+          : d.home
+            ? home(d.home)
+            : null,
+    });
+    return { p, docs };
+  }
+
+  it('finds the home a chain ends at, held or not', () => {
+    const { p, docs } = solo();
+    const put = (d: Doc) => docs.put(d, { v: p.clock.tick() });
+    put({ id: 'top', home: 'P' });
+    put({ id: 'mid', parentId: 'top' });
+    put({ id: 'other', home: 'Q' }); // another peer's home
+    put({ id: 'under', parentId: 'other' });
+    expect(p.homeOf('home', 'P')).toBe('P');
+    expect(p.homeOf('doc', 'mid')).toBe('P');
+    expect(p.homeOf('doc', 'under')).toBe('Q');
+  });
+
+  it('is undefined for a dangling parent, a non-home root, an unknown doc and a cycle', () => {
+    const { p, docs } = solo();
+    docs.create({ id: 'cached', parentId: 'elsewhere' });
+    docs.create({ id: 'root' });
+    docs.create({ id: 'x', parentId: 'y' });
+    docs.create({ id: 'y', parentId: 'x' });
+    expect(p.homeOf('doc', 'cached')).toBeUndefined();
+    expect(p.homeOf('doc', 'root')).toBeUndefined();
+    expect(p.homeOf('doc', 'nope')).toBeUndefined();
+    expect(p.homeOf('doc', 'x')).toBeUndefined();
+  });
+});
+
+describe('deciderFor: the home of the tree', () => {
+  it('answers per peer as the plan says', async () => {
+    const x = await collab();
+    // A node in A's scene S.
+    expect(x.a.deciderFor(x.A.nodes, 'N')).toBe('self');
+    expect(x.ta.deciderFor(x.TA.nodes, 'N')).toBe('A');
+    // B and T hold S without its project: a cached subtree, placed under
+    // B's share document for it, whose home decides it.
+    const shareId = shareIdFor('A', 'S');
+    expect(x.b.parentIdOf('S')).toBe(shareId);
+    expect(x.t.parentIdOf('S')).toBe(shareId);
+    expect(x.b.homeOf('node', 'N')).toBe('A');
+    expect(x.b.deciderFor(x.B.nodes, 'N')).toBe('A');
+    expect(x.t.deciderFor(x.T.nodes, 'N')).toBe('A');
+    // The share document itself is B's.
+    const shares = x.b.collection(SHARE_RTYPE);
+    expect(x.b.deciderFor(shares, shareId)).toBe('self');
+    expect(x.t.deciderFor(x.t.collection(SHARE_RTYPE), shareId)).toBe('B');
+    // B's own documents.
+    expect(x.b.deciderFor(x.B.nodes, 'NB')).toBe('self');
+    expect(x.t.deciderFor(x.T.nodes, 'NB')).toBe('B');
+    // A tab's own home: the tab decides it.
+    expect(x.t.homeOf('vp', 'vp:B#t')).toBe('B#t');
+    expect(x.t.deciderFor(x.T.vps, 'vp:B#t')).toBe('self');
+    expect(x.b.deciderFor(x.B.vps, 'vp:B#t')).toBe('B#t');
+    // No id: a tab's server, a server itself.
+    expect(x.t.deciderFor(x.T.nodes)).toBe('B');
+    expect(x.b.deciderFor(x.B.nodes)).toBe('self');
+  });
+});
+
+describe('a write travels toward its home', () => {
+  it("a tab's write to another home goes through its server and is acked by the home", async () => {
+    const x = await collab();
+    const [out] = await settle(
+      [x.T.nodes.set('N', 'name', 'renamed')],
+      x.flush
+    );
+    expect(out.status).toBe('acked');
+    expect(x.A.nodes.get('N')?.name).toBe('renamed');
+    expect(x.TA.nodes.get('N')?.name).toBe('renamed');
+    expect(x.commits).toEqual(['begin', 'commit']);
+  });
+
+  it('with the home offline the server refuses, and nothing stays applied there', async () => {
+    const x = await collab();
+    x.ab.disconnect();
+    await x.flush();
+    expect(x.T.nodes.canWrite('N')).toBe(true); // its next hop is up
+    expect(x.B.nodes.canWrite('N')).toBe(false);
+    const [out] = await settle(
+      [x.T.nodes.set('N', 'name', 'offline')],
+      x.flush
+    );
+    expect(out).toMatchObject({
+      status: 'rejected',
+      reason: 'authority-offline',
+    });
+    expect(x.B.nodes.get('N')?.name).toBe('n');
+    expect(x.T.nodes.get('N')?.name).toBe('n');
+    // B's own write to it is refused where it is made.
+    const own = await x.B.nodes.set('N', 'name', 'offline').ack;
+    expect(own).toMatchObject({ reason: 'authority-offline' });
+  });
+});
+
+describe('a batch is one set, decided whole by its home', () => {
+  it('a set in one home goes as one tx and every write is acked', async () => {
+    const x = await collab();
+    const out = await settle(
+      x.t.batch(() => [
+        x.T.nodes.set('N', 'name', 'one'),
+        x.T.nodes.create({ id: 'N3', scene: 'S', name: 'three' }),
+      ]),
+      x.flush
+    );
+    expect(out.map((o) => o.status)).toEqual(['acked', 'acked']);
+    expect(writes(x.atB)[0]).toBe('tx');
+    expect(x.A.nodes.get('N3')?.name).toBe('three');
+    expect(x.commits).toEqual(['begin', 'commit']);
+  });
+
+  it('a set across two homes is refused when written; nothing applied, nothing sent', async () => {
+    const x = await collab();
+    const handles = x.t.batch(() => [
+      x.T.nodes.set('N', 'name', 'mine'),
+      x.T.nodes.set('NB', 'name', 'mine too'),
+      x.T.nodes.set('N2', 'name', 'and this'),
+    ]);
+    // Restored at once.
+    expect(x.T.nodes.get('N')?.name).toBe('n');
+    expect(x.T.nodes.get('NB')?.name).toBe('nb');
+    expect(x.T.nodes.get('N2')?.name).toBe('n2');
+    const out = await settle(handles, x.flush);
+    expect(out).toEqual([
+      { status: 'rejected', reason: 'cross-home', current: x.T.nodes.get('N') },
+      { status: 'rejected', reason: 'cross-home' },
+      { status: 'rejected', reason: 'cross-home' },
+    ]);
+    expect(writes(x.atB)).toEqual([]);
+    expect(x.B.nodes.get('N')?.name).toBe('n');
+    expect(x.t.canUndo()).toBe(false);
+  });
+
+  it("the home's tap failing on the 2nd op refuses the whole set and rolls it back", async () => {
+    const x = await collab();
+    const out = await settle(
+      x.t.batch(() => [
+        x.T.nodes.set('N', 'name', 'fine'),
+        x.T.nodes.create({ id: 'N4', scene: 'S', name: 'boom' }),
+      ]),
+      x.flush
+    );
+    expect(out.map((o) => o.status)).toEqual(['rejected', 'rejected']);
+    expect(
+      out.every((o) => o.status === 'rejected' && o.reason === 'boom')
+    ).toBe(true);
+    expect(x.commits).toEqual(['begin', 'rollback']);
+    for (const docs of [x.A.nodes, x.B.nodes, x.T.nodes, x.TA.nodes]) {
+      expect(docs.get('N')?.name).toBe('n');
+      expect(docs.get('N4')).toBeUndefined();
+    }
+    // Validate's afterCommit ran on the forwarder (its apply is its commit),
+    // never on the home that refused.
+    expect(x.afterLog.filter((e) => e.startsWith('A:'))).toEqual([]);
+  });
+
+  it('a local set this peer decides: a tap failing on the 2nd write refuses both', async () => {
+    const x = await collab();
+    const handles = x.a.batch(() => [
+      x.A.nodes.set('N', 'name', 'fine'),
+      x.A.nodes.set('N2', 'name', 'boom'),
+    ]);
+    const out = await Promise.all(handles.map((h) => h.ack));
+    expect(out.map((o) => o.status)).toEqual(['rejected', 'rejected']);
+    expect(x.A.nodes.get('N')?.name).toBe('n');
+    expect(x.A.nodes.get('N2')?.name).toBe('n2');
+    expect(x.commits).toEqual(['begin', 'rollback']);
+    await x.flush();
+    expect(x.B.nodes.get('N')?.name).toBe('n'); // nothing went out
+    expect(x.a.canUndo()).toBe(false);
+  });
+});
+
+describe('validate in a set: store, decides, afterCommit', () => {
+  it("sees the set's earlier create, provisional places included", async () => {
+    const x = await collab();
+    await settle(
+      x.t.batch(() => [
+        x.T.nodes.create({ id: 'N5', scene: 'S', name: 'five' }),
+        x.T.nodes.create({ id: 'N6', scene: 'S', parentId: 'N5', name: 'six' }),
+      ]),
+      x.flush
+    );
+    const atA = x.seen.filter((s) => s.peer === 'A' && s.id === 'N6');
+    expect(atA).toHaveLength(1);
+    expect(atA[0].parent).toMatchObject({ id: 'N5', name: 'five' });
+    expect(atA[0].inScene).toEqual(['N', 'N2', 'N5', 'N6']);
+    expect(atA[0].decides).toBe(true);
+    // The forwarder and the writer check too, but don't decide.
+    expect(x.seen.find((s) => s.peer === 'B' && s.id === 'N6')?.decides).toBe(
+      false
+    );
+    expect(x.seen.find((s) => s.peer === 'B#t' && s.id === 'N6')?.decides).toBe(
+      false
+    );
+    expect(x.afterLog).toContain('A:N5');
+    expect(x.afterLog).toContain('A:N6');
+  });
+
+  it("doesn't see the set's earlier remove; a refused set runs no afterCommit", async () => {
+    const x = await collab();
+    await settle(
+      x.t.batch(() => [
+        x.T.nodes.remove('N2'),
+        x.T.nodes.create({ id: 'N7', scene: 'S', name: 'seven' }),
+      ]),
+      x.flush
+    );
+    const atA = x.seen.find((s) => s.peer === 'A' && s.id === 'N7');
+    expect(atA?.removedThere).toBe(true);
+    expect(atA?.inScene).toEqual(['N', 'N7']);
+    expect(x.A.nodes.get('N2')).toBeUndefined();
+
+    x.afterLog.length = 0;
+    const out = await settle(
+      [x.T.nodes.create({ id: 'N8', scene: 'S', name: 'refused' })],
+      x.flush
+    );
+    expect(out[0]).toMatchObject({ status: 'rejected', reason: 'refused' });
+    expect(x.afterLog.filter((e) => e.startsWith('A:'))).toEqual([]);
+    expect(x.A.nodes.get('N8')).toBeUndefined();
+  });
+});
+
+describe('runtime writes beside a set', () => {
+  it('a refused set does not take back the runtime writes issued in it', async () => {
+    const x = await collab();
+    const handles = x.t.batch(() => [
+      x.T.ros.create({ id: 'R1', node: 'N', name: 'override' }),
+      x.T.nodes.set('N', 'name', 'mine'),
+      x.T.nodes.set('NB', 'name', 'mine too'), // a second home: cross-home
+    ]);
+    const out = await settle(handles, x.flush);
+    expect(out.map((o) => o.status)).toEqual([
+      'unguarded',
+      'rejected',
+      'rejected',
+    ]);
+    // The committed writes went nowhere; the runtime write went out.
+    expect(x.B.nodes.get('N')?.name).toBe('n');
+    expect(x.T.ros.get('R1')?.name).toBe('override');
+    expect(x.B.ros.get('R1')?.name).toBe('override');
+    expect(x.A.ros.get('R1')?.name).toBe('override');
+  });
+
+  it('a runtime write in a set its server decides still goes on toward its own home', async () => {
+    const x = await collab();
+    const out = await settle(
+      x.t.batch(() => [
+        x.T.nodes.set('NB', 'name', 'mine'), // B decides the set
+        x.T.ros.create({ id: 'R2', node: 'N', name: 'override' }), // on A's node
+      ]),
+      x.flush
+    );
+    expect(out.map((o) => o.status)).toEqual(['acked', 'unguarded']);
+    expect(writes(x.atB)[0]).toBe('tx');
+    expect(x.B.nodes.get('NB')?.name).toBe('mine');
+    expect(x.B.ros.get('R2')?.name).toBe('override');
+    expect(x.A.ros.get('R2')?.name).toBe('override');
+    expect(x.TA.ros.get('R2')?.name).toBe('override');
+  });
+});
+
+describe('a subtree cached under grants from two issuers', () => {
+  /** A and C both grant B scene S (inferred rule, open question Q4): B
+   *  holds a share document for each; the one held first places S, so its
+   *  home decides it, and the overlap is logged once. */
+  it('two share documents; the first one held places the root; warned once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const pairs: LoopbackPair[] = [];
+    const link = (x: string, y: string) => {
+      const lb = createLoopbackPair(x, y);
+      pairs.push(lb);
+      return lb;
+    };
+    const ab = link('A', 'B');
+    const cb = link('C', 'B');
+    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [ab.a] });
+    const c = createMeshPeer({ identity: { peerId: 'C' }, transports: [cb.a] });
+    const b = createMeshPeer({
+      identity: { peerId: 'B' },
+      transports: [ab.b, cb.b],
+    });
+    const flush = async () => {
+      for (let i = 0; i < 12; i++) for (const p of pairs) await p.flush();
+    };
+    const open = (p: MeshPeer) => ({
+      scenes: p.collection<Doc>('scene', { parent: sceneParent }),
+      nodes: p.collection<Doc>('node', { parent: nodeParent }),
+    });
+    const A = open(a);
+    const C = open(c);
+    const B = open(b);
+    for (const X of [A, C]) {
+      X.scenes.create({ id: 'S', project: 'P', name: 'S' });
+      X.nodes.create({ id: 'N', scene: 'S', name: 'n' });
+    }
+    const scene = (grantee: string) => ({
+      grantee,
+      root: { rtype: 'scene', id: 'S' },
+      types: ['scene', 'node'],
+      rights: RUCD,
+    });
+    a.grants.grant(scene('B'));
+    await flush();
+    c.grants.grant(scene('B'));
+    await flush();
+    void b.subscribe({
+      types: ['scene', 'node'],
+      root: { rtype: 'scene', id: 'S' },
+    });
+    await flush();
+    expect(B.nodes.get('N')).toBeTruthy();
+
+    try {
+      const shares = b.collection(SHARE_RTYPE);
+      expect(shares.get(shareIdFor('A', 'S'))).toBeTruthy();
+      expect(shares.get(shareIdFor('C', 'S'))).toBeTruthy();
+      expect(b.parentIdOf('S')).toBe(shareIdFor('A', 'S'));
+      expect(b.deciderFor(B.nodes, 'N')).toBe('A');
+      expect(b.deciderFor(B.nodes, 'N')).toBe('A');
+      const overlaps = warn.mock.calls.filter((args) =>
+        String(args[0]).includes('scene:S')
+      );
+      expect(overlaps).toHaveLength(1);
+      expect(String(overlaps[0][0])).toMatch(/shared by A and C; A decides/);
+      // A withdraws: C's share places S now.
+      a.grants.revoke(a.grants.list()[0].id);
+      await flush();
+      expect(shares.get(shareIdFor('A', 'S'))).toBeUndefined();
+      expect(b.parentIdOf('S')).toBe(shareIdFor('C', 'S'));
+      expect(b.deciderFor(B.nodes, 'N')).toBe('C');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

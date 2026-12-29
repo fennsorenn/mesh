@@ -24,8 +24,7 @@
  * before/after/between existing ones. ~No dependency — this is the whole thing.~
  */
 
-const DIGITS =
-  '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const DIGITS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const BASE = DIGITS.length; // 62
 const di = (c: string): number => DIGITS.indexOf(c);
 
@@ -85,5 +84,27 @@ export function keysBetween(
   // bisect recursively so all n keys are distinct and ordered
   const mid = keyBetween(a, b);
   const left = Math.floor((n - 1) / 2);
-  return [...keysBetween(a, mid, left), mid, ...keysBetween(mid, b, n - 1 - left)];
+  return [
+    ...keysBetween(a, mid, left),
+    mid,
+    ...keysBetween(mid, b, n - 1 - left),
+  ];
+}
+
+/** Byte-order comparison of two order keys — the ONLY correct way to sort them.
+ *  `String.prototype.localeCompare` folds case (`'V'` sorts after `'k'`), which
+ *  disagrees with the alphabet above and with SQLite `BINARY`: siblings paint in
+ *  the wrong order, "the last key" is not the largest, and `keyBetween` throws on
+ *  neighbours it sees as disordered. */
+export function compareOrderKey(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Sibling order: `(orderKey, id)` ascending, both in byte order — the same
+ *  total order on every peer and in SQLite (`ORDER BY order_key, id`). */
+export function compareByOrder(
+  a: { orderKey: string; id: string },
+  b: { orderKey: string; id: string }
+): number {
+  return compareOrderKey(a.orderKey, b.orderKey) || compareOrderKey(a.id, b.id);
 }

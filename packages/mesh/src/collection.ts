@@ -9,15 +9,9 @@
  * Documents must carry a string `id` field — it is the replica key.
  */
 import type { HLC } from './sync.js';
-import {
-  revKey,
-  type HistoryConfig,
-  type HistoryListOptions,
-  type Revision,
-} from './history.js';
 import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
-import { Replica, type AppliedChange, type ApplyMeta, type DocState } from './replica.js';
+import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
 import type { DocOp } from './wire.js';
 
 export type WriteOutcome =
@@ -60,21 +54,55 @@ export interface ValidateContext<T> {
   /** The participant the write originated on (this peer's own id for local
    *  writes). */
   origin: string;
-  /** The committed document before this write, if this peer held one. */
+  /** The committed document before this write, if this peer held one (inside
+   *  a set: as the set's earlier ops leave it). */
   prev: T | undefined;
+  /** Does this peer decide the write (it is, or stands for, the home of the
+   *  document's tree; see `MeshPeer.deciderFor`)? Checks that only the home
+   *  makes test it; corrections every peer applies (e.g. localizing a path)
+   *  don't. */
+  decides: boolean;
+  /** The store as this write finds it: the committed replica plus, inside a
+   *  set, what the set's earlier ops leave behind. A check that looks up
+   *  another document (say, the node a behavior belongs to) reads it here. */
+  store: StoreView;
+  /** Run `fn` after this write commits on this peer (for a set: once all of
+   *  it is in); dropped if it is refused. Validate only checks and corrects:
+   *  its side effects go here. */
+  afterCommit(fn: () => void): void;
+}
+
+/** A read-only view of the committed documents (see
+ *  {@link ValidateContext.store} and `MeshPeer.store`). Previews are left
+ *  out. */
+export interface StoreView {
+  /** The committed document, or undefined if absent or removed. */
+  get<D = Record<string, unknown>>(rtype: string, id: string): D | undefined;
+  /** Ids of the documents below `rootId` in the containment tree (the root
+   *  excluded), of `rtype` when given. Inside a set: its creates included,
+   *  its removes left out. */
+  descendants(rootId: string, rtype?: string): string[];
 }
 
 /** What every peer knows about a document type: declared once, shared by all
  *  peers that open the collection (see {@link MeshPeerConfig.models}). */
 export interface ModelDecl<T extends object = Record<string, unknown>> {
-  /** Containment feed for tree reads + descendant-scoped grants. */
+  /** Containment feed for tree reads + descendant-scoped grants: the
+   *  document this one sits in. The mesh reads the parent's `id` for
+   *  containment (the index is keyed by id across every type) and its
+   *  `rtype` to recognise a home: who decides a write is the home of the
+   *  document's tree (`MeshPeer.deciderFor`).
+   *  `null` makes the document a root of its own. The built-in `home` type
+   *  (home.ts) is the root of each peer's tree: an app hangs its root-level
+   *  types, and child types of a home, off it with
+   *  `{ rtype: 'home', id: <peer id> }`. */
   parent?: (doc: T) => { rtype: string; id: string } | null;
   /** Checks — and may correct — the document a committed write would leave
    *  behind. It always receives the whole composed document, whatever shape
    *  the write had (create, whole document, or one path), on every peer: for
    *  local writes, incoming ops and snapshots alike. Throw to reject. Returning
-   *  a different document is a correction; on the collection's authority it is
-   *  issued to the author and every subscriber as the canonical value.
+   *  a different document is a correction; on the peer that decides the write
+   *  it is issued to the author and every subscriber as the canonical value.
    *  Previews are not checked. */
   validate?: (doc: unknown, ctx: ValidateContext<T>) => T;
   /** Allowed channels (default ['committed', 'preview']). At most one may be
@@ -85,30 +113,16 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
    *  (using the measured offset to the peer that sent it), so every peer reads
    *  them against its own `Date.now()`. */
   clockFields?: string[];
+  /** This document mounts a subtree of another home: `home` is that home,
+   *  `root` the subtree's root. While at least one document of this peer's
+   *  own home mounts it, the mesh keeps the matching share (see share.ts)
+   *  subscribed; with none left, the subscription ends and its cache goes. */
+  mountOf?: (
+    doc: T
+  ) => { home: string; root: { rtype: string; id: string } } | null;
 }
 
-export interface CollectionConfig<T extends object> extends ModelDecl<T> {
-  /** Who decides (acks) writes to this collection, when it isn't what the
-   *  mesh derives: a participant's own server, or whoever granted this peer
-   *  a write on the document, or this peer. */
-  authority?: 'self' | string;
-  /** Record a revision per committed change on THIS peer (normally the one
-   *  that persists the collection). Committed-channel collections only. See
-   *  `HistoryConfig` and dev-notes/plans/versioning.md. */
-  history?: HistoryConfig<T>;
-}
-
-/** `collection.history` — present when the collection records history. */
-export interface CollectionHistory<T> {
-  /** Revisions of `id`, newest first. */
-  list(id: string, opts?: HistoryListOptions): Promise<Revision<T>[]>;
-  get(id: string, rev: string): Promise<Revision<T> | undefined>;
-  /** Write revision `rev` back as an ordinary committed write (the whole
-   *  document, or a remove for a remove revision): validated, acked,
-   *  persisted, fanned out, undoable — and recorded as a new revision.
-   *  Rejects when the revision does not exist. */
-  restore(id: string, rev: string, opts?: WriteOpts): Promise<WriteHandle>;
-}
+export type CollectionConfig<T extends object> = ModelDecl<T>;
 
 export type Selector = string | { subtree: string } | '**';
 
@@ -130,8 +144,6 @@ export interface LocalWrite {
   mid?: string;
   /** reply to request `re` (Collection.reply). */
   re?: string;
-  /** bulk: prefer a truly direct link (see Collection.request). */
-  prefer?: 'direct';
 }
 
 /** The slice of the peer a collection needs (implemented by MeshPeer). */
@@ -140,25 +152,51 @@ export interface PeerCore {
   readonly clock: HlcClock;
   readonly channels: ChannelRegistry;
   localWrite<T extends object>(col: Collection<T>, w: LocalWrite): WriteHandle;
-  removeTree(rootId: string): WriteHandle[];
+  removeTree(rootId: string, opts?: { undo?: boolean }): WriteHandle[];
   request<T extends object>(
     col: Collection<T>,
     w: LocalWrite,
     timeoutMs: number
   ): Promise<RequestOutcome>;
   connected(peerId: string): boolean;
-  authorityFor(col: Collection<any>, id?: string): string;
+  /** Who decides a committed write to (col, id): 'self' or a peer address. */
+  deciderFor(col: Collection<any>, id?: string): string;
+  /** Can a write to `decider` leave this peer right now (it is 'self', or
+   *  there is a link toward it)? */
+  reachable(decider: string): boolean;
   childrenIds(id: string, rtype: string): string[];
   subtreeIds(rootId: string): string[];
   parentIdOf(id: string): string | null;
   isDescendant(childId: string, ancestorId: string): boolean;
-  /** `v`, raised to the mount stamp when this doc sits in a mounted scope. */
-  effectiveStamp(id: string, v: HLC, parentHint?: string | null): HLC;
-  indexUpsert(rtype: string, id: string, parentId: string | null): void;
-  indexRemove(id: string): void;
+  /** Is this peer the home of document (rtype, id) — its tree ends at this
+   *  peer's home, or at no home this peer can find? */
+  isOwnHome(rtype: string, id: string): boolean;
+  /** A stamped change to (rtype, id) was applied here (see
+   *  `MeshPeer` OutSub.touched). */
+  noteTouched(rtype: string, id: string): void;
+  indexUpsert(
+    rtype: string,
+    id: string,
+    parent: { rtype: string; id: string } | null
+  ): void;
+  placeByParent(
+    rtype: string,
+    id: string,
+    parent: { rtype: string; id: string }
+  ): boolean;
+  /** Take `id` out of the containment index — with `rtype`, only if the
+   *  entry is of that type (an id another type's document holds stays). */
+  indexRemove(id: string, rtype?: string): void;
   /** A document was removed; `chain` is its id + ancestors as they were, so a
    *  tombstone can still be scope-checked once its containment entry is gone. */
   noteRemoved(id: string, chain: string[]): void;
+  removedChainOf(id: string): readonly string[];
+  /** Document (rtype, id) of a collection with `mountOf` now holds `doc`
+   *  (undefined: removed or forgotten). */
+  noteMount(rtype: string, id: string, doc: unknown): void;
+  /** Run an observer notification now, or — while a tx is being applied —
+   *  once the whole tx is in, so observers never see half of it. */
+  notifyLater(fn: () => void): void;
 }
 
 interface Observer<T> {
@@ -176,9 +214,6 @@ export class Collection<T extends object> {
   private readonly observers: Observer<T>[] = [];
   private readonly taps: ((change: AppliedChange<T>) => void)[] = [];
 
-  /** Revision history, when configured (`CollectionConfig.history`). */
-  readonly history: CollectionHistory<T> | undefined;
-
   constructor(
     private readonly peer: PeerCore,
     readonly rtype: string,
@@ -186,16 +221,6 @@ export class Collection<T extends object> {
   ) {
     this.allowedChannels = cfg.channels ?? ['committed', 'preview'];
     this.retainedChannel = peer.channels.retainedOf(this.allowedChannels);
-    if (cfg.history) {
-      const ch = this.retainedChannel
-        ? peer.channels.get(this.retainedChannel)
-        : undefined;
-      if (ch?.ack !== 'authority')
-        throw new Error(
-          `${rtype}: history needs a committed (retained, authority-acked) channel`
-        );
-      this.history = this.historyApi(cfg.history);
-    }
   }
 
   // --- reads -----------------------------------------------------------------
@@ -265,30 +290,23 @@ export class Collection<T extends object> {
   /** Remove `id` and everything under it in the cross-type containment tree
    *  (child docs and the documents hanging off them), children first, as one
    *  undo action. See {@link MeshPeer.removeTree}. */
-  removeTree(id: string): WriteHandle[] {
-    return this.peer.removeTree(id);
+  removeTree(id: string, opts?: { undo?: boolean }): WriteHandle[] {
+    return this.peer.removeTree(id, opts);
   }
 
   /** Send `data` to one participant on an unstamped channel (default
    *  `control`) and await its answer. The receiver sees the op with
-   *  `change.request` set and answers with {@link reply}. `prefer: 'direct'`
-   *  marks bulk traffic (request and reply): it takes any direct link that
-   *  isn't relayed through TURN, even one slower than the server relay. */
+   *  `change.request` set and answers with {@link reply}. */
   request(
     id: string,
     data: unknown,
-    opts: {
-      to: string;
-      channel?: string;
-      timeoutMs?: number;
-      prefer?: 'direct';
-    }
+    opts: { to: string; channel?: string; timeoutMs?: number }
   ): Promise<RequestOutcome> {
     const channel = opts.channel ?? 'control';
     this.requireUnstamped(channel, 'request');
     return this.peer.request(
       this,
-      { op: 'upsert', id, data, channel, to: opts.to, prefer: opts.prefer },
+      { op: 'upsert', id, data, channel, to: opts.to },
       opts.timeoutMs ?? 5000
     );
   }
@@ -304,7 +322,6 @@ export class Collection<T extends object> {
       channel: change.channel,
       to: change.request.from,
       re: change.request.mid,
-      prefer: change.request.prefer,
     });
   }
 
@@ -318,15 +335,20 @@ export class Collection<T extends object> {
     });
   }
 
-  /** Hydrate one doc with its restored stamp (durable peers, boot). */
-  put(doc: T, opts: { v: HLC }): void {
+  /** Hydrate one doc with its restored stamp (durable peers, boot).
+   *  `paths`: the per-field stamps it had (`Replica.pathStampsOf`), for a
+   *  host that stored them (a persisted cache); without them every field
+   *  carries the root stamp. */
+  put(doc: T, opts: { v: HLC; paths?: Record<string, HLC> }): void {
+    const id = this.idOf(doc);
     this.peer.localWrite(this, {
       op: 'upsert',
-      id: this.idOf(doc),
+      id,
       data: doc,
       channel: this.requireRetained('put'),
       hydrateV: opts.v,
     });
+    if (opts.paths) this.replica.restorePathStamps(id, opts.v, opts.paths);
   }
 
   /** Hydrate one tombstone with its restored stamp. `ancestors` (nearest
@@ -342,45 +364,12 @@ export class Collection<T extends object> {
     if (ancestors?.length) this.peer.noteRemoved(id, [id, ...ancestors]);
   }
 
-  /** Forget a deletion marker (LOCAL only — nothing fans out). The epoch-reset
-   *  counterpart of putTombstone: a deletion that must no longer compete in
-   *  LWW (e.g. the receiver's pre-re-mount deletions of a collab scene) is
-   *  dropped so subsequent puts/snapshots apply. Returns whether one existed. */
+  /** Forget a deletion marker (LOCAL only — nothing fans out, no tap runs).
+   *  The counterpart of putTombstone, for a host that drops a stored
+   *  tombstone itself (e.g. on a `tombstoneCleared` change). Returns whether
+   *  one existed. */
   clearTombstone(id: string): boolean {
     return this.replica.clearTombstone(id);
-  }
-
-  /** @internal Roll `id` back to a captured state (a refused or timed-out
-   *  optimistic write) — replica AND containment index, so a reverted reparent
-   *  doesn't leave the document filed under the parent it never got — and
-   *  tell observers. */
-  restore(id: string, state: DocState<T>, meta: ApplyMeta): AppliedChange<T> {
-    const restored = this.replica.restoreState(id, state, meta);
-    const doc = this.replica.raw(id);
-    if (doc === undefined) this.peer.indexRemove(id);
-    else this.peer.indexUpsert(this.rtype, id, this.cfg.parent?.(doc)?.id ?? null);
-    this.notify(restored);
-    return restored;
-  }
-
-  /** @internal This peer may no longer read `id`: drop it from the replica and
-   *  the index (no tombstone) and tell observers, as a `remove` marked
-   *  `retracted`. Not a deletion: nothing is persisted or fanned out. */
-  retract(id: string, meta: ApplyMeta): void {
-    if (!this.replica.has(id)) return;
-    const chain = this.ancestorChain(id);
-    this.replica.forget(id);
-    this.peer.indexRemove(id);
-    this.notify(
-      { op: 'remove', id, origin: meta.origin, channel: meta.channel, retracted: true },
-      chain
-    );
-  }
-
-  /** @internal Drop `id` from this replica silently (residency eviction):
-   *  no observers, no taps, no fan-out. The peer cleans up its index. */
-  forget(id: string): void {
-    this.replica.forget(id);
   }
 
   // --- observation -------------------------------------------------------------
@@ -396,9 +385,20 @@ export class Collection<T extends object> {
 
   /** Retained-channel applies that represent NEW committed state — the
    *  persistence tap. Skips hydration puts (data came FROM the store) and
-   *  local reverts. Runs for local AND remote origins: on the authority a
-   *  local (e.g. REST-initiated) write must persist exactly like a remote one.
-   *  A throw here nacks the guarded write that caused it. */
+   *  local reverts. Runs for local AND remote origins: on the peer that
+   *  decides a write, a local (e.g. REST-initiated) write persists exactly
+   *  like a remote one. There, a throw refuses the whole set the write
+   *  belongs to (MeshPeerConfig.commitSet rolls the host's store back); on
+   *  any other peer it is logged.
+   *
+   *  Besides writes, a tap sees what this peer stops holding:
+   *  - `op: 'remove', dropped: true` — a document forgotten locally (no
+   *    stamp, no tombstone; see `AppliedChange.dropped`), children before
+   *    their parents. Delete the stored copy and store no tombstone.
+   *  - `op: 'remove', tombstoneCleared: true` — only a tombstone was
+   *    forgotten (no document was held). Delete the stored tombstone.
+   *  - `op: 'remove', cached: true` — a real removal of a document of
+   *    another home: store no tombstone for it. */
   onCommitted(cb: (change: AppliedChange<T>) => void): () => void {
     this.taps.push(cb);
     return () => {
@@ -407,11 +407,10 @@ export class Collection<T extends object> {
     };
   }
 
-  /** Can a committed write be decided right now: is its authority this
-   *  peer, or linked? */
+  /** Can a committed write be decided right now: does this peer decide it,
+   *  or is there a link toward the peer that does? */
   canWrite(id?: string): boolean {
-    const a = this.peer.authorityFor(this, id);
-    return a === 'self' || this.peer.connected(a);
+    return this.peer.reachable(this.peer.deciderFor(this, id));
   }
 
   // --- internal (peer-facing) ---------------------------------------------------
@@ -427,6 +426,16 @@ export class Collection<T extends object> {
     meta: ApplyMeta
   ): AppliedChange<T> | null {
     if (v === undefined) {
+      // An unstored document (a command, a stream frame) is placed by the
+      // parent it carries, so subtree subscriptions and grants match it —
+      // unless another type's document holds the id (see placeByParent). A
+      // preview over a stored document keeps the stored document's place. In
+      // a collection with no retained channel the peer takes the entry out
+      // again once the op has been routed.
+      if (!path && data && !this.replica.has(id)) {
+        const parent = this.cfg.parent?.(data as T);
+        if (parent) this.peer.placeByParent(this.rtype, id, parent);
+      }
       const change = this.replica.ephemeral(id, path ?? '', data, meta);
       // A collection with no retained channel carries commands or stream
       // frames: delivered to observers, never kept. An overlay only means
@@ -435,30 +444,18 @@ export class Collection<T extends object> {
       this.notify(change);
       return change;
     }
-    // A mount is not a reconnect: inside a mounted scope a document reconciles
-    // against max(its own stamp, the mount stamp), so this peer's older
-    // tombstones cannot out-stamp the tree it just deliberately mounted. Local
-    // metadata only — what we relay onward still carries the origin's stamp.
-    // See MeshPeer.mount.
-    v = this.peer.effectiveStamp(
-      id,
-      v,
-      // The parent the incoming doc declares: the index cannot place a document
-      // whose subtree this peer deleted, and that is the case the mount exists
-      // for.
-      op === 'upsert' && data
-        ? (this.cfg.parent?.(data as T)?.id ?? null)
-        : null
-    );
     let change: AppliedChange<T> | null;
     let preChain: string[] | undefined;
     if (op === 'remove') {
       preChain = this.ancestorChain(id);
+      // Whose it is, asked while its place is still known.
+      const cached = !this.peer.isOwnHome(this.rtype, id);
       change = this.replica.remove(id, v, meta);
       if (change) {
         change.ancestors = preChain.slice(1);
+        if (cached) change.cached = true;
         this.peer.noteRemoved(id, preChain);
-        this.peer.indexRemove(id);
+        this.peer.indexRemove(id, this.rtype);
       }
     } else if (op === 'upsert') {
       change = this.replica.upsert(id, data as T, v, meta);
@@ -472,14 +469,55 @@ export class Collection<T extends object> {
     if (op !== 'remove') {
       const doc = this.replica.raw(id);
       if (doc !== undefined)
-        this.peer.indexUpsert(
-          this.rtype,
-          id,
-          this.cfg.parent?.(doc)?.id ?? null
-        );
+        this.peer.indexUpsert(this.rtype, id, this.cfg.parent?.(doc) ?? null);
     }
-    this.notify(change, preChain);
+    if (this.cfg.mountOf)
+      this.peer.noteMount(this.rtype, id, this.replica.raw(id));
+    this.peer.noteTouched(this.rtype, id);
+    const applied = change;
+    this.peer.notifyLater(() => this.notify(applied, preChain));
     return change;
+  }
+
+  /** @internal Forget `id` locally, without a tombstone (see
+   *  `Replica.forget`): the document (if held) and its tombstone go.
+   *  Observers see a `remove` with `dropped: true`; the persistence taps see
+   *  it too, or a `tombstoneCleared` change when only a tombstone was here.
+   *  A tap that throws is logged. The peer relays nothing from here. */
+  forgetLocal(id: string, meta: ApplyMeta): AppliedChange<T> | null {
+    const preChain = this.ancestorChain(id);
+    const hadTomb = this.replica.isTombstoned(id);
+    // Marked while its place is still known.
+    if (hadTomb || this.replica.has(id)) this.peer.noteTouched(this.rtype, id);
+    const change = this.replica.forget(id, meta);
+    if (!change) {
+      if (hadTomb)
+        this.safeTaps({
+          op: 'remove',
+          id,
+          origin: meta.origin,
+          channel: meta.channel,
+          tombstoneCleared: true,
+        });
+      return null;
+    }
+    change.ancestors = preChain.slice(1);
+    this.peer.indexRemove(id, this.rtype);
+    if (this.cfg.mountOf) this.peer.noteMount(this.rtype, id, undefined);
+    this.peer.notifyLater(() => this.notify(change, preChain));
+    this.safeTaps(change);
+    return change;
+  }
+
+  private safeTaps(change: AppliedChange<T>): void {
+    try {
+      this.runTaps(change);
+    } catch (e) {
+      console.error(
+        `[mesh] tap failed forgetting ${this.rtype}:${change.id}:`,
+        e
+      );
+    }
   }
 
   /** @internal Run persistence taps; a throw propagates to the caller (the
@@ -493,59 +531,18 @@ export class Collection<T extends object> {
     )
       return;
     for (const tap of this.taps) tap(change);
-    // After persistence succeeded: a throwing tap rolls the write back, and a
-    // revision of a write that never happened must not exist.
-    this.recordHistory(change);
-  }
-
-  private recordHistory(change: AppliedChange<T>): void {
-    const h = this.cfg.history;
-    if (!h || !change.v || change.op === 'ephemeral') return;
-    try {
-      if (h.record && !h.record(change)) return;
-      const rev: Revision<T> = {
-        rtype: this.rtype,
-        id: change.id,
-        rev: revKey(change.v),
-        v: change.v,
-        op: change.op,
-        ...(change.op === 'patch' && change.path ? { path: change.path } : {}),
-        ...(change.op === 'remove' ? {} : { doc: this.replica.raw(change.id) }),
-        origin: change.origin,
-        at: (h.now ?? Date.now)(),
-      };
-      const prune = (): void | Promise<void> =>
-        h.retention ? h.store.prune?.(this.rtype, change.id, h.retention) : undefined;
-      const appended = h.store.append(rev as Revision);
-      const done = appended instanceof Promise ? appended.then(prune) : prune();
-      if (done instanceof Promise) done.catch((e) => historyFailed(this.rtype, e));
-    } catch (e) {
-      // History is derived; it never rejects the write it describes.
-      historyFailed(this.rtype, e);
-    }
-  }
-
-  private historyApi(h: HistoryConfig<T>): CollectionHistory<T> {
-    return {
-      list: async (id, opts) =>
-        (await h.store.list(this.rtype, id, opts)) as Revision<T>[],
-      get: async (id, rev) =>
-        (await h.store.get(this.rtype, id, rev)) as Revision<T> | undefined,
-      restore: async (id, rev, opts) => {
-        const r = await h.store.get(this.rtype, id, rev);
-        if (!r) throw new Error(`${this.rtype}:${id}: no revision '${rev}'`);
-        return r.op === 'remove' || r.doc === undefined
-          ? this.remove(id, opts)
-          : this.set(id, '', r.doc, opts);
-      },
-    };
   }
 
   /** @internal Validate the composed document a write would leave behind;
    *  returns it, possibly corrected. Throws to reject. */
-  validateDoc(doc: unknown, origin: string, id: string): T {
+  validateDoc(
+    doc: unknown,
+    origin: string,
+    prev: T | undefined,
+    extras: Pick<ValidateContext<T>, 'decides' | 'store' | 'afterCommit'>
+  ): T {
     return this.cfg.validate
-      ? this.cfg.validate(doc, { origin, prev: this.replica.raw(id) })
+      ? this.cfg.validate(doc, { origin, prev, ...extras })
       : (doc as T);
   }
 
@@ -574,7 +571,20 @@ export class Collection<T extends object> {
     while (cur && !seen.has(cur)) {
       chain.push(cur);
       seen.add(cur);
-      cur = this.peer.parentIdOf(cur);
+      const up = this.peer.parentIdOf(cur);
+      if (up !== null) {
+        cur = up;
+        continue;
+      }
+      // An ancestor removed a moment ago (a removal that sweeps its
+      // dependents after the root: the persistence tap's `removeTree`) has
+      // left the index; its recorded chain carries the rest of the way up.
+      for (const a of this.peer.removedChainOf(cur).slice(1)) {
+        if (seen.has(a)) break;
+        chain.push(a);
+        seen.add(a);
+      }
+      break;
     }
     return chain;
   }
@@ -613,8 +623,4 @@ export class Collection<T extends object> {
       throw new Error(`${this.rtype}: ${what} requires a retained channel`);
     return this.retainedChannel;
   }
-}
-
-function historyFailed(rtype: string, e: unknown): void {
-  console.error(`[mesh] history record failed for ${rtype}:`, e);
 }

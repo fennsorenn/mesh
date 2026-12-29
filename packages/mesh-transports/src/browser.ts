@@ -2,8 +2,7 @@
  * The transports a browser tab needs, in one call: its server socket, plus
  * WebRTC for direct links (principle 8) wherever the platform has it, fed with
  * the ICE servers the server hands out in its welcome (`iceServers`). Whether a
- * direct link ever forms is still the mesh's call (rosters, sibling cost
- * gate); with this helper a minimal client takes part without extra wiring.
+ * direct link ever forms is still the mesh's call (rosters); with this helper a minimal client takes part without extra wiring.
  */
 import type { MeshTransport } from '@fennsorenn/mesh';
 import {

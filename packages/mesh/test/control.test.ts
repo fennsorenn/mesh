@@ -11,6 +11,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
+import { home, homeParent } from './grantShapes.js';
 
 interface Cmd {
   id: string;
@@ -39,14 +40,15 @@ function star(
   opts: { tabRights?: Record<string, boolean>; double?: string } = {}
 ) {
   const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [] });
-  const sCol = s.collection<Cmd>('cmd', { channels: ['control'] });
+  const sCol = s.collection<Cmd>('cmd', {
+    channels: ['control'],
+    parent: homeParent('S'),
+  });
   // A grant to S's own id covers its tabs.
   s.grants.grant({
     grantee: 'S',
-    entityRtype: 'cmd',
-    entityId: '*',
-    includeDescendants: false,
-    pathPrefix: '',
+    root: home('S'),
+    types: ['cmd'],
     rights: opts.tabRights ?? { read: true, update: true, create: true },
   });
   const flushes: (() => Promise<void>)[] = [];
@@ -61,7 +63,7 @@ function star(
     });
     const col = peer.collection<Cmd>('cmd', {
       channels: ['control'],
-      authority: 'S',
+      parent: homeParent('S'),
     });
     tabs[name] = { peer, col };
     flushes.push(lb.flush);
@@ -71,12 +73,7 @@ function star(
   };
   const subscribeAll = async () => {
     for (const t of Object.values(tabs))
-      await t.peer.subscribe({
-        entityRtype: 'cmd',
-        entityId: '*',
-        includeDescendants: false,
-        pathPrefix: '',
-      });
+      await t.peer.subscribe({ types: ['cmd'] });
   };
   return { s, sCol, tabs, flush, subscribeAll };
 }
@@ -221,6 +218,23 @@ describe('control: request / reply', () => {
     expect(await pending).toMatchObject({
       status: 'replied',
       data: { action: 'pong' },
+    });
+  });
+
+  it('a reply reaches the requester under a home-rooted grant that does not cover it', async () => {
+    // Tabs may only create commands under S's home: no read, so no grant
+    // covers the answer coming back (nor would one: a reply sits in no
+    // tree). Replies travel toward their addressee regardless.
+    const { sCol, tabs, flush } = star({ tabRights: { create: true } });
+    await flush();
+    sCol.observe('**', (c) => {
+      if (c.request) sCol.reply(c, { id: c.id, action: 'done' });
+    });
+    const pending = tabs.t1.col.request('job', { id: 'job' }, { to: 'S' });
+    await flush();
+    expect(await pending).toMatchObject({
+      status: 'replied',
+      data: { action: 'done' },
     });
   });
 
