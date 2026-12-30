@@ -709,6 +709,9 @@ export class Collection<T extends object> {
       change.restored
     )
       return;
+    // What is stored: never a preview shown over it.
+    if (change.doc !== undefined)
+      change = { ...change, doc: this.replica.raw(change.id) };
     for (const tap of this.taps) tap(change);
   }
 

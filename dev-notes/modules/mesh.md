@@ -472,10 +472,13 @@ app field. Tests: `packages/mesh/test/tree.test.ts`.
   all, the ack brings it back.
 - **Order keys** stay short: appends and prepends count in a fixed width, so
   only repeated inserts into one gap grow a key. Equal keys (concurrent
-  inserts) tie by id. When a set leaves a key longer than `MAX_ORDER_KEY` (40)
-  or equal to a neighbour's, the deciding home gives the siblings new keys
-  after the set (`rebalance`: moves off the undo stack; skipped on a loading
-  peer while the parent is incomplete).
+  inserts) tie by id. The deciding home sets them right after the set
+  (`rebalance`: moves off the undo stack; skipped on a loading peer while the
+  parent is incomplete). Of siblings that share a key all but the first get one
+  right above it, below what the next append would take: a run of appends still
+  on its way stays together at the end. Only a key longer than `MAX_ORDER_KEY`
+  (40) gives all siblings new ones. A key off the wire that could leave no room
+  next to it (one ending in `0`) is refused (`isOrderKey`).
 
 A place is refused with one of these reasons, as a `rejected` outcome; a local
 refusal is also logged with `console.error` (until the peer-wide outcome

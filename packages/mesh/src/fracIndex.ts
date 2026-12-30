@@ -31,6 +31,10 @@ function midpoint(a: string | null, b: string | null): string {
   let i = 0;
   let bTop = b === null;
   for (;;) {
+    // Nothing fits between a key and the same one with trailing '0's (no key
+    // made here ends in one).
+    if (!bTop && i >= Math.max(a?.length ?? 0, b!.length))
+      throw new Error(`keyBetween: no key between '${a}' and '${b}'`);
     const ad = a !== null && i < a.length ? di(a[i]) : 0; // a padded with 0
     const bd = bTop ? BASE : b !== null && i < b.length ? di(b[i]) : 0;
     if (ad === bd) {
@@ -57,6 +61,12 @@ export function keyBetween(a: string | null, b: string | null): string {
   if (a !== null && b !== null && a >= b)
     throw new Error(`keyBetween: keys disordered ('${a}' >= '${b}')`);
   return midpoint(a, b);
+}
+
+/** Is `key` an order key as made here: base-62 digits, not ending in '0'? A
+ *  key from elsewhere could leave no room next to it. */
+export function isOrderKey(key: string): boolean {
+  return key.length <= 1000 && /^[0-9A-Za-z]*[1-9A-Za-z]$/.test(key);
 }
 
 /** Digits an append or prepend counts in (62^4 steps before a key grows). */

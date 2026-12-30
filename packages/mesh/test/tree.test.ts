@@ -1008,6 +1008,26 @@ describe('order keys that grow or collide', () => {
     await x.out(x.a.nodes.create({ id: 'c' }, { before: 'b' }));
     expect(ids(x.b.peer.tree.children('s1'))).toEqual(['n1', 'a', 'c', 'b', 'n2']);
   });
+
+  it('a run of appends that meets another’s stays together at the end', async () => {
+    const x = await star();
+    x.s.scenes.create({ id: 's1' });
+    for (const n of ['n1', 'n2']) x.s.nodes.create({ id: n }, scene('s1'));
+    await x.flush();
+    let moves = 0;
+    x.s.nodes.onCommitted((c) => void (moves += c.op === 'move' ? 1 : 0));
+    const mine = ['q9', 'c3', 'z1', 'b0', 'x5'];
+    x.b.nodes.create({ id: 'k4' }, scene('s1'));
+    for (const id of mine) x.a.nodes.create({ id }, scene('s1'));
+    await x.flush();
+    for (const { peer } of x.all) {
+      const kids = ids(peer.tree.children('s1'));
+      expect(kids.slice(0, 2)).toEqual(['n1', 'n2']);
+      expect(kids.filter((k) => mine.includes(k))).toEqual(mine);
+    }
+    // Only the one that shared a key got another.
+    expect(moves).toBe(1);
+  });
 });
 
 describe('a server’s write another home refuses', () => {
@@ -1063,6 +1083,11 @@ describe('order keys', () => {
     }
     expect(up!.length).toBeLessThanOrEqual(4);
     expect(down!.length).toBeLessThanOrEqual(4);
+  });
+
+  it('says so where nothing fits between two keys', () => {
+    expect(() => keyBetween('A', 'A0')).toThrow(/no key between/);
+    expect(() => keyBetween(null, '0')).toThrow(/no key between/);
   });
 
   it('at the ends of the range and after long keys', () => {

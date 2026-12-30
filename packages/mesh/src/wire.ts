@@ -22,7 +22,8 @@ export type DocOp =
  *  stamped `v`). `op:'remove'` takes everything below the document too: the
  *  home sends each subscriber a remove for every document it was served.
  *  `op:'restore'` asks the home to bring back the subtree a remove of `id`
- *  took (`at`: where it sat); it answers with upserts. Unstamped (`v` absent) writes are ephemeral overlays. */
+ *  took (`data`: that remove's stamp, `at`: where it sat); it answers with
+ *  upserts. Unstamped (`v` absent) writes are ephemeral overlays. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;

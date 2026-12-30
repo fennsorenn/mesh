@@ -62,7 +62,9 @@ notes.remove('n1');                          // with everything below it
 peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDescendant
 ```
 
-- Ids are unique across all types. A create with an id in use is refused.
+- Ids are unique across all types. A create with an id another type uses is
+  refused (`id-in-use`). With an id of its own type it replaces the whole
+  document, which stays where it is unless you name a place.
 - A document stays in its home's tree; a move to another home's is refused
   (`cross-home`).
 - Reordering needs the `update` right, moving to another parent also `create`
