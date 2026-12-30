@@ -268,6 +268,8 @@ interface SetEntry {
   /** What arrived for the document since, under it: applied again if the
    *  write is taken back. */
   under?: OpEnvelope[];
+  /** What it goes back to changed since: a write below it was taken back. */
+  rebased?: boolean;
   /** On a server: the subscribers that got it. */
   shown?: string[];
 }
@@ -376,6 +378,9 @@ interface Waiting {
   under?: OpEnvelope[];
   /** On a server: the subscribers that got it. */
   shown?: string[];
+  /** On a server: writers refused while this removal hid the document, to be
+   *  told if it is gone (tellIfGone) once this is answered. */
+  untold?: { to: string; col: AnyCollection; id: string }[];
   /** The write itself, to apply again if the decider takes it after it was
    *  taken back here (yielded, or timed out: see handleLateAck). */
   write: {
@@ -2454,6 +2459,7 @@ export class MeshPeer implements PeerCore {
       const pre = withoutWrite(o.pre, e.pre, stamp);
       if (!pre) continue;
       o.pre = pre;
+      if (!('write' in o)) o.rebased = true;
       if (pre === e.pre) {
         o.unplace = e.unplace;
         o.preTomb = e.preTomb;
@@ -2473,6 +2479,26 @@ export class MeshPeer implements PeerCore {
       for (const e of w.carried ?? [])
         if (e.id === env.id && e.col.rtype === env.rtype)
           (e.under ??= []).push(env);
+      // What an unanswered field write goes back to: the document replaced
+      // under it (one with fields newer than that is left to the home).
+      if (
+        isFieldWrite(w) &&
+        w.id === env.id &&
+        env.op === 'upsert' &&
+        !env.path &&
+        env.v &&
+        env.data &&
+        compareHLC(env.v, w.stamp) < 0 &&
+        w.pre.root &&
+        compareHLC(env.v, w.pre.root) > 0 &&
+        ![...w.pre.paths.values()].some((p) => compareHLC(p, env.v!) > 0)
+      )
+        w.pre = {
+          ...w.pre,
+          doc: env.data as Record<string, unknown>,
+          root: env.v,
+          paths: new Map(),
+        };
       // Where an unanswered move goes back to.
       if (w.write.op !== 'move' || w.id !== env.id || !env.at || !v) continue;
       const was = w.pre.place?.v;
@@ -2536,7 +2562,8 @@ export class MeshPeer implements PeerCore {
       id: e.id,
       had: [...this.holders(e.col, e.id), ...(e.shown ?? [])],
       // Its writer goes back to what it had: not what came since.
-      except: 'under' in e && e.under?.length ? undefined : except,
+      except:
+        !('write' in e) && (e.under?.length || e.rebased) ? undefined : except,
     }));
     this.revertPending(p, at);
     this.revertCarried(p.carried ?? []);
@@ -2667,7 +2694,11 @@ export class MeshPeer implements PeerCore {
         }
       });
       const heard = this.servedAmong([id]);
-      this.afterCommit(() => this.serveMoved(refs, was, heard));
+      const serve = () => this.serveMoved(refs, was, heard);
+      // Without an ack it stands even if the set it is in is refused.
+      const ch = this.collections.get(rtype)?.retainedChannel;
+      if (ch && this.channels.get(ch)?.ack) this.afterCommit(serve);
+      else serve();
     };
   }
 
@@ -4814,14 +4845,22 @@ export class MeshPeer implements PeerCore {
     if (guarded || !cameFrom(peer, env)) return;
     if (decider !== 'self') {
       if (
-        col.ancestorChain(env.id).some((d) => this.isShaken(d)) &&
-        this.holders(col, env.id).includes(peer)
-      )
+        !col.replica.has(env.id)
+          ? env.op === 'remove' && this.isShaken(env.id)
+          : col.ancestorChain(env.id).some((d) => this.isShaken(d)) &&
+            this.holders(col, env.id).includes(peer)
+      ) {
+        // It may take that for newer than what it wrote on top meanwhile.
+        this.shake(env.id);
         this.sendState(col, env.id, peer);
+        // After what the open set still sends.
+        this.notifyLater(() => this.tellIfGone(peer, col, env.id));
+      }
       return;
     }
     if (!col.replica.has(env.id)) {
-      if (env.op !== 'remove') this.tellIfGone(peer, col, env.id);
+      if (env.op !== 'remove' || this.isShaken(env.id))
+        this.notifyLater(() => this.tellIfGone(peer, col, env.id));
       return;
     }
     // A move that lost to another: where it went may be gone at the writer.
@@ -4833,8 +4872,10 @@ export class MeshPeer implements PeerCore {
     if (
       col.ancestorChain(env.id).some((d) => this.isShaken(d)) &&
       this.holders(col, env.id).includes(peer)
-    )
+    ) {
+      this.shake(env.id);
       this.sendWhole(env.id, peer);
+    }
   }
 
   /** `peer`'s write to `id` was refused. The refusal carries what stands; if
@@ -5535,6 +5576,9 @@ export class MeshPeer implements PeerCore {
     // them.
     if (fresh && (col.replica.pathStampsOf(env.id) || this.placedSince(col, env)))
       this.restate(col, env.id, undefined, senderId);
+    // Nor has anyone what sat below it while it was away.
+    if (fresh && !this.upstream)
+      for (const d of this.below(env.id)) this.restate(d.col, d.id);
     if (anew && change.op === 'upsert' && it.decider === 'self')
       this.placeAnew(col, env.id);
     this.answerUnacked(senderId, it);
@@ -6195,6 +6239,16 @@ export class MeshPeer implements PeerCore {
     );
   }
 
+  /** The unanswered removal that hides (col, id) here. */
+  private hiddenBy(col: AnyCollection, id: string): Waiting | undefined {
+    return this.waiting().find(
+      (w) =>
+        w.write.op === 'remove' &&
+        !w.yielded &&
+        [w, ...(w.carried ?? [])].some((e) => e.id === id && e.col === col)
+    );
+  }
+
   /** Does this peer hold (col, id) for itself, whatever any source says:
    *  it is the home, or a write of ours to it is pending? */
   private isKept(
@@ -6360,7 +6414,16 @@ export class MeshPeer implements PeerCore {
         continue;
       out.push({ rtype: d.rtype, id: d.id });
     }
-    if (out.length) this.forgetDocs(out, { except: from, origin: from });
+    if (out.length) {
+      this.forgetDocs(out, { except: from, origin: from });
+      // What we wrote below one meanwhile (without an ack) left with it.
+      const still = this.coveredNow();
+      const left = out
+        .filter((d) => !this.index.has(d.id))
+        .flatMap((d) => this.unackedBelow(d.id))
+        .filter((d) => !still(d.rtype, d.id));
+      if (left.length) this.forgetDocs(left, { origin: from });
+    }
     if (msg.refused)
       for (const d of msg.docs)
         if (!this.index.has(d.id)) this.yieldMovesInto(d.id);
@@ -6425,7 +6488,8 @@ export class MeshPeer implements PeerCore {
     clearTimeout(p.timer);
 
     if (msg.status === 'acked') {
-      if (p.yielded) this.applyPendingAgain(p);
+      // No longer there also when the document went for a while.
+      if (p.yielded || isFieldWrite(p)) this.applyPendingAgain(p);
       if (p.write.place) this.forgetLeft(p.id, p.pre.place?.parent);
       if (p.write.op === 'restore' && msg.back) {
         // What we showed that the home did not bring back.
@@ -6491,10 +6555,11 @@ export class MeshPeer implements PeerCore {
         value: this.localizeClocks(col, undefined, msg.value, from),
       };
     if (msg.status === 'acked') {
-      if (fwd.yielded) {
-        this.applyPendingAgain(fwd);
+      if (
+        (fwd.yielded || isFieldWrite(fwd)) &&
+        (this.applyPendingAgain(fwd) || fwd.yielded)
+      )
         this.restate(col, id, undefined, to);
-      }
       // Told to forget it while this was on its way: it is here, though.
       if (this.isShaken(id) && this.holders(col, id).includes(to))
         this.sendState(col, id, to);
@@ -6523,15 +6588,12 @@ export class MeshPeer implements PeerCore {
       };
     }
     this.transmit(to, msg);
-    if (
-      msg.status === 'rejected' &&
-      !this.waiting().some(
-        (w) =>
-          (w.id === id && w.write.op === 'remove') ||
-          w.carried?.some((e) => e.id === id)
-      )
-    )
-      this.tellIfGone(to, col, id);
+    if (msg.status === 'rejected') {
+      const hides = this.hiddenBy(col, id);
+      if (hides) (hides.untold ??= []).push({ to, col, id });
+      else this.tellIfGone(to, col, id);
+    }
+    for (const u of fwd.untold ?? []) this.tellIfGone(u.to, u.col, u.id);
     this.settleOwed(msg.status === 'rejected' ? undefined : fwd);
   }
 
@@ -6555,7 +6617,7 @@ export class MeshPeer implements PeerCore {
    *  `taken`: the write its home just took. */
   private settleOwed(taken?: Waiting): void {
     if (!this.owedDrops.size) return;
-    if (taken) {
+    if (taken && taken.write.op !== 'remove') {
       const key = `${taken.col.rtype}\0${taken.id}`;
       if (this.owedDrops.get(key) === 'gone') this.owedDrops.delete(key);
     }
@@ -6697,12 +6759,13 @@ export class MeshPeer implements PeerCore {
   /** The decider took a write that is no longer applied here. */
   private applyPendingAgain(
     p: Pick<Waiting, 'col' | 'id' | 'stamp' | 'write'>
-  ): void {
+  ): boolean {
     const { op, path, data, meta, place } = p.write;
-    if (op === 'restore') return; // the home sent the documents
+    if (op === 'restore') return false; // the home sent the documents
     if (op === 'move') this.yieldMoves(p.id, place?.parent);
     const change = p.col.applyOp(op, p.id, path, data, p.stamp, meta, place);
     if (change) this.safeTaps(p.col, change);
+    return !!change;
   }
 
   /** The home took a write of ours differently than we passed it on to our
@@ -6719,6 +6782,8 @@ export class MeshPeer implements PeerCore {
     if (this.upstream || !col.retainedChannel) return;
     const now = col.replica.has(id) ? this.holders(col, id) : [];
     const doc = col.replica.raw(id);
+    // Hidden by a removal that waits: they had that, and hear how it ends.
+    if (!doc && this.hiddenBy(col, id)) return;
     if (doc)
       this.safeTaps(col, {
         op: 'upsert',
@@ -7448,6 +7513,11 @@ function soundStamps(msg: MeshMessage): boolean {
 const MAX_STAMP = 2 ** 52;
 /** A refused write stamped further ahead than this (ms) doesn't set our clock. */
 const FAR_AHEAD = 10 * 60_000;
+
+/** Does it write to fields of a document, not the whole of it? */
+function isFieldWrite({ write }: Pick<Waiting, 'write'>): boolean {
+  return write.op === 'patch' || write.op === 'fields';
+}
 
 /** `docs` with each one after the one it sits under. */
 function parentsFirst(docs: readonly SnapshotDoc[]): SnapshotDoc[] {
