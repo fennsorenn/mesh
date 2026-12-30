@@ -18,7 +18,15 @@
  * (the landing write supersedes the preview).
  */
 import { compareHLC, type HLC } from './sync.js';
-import { flattenToLeaves, getPath, pathAtOrAbove, setPath } from './paths.js';
+import {
+  deletePath,
+  flattenToLeaves,
+  getPath,
+  hasPath,
+  pathAtOrAbove,
+  setPath,
+  type FieldWrite,
+} from './paths.js';
 import type { Place } from './containment.js';
 import type { DocOp } from './wire.js';
 
@@ -80,6 +88,7 @@ interface ParkedPatch {
   path: string;
   value: unknown;
   v: HLC;
+  gone?: true;
   place?: Place;
 }
 
@@ -203,7 +212,10 @@ export class Replica<T extends object> {
     let next = doc;
     if (old && stamps) {
       for (const [p, pv] of [...stamps]) {
-        if (compareHLC(pv, v) > 0) next = setPath(next, p, getPath(old, p));
+        if (compareHLC(pv, v) > 0)
+          next = hasPath(old, p)
+            ? setPath(next, p, getPath(old, p))
+            : deletePath(next, p);
         else stamps.delete(p);
       }
       if (stamps.size === 0) this.pathStamps.delete(id);
@@ -254,24 +266,42 @@ export class Replica<T extends object> {
   }
 
   /** Merge-patch: flatten `partial` to leaves, apply each under one stamp.
-   *  Null when nothing won LWW (or the doc isn't here — leaves are parked). */
+   *  See `fields`. */
   mergePatch(
     id: string,
     partial: unknown,
     v: HLC,
     meta: ApplyMeta
   ): AppliedChange<T> | null {
+    const leaves = flattenToLeaves(partial);
+    return this.fields(
+      id,
+      leaves.map(([path, value]) => ({ path, value })),
+      v,
+      meta
+    );
+  }
+
+  /** Write (or remove) several paths under one stamp. A removed key keeps
+   *  its stamp, so an older write doesn't bring it back.
+   *  Null when nothing won LWW (or the doc isn't here — leaves are parked). */
+  fields(
+    id: string,
+    writes: readonly FieldWrite[],
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
-    const leaves = flattenToLeaves(partial);
     if (!this.docs.has(id)) {
-      for (const [p, val] of leaves) this.park(id, { path: p, value: val, v });
+      for (const { path, value, gone } of writes)
+        this.park(id, { path, value, gone, v });
       return null;
     }
     let applied = false;
-    for (const [p, val] of leaves) {
-      if (this.applyLeaf(id, p, val, v)) {
-        this.clearOverlaysBelow(id, p);
+    for (const { path, value, gone } of writes) {
+      if (this.applyLeaf(id, path, value, v, gone)) {
+        this.clearOverlaysBelow(id, path);
         applied = true;
       }
     }
@@ -519,10 +549,17 @@ export class Replica<T extends object> {
     return true;
   }
 
-  private applyLeaf(id: string, path: string, value: unknown, v: HLC): boolean {
+  private applyLeaf(
+    id: string,
+    path: string,
+    value: unknown,
+    v: HLC,
+    gone?: boolean
+  ): boolean {
     const eff = this.effectiveStamp(id, path);
     if (eff && compareHLC(v, eff) <= 0) return false;
-    this.docs.set(id, setPath(this.docs.get(id) as T, path, value));
+    const doc = this.docs.get(id) as T;
+    this.docs.set(id, gone ? deletePath(doc, path) : setPath(doc, path, value));
     this.composed.delete(id);
     let stamps = this.pathStamps.get(id);
     if (!stamps) this.pathStamps.set(id, (stamps = new Map()));
@@ -560,7 +597,7 @@ export class Replica<T extends object> {
     for (const p of list) {
       if (!this.docs.has(id)) break;
       if (p.place) this.applyPlace(id, p.place, p.v);
-      else this.applyLeaf(id, p.path, p.value, p.v);
+      else this.applyLeaf(id, p.path, p.value, p.v, p.gone);
     }
   }
 }

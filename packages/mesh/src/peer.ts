@@ -52,7 +52,15 @@ import {
   type WriteHandle,
   type WriteOutcome,
 } from './collection.js';
-import { deepEqual, flattenToLeaves, getPath, setPath } from './paths.js';
+import {
+  deepEqual,
+  deletePath,
+  fieldWrites,
+  flattenToLeaves,
+  getPath,
+  setPath,
+  type FieldWrite,
+} from './paths.js';
 import type { AppliedChange, ApplyMeta, DocState } from './replica.js';
 import type { MeshTransport, PeerDirectory, PeerLink } from './transport.js';
 import type {
@@ -133,9 +141,9 @@ export interface MeshPeerConfig {
    *  inject skew). */
   now?: () => number;
   /** Undo/redo log config. `depth` caps the per-peer stack (default 100);
-   *  `policy` 'guarded' (default) skips an inverse when the doc's current
-   *  committed value diverged from what this peer last left it at (a
-   *  collaborator edited it since), 'naive' always applies (last-writer-wins).
+   *  `policy` 'guarded' (default) skips an action when a field it wrote (or
+   *  the place it moved a document to) was changed since, or when others put
+   *  documents below one it created, 'naive' always applies (last-writer-wins).
    *  `keepRemoved`: how many removed subtrees this peer keeps, as the home
    *  that decided their removal, for an undo to bring back (default 1000). */
   undo?: { depth?: number; policy?: UndoPolicy; keepRemoved?: number };
@@ -1641,7 +1649,7 @@ export class MeshPeer implements PeerCore {
         docs: e.docs,
         place: e.from && this.placeAt(e.id, e.from),
       });
-    else this.putBack(col, e, e.before, e.to, e.from);
+    else this.putBack(col, e.id, e.after, e.before, e.to, e.from);
   }
 
   /** created/modified → re-apply the new doc; removed → remove again. */
@@ -1649,82 +1657,99 @@ export class MeshPeer implements PeerCore {
     if (e.op === 'removed') {
       e.docs = this.removedDocs(col, e.id);
       col.remove(e.id);
-    } else this.putBack(col, e, e.after, e.from, e.to);
+    } else if (e.op === 'created')
+      this.localWrite(col, {
+        op: 'upsert',
+        id: e.id,
+        data: e.after,
+        channel: col.retainedChannel!,
+        place: e.to && this.placeAt(e.id, e.to),
+      });
+    else this.putBack(col, e.id, e.before, e.after, e.from, e.to);
   }
 
-  /** Write `doc` as it was, and put it back at `to` if the replayed write
-   *  had taken it from there to `cur`. */
+  /** Turn what the replayed write changed back (or forward again): only the
+   *  fields it wrote, and the place if it moved the document (`cur` is where
+   *  it left it). What others wrote since stays. */
   private putBack(
     col: AnyCollection,
-    e: UndoEntry,
-    doc: unknown,
+    id: string,
+    from: unknown,
+    to: unknown,
     cur: Spot | undefined,
-    to: Spot | undefined
+    back: Spot | undefined
   ): void {
-    const moved =
-      to &&
-      !(
-        cur &&
-        cur.place.parent?.id === to.place.parent?.id &&
-        cur.place.order === to.place.order
-      );
-    this.localWrite(col, {
-      // A move alone changed no field.
-      op: e.before === e.after ? 'move' : 'upsert',
-      id: e.id,
-      data: doc,
-      channel: col.retainedChannel!,
-      place: moved ? this.placeAt(e.id, to) : undefined,
-    });
+    const channel = col.retainedChannel!;
+    const data = fieldWrites(from, to);
+    if (data.length) this.localWrite(col, { op: 'fields', id, data, channel });
+    if (
+      back &&
+      cur &&
+      (cur.place.parent?.id !== back.place.parent?.id ||
+        cur.place.order !== back.place.order)
+    )
+      this.localWrite(col, {
+        op: 'move',
+        id,
+        channel,
+        place: this.placeAt(id, back),
+      });
   }
 
-  /** Guarded policy for a whole action: every doc it touched must still hold
-   *  the value this peer left it at. `edge` picks which end of the action to
-   *  compare — 'last' (undo: the doc as the action left it) or 'first' (redo:
-   *  the doc as it was before the action). Docs touched more than once are
-   *  collapsed so the action's intermediate states are never compared. */
+  /** Guarded policy for a whole action: what it wrote must still stand,
+   *  field by field, for every document it touched; what others wrote beside
+   *  it doesn't matter. `edge` picks which end of the action to compare —
+   *  'last' (undo: as the action left it) or 'first' (redo: as it was before
+   *  the action) — so the states it passed through never count. 'naive'
+   *  always applies. */
   private groupPolicyAllows(
     resolved: Resolved[],
     edge: 'first' | 'last'
   ): boolean {
-    const net = new Map<
-      string,
-      { e: UndoEntry; col: AnyCollection | undefined }
-    >();
-    for (const r of resolved) {
-      if (!r.e) continue; // a step: never checked
-      const key = `${r.e.rtype}\u0000${r.e.id}`;
-      if (edge === 'last' || !net.has(key))
-        net.set(key, { e: r.e, col: r.col });
-    }
-    for (const { e, col } of net.values()) {
+    const byDoc = new Map<string, UndoEntry[]>();
+    for (const { e, col } of resolved) {
+      if (!e) continue; // a step: never checked
       if (!col) return false;
-      const left = edge === 'last' ? e.after : e.before;
-      if (e.before !== e.after && !this.policyAllows(col, e.id, left))
-        return false;
+      const key = `${e.rtype}\0${e.id}`;
+      const list = byDoc.get(key);
+      if (list) list.push(e);
+      else byDoc.set(key, [e]);
+    }
+    if (this.undoPolicy !== 'guarded') return true;
+    const mine = new Set([...byDoc.values()].map(([e]) => e.id));
+    for (const entries of byDoc.values()) {
+      const last = edge === 'last';
+      const e = entries[last ? entries.length - 1 : 0];
+      const left = last ? e.after : e.before;
+      const col = this.collections.get(e.rtype)!;
+      const now = col.replica.raw(e.id);
+      if (left === undefined || now === undefined) {
+        if (left !== now) return false;
+        continue;
+      }
+      for (const x of entries)
+        for (const { path } of fieldWrites(x.before ?? {}, x.after ?? {}))
+          if (!deepEqual(getPath(now, path), getPath(left, path))) return false;
       // Somebody else has moved it since.
-      const [a, b] = edge === 'last' ? [e.from, e.to] : [e.to, e.from];
-      if (
-        this.undoPolicy === 'guarded' &&
-        a &&
-        b &&
-        a.place !== b.place &&
-        !this.sitsAt(e.rtype, e.id, b)
-      )
+      const ends = [entries[0].from, entries[entries.length - 1].to];
+      const [was, is] = last ? ends : ends.reverse();
+      if (was && is && was.place !== is.place && !this.sitsAt(e.rtype, e.id, is))
+        return false;
+      // Undoing a create would take what others have put below it.
+      if (last && entries[0].before === undefined && this.othersBelow(e.id, mine))
         return false;
     }
     return true;
   }
 
-  /** Guarded policy: apply only if the doc's current committed value still
-   *  matches what this peer left it at. 'naive' always applies. */
-  private policyAllows(
-    col: AnyCollection,
-    id: string,
-    expected: unknown
-  ): boolean {
-    if (this.undoPolicy !== 'guarded') return true;
-    return deepEqual(col.replica.raw(id), expected);
+  /** Did another participant put persisted documents below `id`? */
+  private othersBelow(id: string, mine: ReadonlySet<string>): boolean {
+    return this.below(id).some(
+      ({ col, id: d }) =>
+        !mine.has(d) &&
+        !!this.channels.get(col.retainedChannel!)?.ack &&
+        col.replica.rootStamp(d)?.n !== this.id
+    );
   }
 
   private notifyUndoObservers(): void {
@@ -2412,10 +2437,7 @@ export class MeshPeer implements PeerCore {
     );
     for (const [path, pv] of Object.entries(col.replica.pathStampsOf(id) ?? {}))
       this.deliver(
-        {
-          ...this.snapshotEnv(col, 'patch', id, getPath(doc, path), pv, this.id),
-          path,
-        },
+        this.snapshotEnv(col, 'fields', id, fieldAt(doc, path), pv, this.id),
         to
       );
   }
@@ -2877,6 +2899,11 @@ export class MeshPeer implements PeerCore {
     if (cur === undefined || op === 'move') return cur;
     if (path) return setPath(cur, path, data);
     let doc: unknown = cur;
+    if (op === 'fields') {
+      for (const w of data as FieldWrite[])
+        doc = w.gone ? deletePath(doc, w.path) : setPath(doc, w.path, w.value);
+      return doc;
+    }
     for (const [p, v] of flattenToLeaves(data)) doc = setPath(doc, p, v);
     return doc;
   }
@@ -2947,6 +2974,11 @@ export class MeshPeer implements PeerCore {
       return data;
     }
     if (path) return data; // a nested branch: clock fields are top-level
+    if (Array.isArray(data)) // op 'fields'
+      return data.map((w: FieldWrite) => ({
+        ...w,
+        value: this.localizeClocks(col, w.path, w.value, senderId),
+      }));
     let out = data as Record<string, unknown>;
     for (const f of fields) {
       const v = out[f];
@@ -4226,8 +4258,9 @@ export class MeshPeer implements PeerCore {
     if (ch.stamped && env.v && env.to === undefined && env.mid === undefined)
       return this.applySet(senderId, [env]);
 
-    // Moves and restores are state: never a preview.
-    if (env.op === 'move' || env.op === 'restore') return;
+    // These are state: never a preview.
+    if (env.op === 'move' || env.op === 'restore' || env.op === 'fields')
+      return;
 
     // A document this peer doesn't store isn't in the containment index, so
     // subtree grants/subscriptions can't match it. Provisionally index it
@@ -4552,7 +4585,9 @@ export class MeshPeer implements PeerCore {
         if (!kept(env)) return refuse('not-restorable');
         if (exists) return refuse('exists');
       }
-      if (env.op !== 'patch' && env.op !== 'remove') {
+      if (env.op === 'fields' && !isFieldWrites(env.data))
+        return refuse('malformed');
+      if (env.op === 'upsert' || env.op === 'move' || env.op === 'restore') {
         if (!isPlace(env.at)) return refuse('no-place');
         // Only a write this peer decides is held to the tree as it is here:
         // another's home may know better (a parent brought back, a move).
@@ -5214,10 +5249,10 @@ export class MeshPeer implements PeerCore {
       // root stamp alone loses to a copy we already hold, which would drop a
       // field edit made while we were away.
       for (const [path, pv] of Object.entries(d.paths ?? {})) {
-        const value = getPath(data, path);
-        applied(col.applyOp('patch', d.id, path, value, pv, meta), {
-          ...this.snapshotEnv(col, 'patch', d.id, value, pv, senderId),
-          path,
+        // A stamp with no value: the key was removed.
+        const w = fieldAt(data, path);
+        applied(col.applyOp('fields', d.id, undefined, w, pv, meta), {
+          ...this.snapshotEnv(col, 'fields', d.id, w, pv, senderId),
         });
       }
       if (anyApplied) for (const f of after) this.runAfter(f);
@@ -6125,7 +6160,10 @@ export class MeshPeer implements PeerCore {
       op: w.op,
       id: w.id,
       path: w.path,
-      data: w.op === 'upsert' || w.op === 'patch' ? w.data : undefined,
+      data:
+        w.op === 'upsert' || w.op === 'patch' || w.op === 'fields'
+          ? w.data
+          : undefined,
       v,
       at: w.place,
       origin: this.id,
@@ -6433,6 +6471,17 @@ function compileModels(
 function refusedPlace(reason: string): WriteHandle {
   console.error(`[mesh] write refused: ${reason}`);
   return done({ status: 'rejected', reason });
+}
+
+/** The write that gives `path` the value it has in `doc`. */
+function fieldAt(doc: unknown, path: string): FieldWrite[] {
+  const value = getPath(doc, path);
+  return [value === undefined ? { path, gone: true } : { path, value }];
+}
+
+/** Is `x` (off the wire) the data of a `fields` op? */
+function isFieldWrites(x: unknown): x is FieldWrite[] {
+  return Array.isArray(x) && x.every((w) => w && typeof w.path === 'string');
 }
 
 /** Is `x` (off the wire) a well-formed place? */

@@ -43,6 +43,51 @@ export function setPath<T>(obj: T, path: string, value: unknown): T {
   return root as T;
 }
 
+/** Is there a value at `path` (`undefined` counts as none)? */
+export function hasPath(obj: unknown, path: string): boolean {
+  return getPath(obj, path) !== undefined;
+}
+
+/** Immutably remove the key at `path`, copying only the spine. */
+export function deletePath<T>(obj: T, path: string): T {
+  const i = path.lastIndexOf('.');
+  const key = path.slice(i + 1);
+  const at = i < 0 ? obj : getPath(obj, path.slice(0, i));
+  if (!isPlainObject(at) || !(key in at)) return obj;
+  const { [key]: _gone, ...rest } = at;
+  return i < 0 ? (rest as T) : setPath(obj, path.slice(0, i), rest);
+}
+
+/** One path of a write of several (`op: 'fields'`): a value, or none, which
+ *  removes the key and leaves its stamp behind. */
+export interface FieldWrite {
+  path: string;
+  value?: unknown;
+  gone?: true;
+}
+
+/** What must be written to turn `from` into `to`, touching nothing they
+ *  share: the topmost paths that differ. An object with a dot in a key is
+ *  taken whole, since no path reaches into it. */
+export function fieldWrites(from: unknown, to: unknown): FieldWrite[] {
+  const out: FieldWrite[] = [];
+  const dotted = (o: object) => Object.keys(o).some((k) => k.includes('.'));
+  const walk = (a: unknown, b: unknown, path: string): void => {
+    if (
+      isPlainObject(a) &&
+      isPlainObject(b) &&
+      !dotted(a) &&
+      !dotted(b)
+    ) {
+      for (const k of new Set([...Object.keys(a), ...Object.keys(b)]))
+        walk(a[k], b[k], path === '' ? k : `${path}.${k}`);
+    } else if (!deepEqual(a, b))
+      out.push(b === undefined ? { path, gone: true } : { path, value: b });
+  };
+  walk(from, to, '');
+  return out;
+}
+
 /** Flatten a partial into [path, leafValue] pairs. Plain objects recurse;
  *  everything else (arrays, scalars, null, class instances) is a leaf. An
  *  empty plain object is a leaf (it sets `{}`). */

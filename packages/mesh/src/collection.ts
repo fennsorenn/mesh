@@ -633,6 +633,10 @@ export class Collection<T extends object> {
       change = this.replica.upsert(id, data as T, v, meta, place);
     } else if (op === 'move') {
       change = place ? this.replica.move(id, place, v, meta) : null;
+    } else if (op === 'fields') {
+      change = Array.isArray(data)
+        ? this.replica.fields(id, data, v, meta)
+        : null;
     } else {
       change =
         path !== undefined && path !== ''
