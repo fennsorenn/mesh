@@ -459,6 +459,11 @@ export class Replica<T extends object> {
     else this.parked.delete(id);
   }
 
+  /** Forget the writes that wait for document `id`. */
+  unparkAll(id: string): void {
+    this.parked.delete(id);
+  }
+
   /** Forget `id` entirely — document, stamps, overlays, parked patches and
    *  tombstone — as if this replica had never held it: nothing records that
    *  it was removed, and any later upsert (of whatever stamp) brings it
