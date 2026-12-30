@@ -2004,9 +2004,9 @@ export class MeshPeer implements PeerCore {
       if (p.col === col && p.id === id) p.yielded = true;
   }
 
-  /** The home puts `id` below a document that an unanswered move of ours (or
-   *  one we passed on) has below `id`: it will refuse that move. It makes way
-   *  at once: in a loop, no grant covers either document, and what the home
+  /** `id` goes (the home says so, or a write of ours is taken back) below a
+   *  document that an unanswered move of ours, or one we passed on, has below
+   *  `id`: the home will refuse that move. It makes way at once: in a loop, no grant covers either document, and what the home
    *  sends about them would be refused here. */
   private yieldMoves(id: string, parent: NodeRef | null | undefined): void {
     const loop = (): Set<string> | undefined => {
@@ -2025,8 +2025,8 @@ export class MeshPeer implements PeerCore {
       const i = moves.findLastIndex((p) => on!.has(p.id));
       if (i < 0) return;
       const [p] = moves.splice(i, 1);
-      this.revertPending(p);
       p.yielded = true;
+      this.revertPending(p);
     }
   }
 
@@ -2036,8 +2036,8 @@ export class MeshPeer implements PeerCore {
   private yieldMovesInto(id: string): void {
     for (const p of this.waitingMoves().reverse())
       if (p.write.place?.parent?.id === id) {
-        this.revertPending(p);
         p.yielded = true;
+        this.revertPending(p);
       }
   }
 
@@ -6187,6 +6187,7 @@ export class MeshPeer implements PeerCore {
     this.clock.observe(v);
     if (at?.v) this.clock.observe(at.v);
     const meta = { origin: from, channel: col.retainedChannel ?? 'committed' };
+    if (at) this.yieldMoves(id, at.parent);
     // Refused, and no other write of ours to it is waiting: it is what the
     // home has, whatever a write of ours left here.
     if (
@@ -6234,6 +6235,7 @@ export class MeshPeer implements PeerCore {
   ): void {
     const { op, path, data, meta, place } = p.write;
     if (op === 'restore') return; // the home sent the documents
+    if (op === 'move') this.yieldMoves(p.id, place?.parent);
     const change = p.col.applyOp(op, p.id, path, data, p.stamp, meta, place);
     if (change) this.safeTaps(p.col, change);
   }
@@ -6272,6 +6274,7 @@ export class MeshPeer implements PeerCore {
     let pre = this.takeOut(p, p.stamp);
     if (!pre) return;
     if (p.write.op === 'move' && at) pre = { ...pre, place: at };
+    if (pre.doc !== undefined) this.yieldMoves(id, pre.place?.parent);
     const preChain = col.ancestorChain(id);
     const moved = pre.place && this.beginMove(col.rtype, id, pre.place);
     const restored = col.replica.restoreState(id, pre, {
