@@ -23,6 +23,7 @@ import {
   flattenToLeaves,
   getPath,
   hasPath,
+  isPlainObject,
   pathAtOrAbove,
   setPath,
   type FieldWrite,
@@ -122,10 +123,19 @@ export function withoutWrite<T extends object>(
     next.root = pre.root;
     next.paths = new Map(pre.paths);
   }
-  const put = (doc: T, src: T, path: string): T =>
-    hasPath(src, path)
-      ? setPath(doc, path, getPath(src, path))
-      : deletePath(doc, path);
+  const put = (doc: T, src: T, path: string): T => {
+    if (hasPath(src, path)) return setPath(doc, path, getPath(src, path));
+    // With the objects that were made only to hold it.
+    let out = deletePath(doc, path);
+    for (let i = path.lastIndexOf('.'); i > 0; i = path.lastIndexOf('.', i - 1)) {
+      const up = path.slice(0, i);
+      const held = getPath(out, up);
+      if (hasPath(src, up) || !isPlainObject(held)) break;
+      if (Object.keys(held).length) break;
+      out = deletePath(out, up);
+    }
+    return out;
+  };
   if (!whole && pre.doc !== undefined)
     for (const [path, pv] of s.paths) {
       if (!from(pv)) continue;

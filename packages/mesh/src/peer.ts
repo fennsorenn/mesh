@@ -2929,6 +2929,8 @@ export class MeshPeer implements PeerCore {
     // The home, worked out while the index still places the document (a
     // hydrated tombstone has no place: homeKey walks its chain instead).
     const rtype = this.index.rtypeOf(id);
+    // Removed already: where it sat then is known.
+    if (chain.length < 2 && this.tombChains.has(id)) return;
     if (rtype !== undefined) this.tombHomes.set(id, this.homeKey(rtype, id));
     this.tombChains.set(id, chain);
   }
@@ -2952,7 +2954,8 @@ export class MeshPeer implements PeerCore {
     let cur: string | null | undefined = childId;
     while (cur && !seen.has(cur)) {
       seen.add(cur);
-      const chain = this.tombChains.get(cur);
+      const up = this.index.parentOf(cur);
+      const chain = up ? undefined : this.tombChains.get(cur);
       if (chain) {
         if (chain.slice(cur === childId ? 1 : 0).includes(ancestorId))
           return true;
@@ -2964,7 +2967,7 @@ export class MeshPeer implements PeerCore {
           participantServer(top) === ancestorId
         );
       }
-      cur = this.index.parentOf(cur);
+      cur = up;
     }
     return false;
   };
@@ -4995,11 +4998,11 @@ export class MeshPeer implements PeerCore {
               console.error(`[mesh] tap failed for ${env.rtype}:${env.id}:`, e);
           }
           if (set.failed !== undefined) throw new SetRefused(set.failed);
-          // Written anew over a removal, where it sat before that. A move
-          // the removal undid may still stand at a peer that never applied
-          // the removal: say where it is.
+          // Written anew over a removal, by a peer that still held it, and
+          // so where it sat there. Another move, or a refusal of that one,
+          // may have it elsewhere at some peer: say where it is.
           const at = change.op === 'upsert' && col.replica.placeOf(env.id);
-          if (at && at.v && pre.tomb && compareHLC(at.v, pre.tomb.v) <= 0)
+          if (at && at.v && pre.tomb && compareHLC(at.v, it.v!) !== 0)
             this.localWrite(col, {
               op: 'move',
               id: env.id,
