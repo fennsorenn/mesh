@@ -8,9 +8,7 @@ the writer's tree, the version check, and vspark's blob transfer. Tests:
 `packages/mesh/test/` (core), `packages/mesh-transports/test/` (WS pair, WebRTC
 with a fake `RTCPeerConnection`, binary pacing).
 
-**WIP (0.4, phase M1):** the mesh manages the tree. Built on
-`feature/mesh-0.4-tree`, in review, not merged into `dev`; this document
-describes that branch. See [Placement](#placement) and [Moving and removing
+**0.4, phase M1 (on `dev`, unreleased):** the mesh manages the tree. See [Placement](#placement) and [Moving and removing
 subtrees](#moving-and-removing-subtrees) and [How peers agree
 again](#how-peers-agree-again-after-refused-and-racing-writes).
 
