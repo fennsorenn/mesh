@@ -365,16 +365,14 @@ B's tab, TA is A's tab; tests in `packages/mesh/test/homeDecides.test.ts`):
 **Routing is separate from deciding.** The decider is often not a link: a tab
 never links to another server. A write travels hop by hop toward its decider
 (`hopToward` → `nextHop`: the decider if linked, else its server, else this
-peer's upstream), and each hop applies it optimistically. A server on the way
-passes it on and carries the decider's ack back to the writer (`forwardAck`).
-When a refused write came through such a forwarder, the deciding peer restates
-the current document, or its removal, under a fresh stamp to every subscriber
-(`issueCanonical`), so the forwarder and its tabs converge too. A correction
-reaches the forwarder with the ack and goes on to its subscribers. A server's
-**own** write that another home refuses, corrects or never answers is taken
-back at that server's tabs as well (`restate`: a `DropMsg` where a write was
-taken back, since their copy carries the newer stamp, then the document as it
-stands). Before 0.4 only the server itself reverted.
+peer's upstream), and each hop shows it meanwhile. A server on the way passes
+it on (`passOn`) and handles the answer as the writer does (`passAck`): it takes
+back what was refused or never answered, tells its other subscribers, and
+passes the answer on. The same goes for a server's own write to another home.
+See [How peers agree
+again](#how-peers-agree-again-after-refused-and-racing-writes). A refused write
+without an ack is restated by the home under a fresh stamp to every subscriber
+(`issueCanonical`).
 
 While no hop reaches the decider:
 
@@ -2050,8 +2048,9 @@ has arrived, each peer holds what the home holds. Code: `withoutWrite`,
   takes the refused write out of those too. A new kind of waiting write needs
   its `pre` in the list there.
 - **A refusal carries the home's document** with all its stamps (`value`, `v`,
-  `paths`, `at`). If no other write of ours to it is waiting, `converge`
-  replaces ours with it, whatever the stamps; otherwise it merges by stamp.
+  `paths`, `at`). `converge` → `takeState` replaces ours with it, whatever the
+  stamps, and puts our other unanswered writes to it back on top, each now
+  going back to what it was put on.
 - **A refusal with nothing to show** is followed by a `drop` with
   `refused: true` (`tellIfGone`), the same whether the document is gone or the
   writer may not read it. The writer forgets the document, but keeps a
@@ -2066,7 +2065,35 @@ has arrived, each peer holds what the home holds. Code: `withoutWrite`,
   document (`under`) and applied if the document comes back: the removal is
   refused, or `lost`. If the home had moved a document out before the removal,
   `showSpared` shows it once the removal is acked, or hands it to another
-  waiting removal that hides its new parent.
+  waiting removal that hides its new parent. Whatever else arrived below the
+  removed documents goes with them (`forgetLoose`).
+- **A drop for a document we wait on** is kept (`owedDrops`) and made up for
+  once nothing waits (`settleOwed`), unless the home took a write of ours that
+  shows the document is there.
+
+**At a server between the writer and the home.** Every hop does what the writer
+does, so a server's other tabs see the write at once and see it go again:
+
+- **Passing on** (`passOn`): `forwardedAcks` keeps each guarded write of a
+  subscriber with the state it goes back to, like `pendingAcks` (both are
+  `Waiting`). A write that can't stand on what is here (its parent is gone, a
+  loop) is only passed on and shown once the home takes it. So is a write to a
+  document this server doesn't hold. The home may know better.
+- **Only the home decides.** A document that is gone here, or below something
+  that is, still belongs to the home it was in (`knownHome`, `homeKey`), or to
+  the home of the parent a write names. `ack` goes only to the hop toward the
+  home; subscribers get the write without it.
+- **Telling the others** (`restate`): after a refusal, a correction or a
+  timeout, each subscriber gets the document as it stands, or a drop. This op
+  is an `upsert` with **`state`**, the stamps of its fields. It replaces what
+  the receiver holds even where that is stamped newer, since that stamp may
+  belong to the write that was refused. `state` is part of `MESH_PROTOCOL` 7.
+- **Hidden isn't gone.** While an unanswered removal hides a document here,
+  nobody is told that it is gone (`hiddenBy`, `untold`).
+- **No answer** (a lost link): after two ack timeouts the write is taken back
+  here too, and kept one more period for a late answer.
+- **A snapshot** after a reconnect replaces what unanswered writes go back to;
+  the writes stay on top until answered or timed out.
 
 **At the home:**
 
@@ -2082,7 +2109,8 @@ has arrived, each peer holds what the home holds. Code: `withoutWrite`,
   or something above it recently came back from a removal, or had a move that
   didn't hold (`shake`, `shaken`, remembered for two ack timeouts). When a
   document goes, the peers it goes at also forget what sat below it on such
-  channels (`unackedBelow`).
+  channels (`unackedBelow`). A server between the two does the same for what it
+  told a writer itself.
 
 **Tests.** "peers agree again" in `tree.test.ts` holds named cases.
 `packages/mesh/test/treeFuzz.test.ts` makes seeded random edits
@@ -2097,9 +2125,27 @@ TREE_FUZZ_SEEDS=2000 pnpm exec vitest run treeFuzz                       # many
 TREE_FUZZ_FROM=<seed> TREE_FUZZ_SEEDS=1 TREE_FUZZ_TRACE=1 pnpm exec vitest run treeFuzz  # one, with its steps
 ```
 
-`TREE_FUZZ_STEPS` (default 90) sets the edits per seed. Not covered: a second
-server (so forwarded writes, `forwardedAcks`), disconnects and ack timeouts,
-rooted subscriptions.
+`TREE_FUZZ_STEPS` (default 90) sets the edits per seed.
+
+`twoServers.ts` is the same for two servers: A shares a node with B, and both
+have tabs. A test is a script of steps (plain data). `passedOn.test.ts` holds
+the named ones, and `twoServersFuzz.test.ts` makes random ones, in every third
+seed with a tab that subscribes to a part of A's home. A failure prints its
+script: cut it down and add it to `passedOn.test.ts`.
+
+```
+TWO_FUZZ_SEEDS=500 TWO_FUZZ_STEPS=15 pnpm exec vitest run twoServersFuzz
+TWO_FUZZ_SEEDS=150 TWO_FUZZ_DROPS=ab pnpm exec vitest run twoServersFuzz   # the servers' link drops
+```
+
+Not covered: a third server, direct links between tabs, subscriptions to some
+types only.
+
+**Known gap** (seed 139 with `TWO_FUZZ_DROPS=ab,bt,aa`): a tab writes on a
+channel without acks while its link is down, and its server's link to the home
+is down too. When the tab reconnects first, its server can't vouch for the
+home's tree yet, so the tab keeps the value, and nobody else ever has it. It
+goes when the tab's subscription is next answered in full.
 
 ## Data shapes
 
