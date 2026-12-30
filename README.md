@@ -10,7 +10,7 @@ and persist from `onCommitted`.
 
 | Package | What |
 |---|---|
-| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + the app's `modelsVersion`). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex`, fractional order keys |
+| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + the app's `modelsVersion`). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
 | `@fennsorenn/mesh-transports` | `./wsServer` (Node, `ws`), `./wsClient` (browser), `./webrtc` (tab↔tab, doubling redial backoff capped by `maxRedialMs`), `./browser` (`browserTransports`: both for a tab), `./pacing` (`BinaryPacer` for binary frames) |
 | `@fennsorenn/mesh-react` | React hooks (`useMeshDoc`, `useMeshField`, …) |
 | `@fennsorenn/mesh-svelte` | Svelte 5 rune bindings (`meshDoc(...).current`, `meshField`, …) |
@@ -20,13 +20,9 @@ and persist from `onCommitted`.
 ```ts
 import { createLoopbackPair, createMeshPeer, type ModelDecl } from '@fennsorenn/mesh';
 
-// Every type declares a parent. Top-level notes hang off the server's home
-// document ({ rtype: 'home', id: <peerId> }), so the server decides them.
+// A type lists what it may sit under (default: only a home).
 const models: Record<string, ModelDecl<any>> = {
-  note: {
-    parent: (d: { parentId?: string }) =>
-      d.parentId ? { rtype: 'note', id: d.parentId } : { rtype: 'home', id: 'srv' },
-  },
+  note: { parents: ['home', 'note'] },
 };
 const link = createLoopbackPair('srv', 'srv#tab1'); // ws/webrtc transports in production
 const server = createMeshPeer({ identity: { peerId: 'srv' }, models, transports: [link.a] });
@@ -40,11 +36,44 @@ server.grants.grant({
   rights: { read: true, update: true, create: true, delete: true },
 });
 
-const notes = tab.collection<{ id: string; text: string; parentId?: string }>('note');
+const notes = tab.collection<{ id: string; text: string }>('note');
 await tab.subscribe({ types: ['note'] });
-const h = notes.create({ id: 'n1', text: 'hello' });
+// Under the server's home, so the server decides it. With no parent named, a
+// document goes under the writing peer's own home: here, the tab's.
+const home = { rtype: 'home', id: 'srv' };
+const h = notes.create({ id: 'n1', text: 'hello' }, { parent: home });
 await h.ack; // { status: 'acked' } once the server applied it
+const under = { rtype: 'note', id: 'n1' };
+await notes.create({ id: 'n2', text: 'a reply' }, { parent: under }).ack;
+tab.tree.children('n1'); // [{ rtype: 'note', id: 'n2' }]
 ```
+
+### The tree
+
+Where a document sits is not a field of it: the mesh keeps its parent and its
+place among its siblings, on every peer, apart from what the app writes.
+
+```ts
+notes.create(doc, { parent, before: 'n3' }); // or { after: 'n3' }; default: last
+notes.move('n2', { after: 'n5' });           // next to n5, under n5's parent
+notes.move('n2', { parent });                // elsewhere, with everything below it
+notes.remove('n1');                          // with everything below it
+
+peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDescendant
+```
+
+- Ids are unique across all types. A create with an id in use is refused.
+- A document stays in its home's tree; a move to another home's is refused
+  (`cross-home`).
+- Reordering needs the `update` right, moving to another parent also `create`
+  there, removing `delete` on the document alone.
+- `remove` takes documents of every type and channel. Undo brings the persisted
+  ones back from the home, which keeps removed subtrees in memory
+  (`undo.keepRemoved`).
+- Undo turns back only the fields (and the place) an action changed, and skips
+  the action if one of those was changed since.
+- A durable peer stores `change.place` from `onCommitted` and hands it back:
+  `put(doc, { v, place })`.
 
 ### Class models
 
@@ -56,15 +85,11 @@ instances of the class.
 ```ts
 import { field, model, type ModelFields } from '@fennsorenn/mesh';
 
-@model('note')
+@model('note', { parents: ['home', 'note'] })
 class Note {
   @field('uuid') id!: string;
   @field('string') text!: string;
-  @field('uuid') parentId?: string;
 
-  static parent(d: ModelFields<Note>) {
-    return d.parentId ? { rtype: 'note', id: d.parentId } : { rtype: 'home', id: 'srv' };
-  }
   static validate(d: ModelFields<Note>) {
     if (!d.text) throw new Error('a note needs text');
     return d;

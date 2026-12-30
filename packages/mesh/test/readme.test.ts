@@ -41,6 +41,14 @@ it('README quick start works as written', async () => {
   const under = { rtype: 'note', id: 'n1' };
   await notes.create({ id: 'n2', text: 'a reply' }, { parent: under }).ack;
   expect(tab.tree.children('n1')).toEqual([{ rtype: 'note', id: 'n2' }]);
+  // "The tree", in short
+  await notes.create({ id: 'n3', text: 'x' }, { parent: under, before: 'n2' })
+    .ack;
+  await notes.move('n3', { after: 'n2' }).ack;
+  await notes.move('n2', { parent: home }).ack;
+  expect(tab.tree.children('srv').map((c) => c.id)).toEqual(['n1', 'n2']);
+  await notes.remove('n1').ack;
+  expect(notes.all().map((n) => n.id)).toEqual(['n2']);
 });
 
 it('README class models work as written', async () => {
