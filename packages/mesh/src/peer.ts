@@ -4497,8 +4497,32 @@ export class MeshPeer implements PeerCore {
     if (
       this.deciderFor(col, env.id) === 'self' &&
       (senderId !== env.origin || !env.ack)
-    )
+    ) {
+      // To count where the refused write is held, it must be newer.
+      if (env.v) this.clock.observe(env.v);
       this.issueCanonical(col, env.id);
+    }
+  }
+
+  /** A create without an ack arrived from its writer: tell it how it went.
+   *  Nothing was stored if the document was removed since. If it was, the
+   *  writer gets it back once: it may have let go of it, had its parent been
+   *  removed and brought back meanwhile (else this changes nothing there). */
+  private answerUnacked(
+    peer: string,
+    { col, env, guarded, decider, provisional }: {
+      col: AnyCollection;
+      env: OpEnvelope;
+      guarded: boolean;
+      decider: string;
+      provisional: boolean;
+    }
+  ): void {
+    if (guarded || decider !== 'self' || peer !== env.origin) return;
+    if (env.op !== 'upsert' || env.path) return;
+    if (!col.replica.has(env.id)) return this.tellIfGone(peer, col, env.id);
+    if (provisional && this.holders(col, env.id).includes(peer))
+      this.sendWhole(env.id, peer);
   }
 
   /** `peer`'s write to `id` was refused. The refusal carries what stands; if
@@ -4719,9 +4743,9 @@ export class MeshPeer implements PeerCore {
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
       for (const id of provisional) this.indexRemove(id);
       const told = new Set<string>();
-      for (const { col, env, guarded, decider: d } of items) {
+      for (const { col, env, decider: d } of items) {
         // One that came through a forwarder was restated to all (refuseOp).
-        if (!guarded || d !== 'self' || senderId !== env.origin) continue;
+        if (d !== 'self' || senderId !== env.origin) continue;
         if (told.has(env.id)) continue;
         told.add(env.id);
         this.tellIfGone(senderId, col, env.id);
@@ -5017,6 +5041,7 @@ export class MeshPeer implements PeerCore {
         });
       if (!change) {
         if (it.provisional) this.indexRemove(env.id);
+        this.answerUnacked(senderId, it);
         continue;
       }
       const fwd: OpEnvelope =
@@ -5034,6 +5059,7 @@ export class MeshPeer implements PeerCore {
         it.preRecipients,
         it.guarded ? 'self' : it.decider
       );
+      this.answerUnacked(senderId, it);
     }
     return this.closeSet(set);
   }
@@ -5144,6 +5170,7 @@ export class MeshPeer implements PeerCore {
     );
     if (!change) {
       if (it.provisional) this.indexRemove(env.id);
+      this.answerUnacked(senderId, it);
       return;
     }
     if (env.op === 'remove' && !it.guarded)
@@ -5162,6 +5189,7 @@ export class MeshPeer implements PeerCore {
     // anyway. data === env.data except for validated upserts, so this is a
     // no-op for patch/remove.
     this.relay(col, { ...env, data }, senderId, preRecipients, it.decider);
+    this.answerUnacked(senderId, it);
   }
 
   /** Admission for an incoming op: accepted if the sender is a source of
