@@ -327,3 +327,85 @@ describe('who speaks for what', () => {
     expect(x.notes.get('priv').x).toBe('original');
   });
 });
+
+describe('who a write says it is from', () => {
+  // What S lets its own participants do, a peer elsewhere may not.
+  const forged = async (origin: string, o: object = {}) => {
+    const x = await setup();
+    x.s.grants.grant(atNode('R', 'S', ['note'], RUCD, 'folder'));
+    x.s.grants.grant(atNode('R', 'S#t', ['note'], RUCD, 'folder'));
+    await x.grant({ read: true, update: true, create: true });
+    await x.say(
+      x.op({ id: 'n', data: { id: 'n' }, at: at('R'), origin, ...o })
+    );
+    return x;
+  };
+
+  it.each(['S', 'S#t'])('not from the receiver: %s', async (origin) => {
+    const x = await forged(origin, { ack: '1' });
+    expect(x.acks()).toEqual([['rejected', 'denied']]);
+    expect(x.notes.get('n')).toBeUndefined();
+    // It refuses the set it is in.
+    const y = await setup();
+    await y.grant(CREATE);
+    await y.say({
+      t: 'tx',
+      ops: [
+        y.op({ id: 'a', data: { id: 'a' }, at: at('R'), ack: '1' }),
+        y.op({ id: 'b', data: { id: 'b' }, at: at('R'), ack: '2', origin }),
+      ],
+    });
+    expect(y.acks()).toEqual([
+      ['rejected', 'denied'],
+      ['rejected', 'denied'],
+    ]);
+    expect(y.notes.get('a')).toBeUndefined();
+    // Nor without an ack.
+    expect((await forged(origin)).notes.get('n')).toBeUndefined();
+  });
+
+  it('its own, and what it says is its participant’s, count as before', async () => {
+    for (const origin of ['E', 'E#t']) {
+      const x = await forged(origin, { ack: '1' });
+      if (origin === 'E') expect(x.acks()).toEqual([['acked', undefined]]);
+      else expect(x.acks().length).toBe(1); // by the grants of E#t
+    }
+  });
+});
+
+it('a write that leaves no object is refused', async () => {
+  const x = await setup();
+  await x.grant({ ...CREATE, read: true });
+  await x.say(x.op({ id: 'n', data: { id: 'n' }, at: at('R'), ack: '0' }));
+  const bad: object[] = [null, 5, 'x', [], undefined].flatMap((data) => [
+    { data, at: at('R') },
+    { op: 'patch', data },
+    { op: 'patch', path: '', data },
+    { op: 'fields', data: [{ path: '', value: data }] },
+  ]);
+  bad.push({ op: 'fields', data: [{ path: '', gone: true }] });
+  for (const id of ['n', 'fresh'])
+    for (const [i, o] of bad.entries())
+      await x.say(x.op({ id, ack: `${id}${i}`, ...o }));
+  expect(x.acks().length).toBe(1 + 2 * bad.length);
+  expect(x.acks().slice(1).every(([s]) => s === 'rejected')).toBe(true);
+  expect(x.notes.get('n')).toEqual({ id: 'n' });
+  expect(x.notes.get('fresh')).toBeUndefined();
+});
+
+it('a position that is none is refused', async () => {
+  const x = await setup();
+  await x.grant(CREATE);
+  const bad = ['top', 5, null, {}, { before: 1 }, { before: 'a', after: 'b' }];
+  for (const [i, where] of bad.entries())
+    await x.say(
+      x.op({ id: 'n', data: { id: 'n' }, at: { ...at('R'), where }, ack: `${i}` })
+    );
+  expect(x.acks()).toEqual(bad.map(() => ['rejected', 'no-place']));
+  await x.say(
+    x.op({ id: 'n', data: { id: 'n' }, at: { ...at('R'), where: 'end' }, ack: 'y' })
+  );
+  expect(x.acks().at(-1)).toEqual(['acked', undefined]);
+  // The position is for the home only.
+  expect(x.notes.replica.placeOf('n')).not.toHaveProperty('where');
+});

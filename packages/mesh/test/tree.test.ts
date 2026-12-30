@@ -1002,11 +1002,12 @@ describe('order keys that grow or collide', () => {
     await x.flush();
     for (const { peer, nodes } of x.all) {
       const kids = ids(peer.tree.children('s1'));
-      expect(kids).toEqual(['n1', 'a', 'b', 'n2']);
+      // The later one goes right after n1, as it says.
+      expect(kids).toEqual(['n1', 'b', 'a', 'n2']);
       expect(new Set(kids.map((k) => nodes.replica.placeOf(k)!.order)).size).toBe(4);
     }
-    await x.out(x.a.nodes.create({ id: 'c' }, { before: 'b' }));
-    expect(ids(x.b.peer.tree.children('s1'))).toEqual(['n1', 'a', 'c', 'b', 'n2']);
+    await x.out(x.a.nodes.create({ id: 'c' }, { before: 'a' }));
+    expect(ids(x.b.peer.tree.children('s1'))).toEqual(['n1', 'b', 'c', 'a', 'n2']);
   });
 
   it('a run of appends that meets another’s stays together at the end', async () => {
@@ -1025,8 +1026,8 @@ describe('order keys that grow or collide', () => {
       expect(kids.slice(0, 2)).toEqual(['n1', 'n2']);
       expect(kids.filter((k) => mine.includes(k))).toEqual(mine);
     }
-    // Only the one that shared a key got another.
-    expect(moves).toBe(1);
+    // The home put each where it goes at once.
+    expect(moves).toBe(0);
   });
 });
 

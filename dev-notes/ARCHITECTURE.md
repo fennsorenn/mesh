@@ -23,7 +23,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#lazy-loading) |
 | Class-based models (`@model`, `@field`; optional instances) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#two-forms-a-record-or-a-class) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
-| Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | WIP (built and reviewed on feature/mesh-0.4-tree, not merged) | [modules/mesh.md](modules/mesh.md#placement) |
+| Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
 | TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |

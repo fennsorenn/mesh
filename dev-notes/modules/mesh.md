@@ -8,9 +8,7 @@ the writer's tree, the version check, and vspark's blob transfer. Tests:
 `packages/mesh/test/` (core), `packages/mesh-transports/test/` (WS pair, WebRTC
 with a fake `RTCPeerConnection`, binary pacing).
 
-**WIP (0.4, phase M1):** the mesh manages the tree. Built on
-`feature/mesh-0.4-tree`, in review, not merged into `dev`; this document
-describes that branch. See [Placement](#placement) and [Moving and removing
+**0.4, phase M1 (on `dev`, unreleased):** the mesh manages the tree. See [Placement](#placement) and [Moving and removing
 subtrees](#moving-and-removing-subtrees) and [How peers agree
 again](#how-peers-agree-again-after-refused-and-racing-writes).
 
@@ -431,7 +429,7 @@ belongs to (in vspark: a project).
 ### Placement
 
 **Decided** (user, 2026-12-30): where a document sits is mesh-managed, not an
-app field. Tests: `packages/mesh/test/tree.test.ts`.
+app field. Tests: `packages/mesh/test/tree.test.ts`, `placement.test.ts`.
 
 - **`Place`** (`containment.ts`) is `{ parent: NodeRef | null, order, v }`: the
   parent, a fractional order key among all children of that parent whatever
@@ -447,9 +445,10 @@ app field. Tests: `packages/mesh/test/tree.test.ts`.
   under, as plain data (default `['home']`; `[]` for `home` itself).
   `ordered: false` turns sibling order off; a type with no retained channel
   never has one.
-- **Writing.** `create(doc, { parent, before, after })` and
-  `move(id, { parent, before, after })`. A sibling implies its parent; with no
-  sibling the document goes last. **Default parent (decided**, user,
+- **Writing.** `create(doc, { parent, at, before, after })` and
+  `move(id, { parent, at, before, after })`: one position, `at: 'start'`,
+  `at: 'end'` (the default), right `before` or right `after` a sibling. A
+  sibling implies its parent. **Default parent (decided**, user,
   2026-12-30): the writing peer's own home, so on a tab the tab's short-lived
   home. Name a parent for anything the server should decide or keep. A create
   of an id already held replaces the document and moves it only if a place is
@@ -468,6 +467,27 @@ app field. Tests: `packages/mesh/test/tree.test.ts`.
   sends a document whose id an unconfirmed create here uses in the same tree,
   the local one makes way at once (`yieldId`); should the home accept it after
   all, the ack brings it back.
+- **The home places by intent (decided**, user, 2026-12-30). A create or move
+  carries the position it means (`Place.where`: `'start'`, `'end'`,
+  `{ before }`, `{ after }`) beside the key its writer made from the siblings it
+  sees. The home keeps that key if it sorts there among all siblings, else picks
+  one (`settlePlace`, `orderAt`). The writer still gets `acked`: it landed where
+  it meant to.
+  - The home's place is stamped a hair above the write (`settledStamp`: the same
+    time and count, `+` after the name). Wherever the writer's key shows
+    already, the home's wins by ordinary LWW (`tellPlace` sends it back as a
+    move), and it loses to whatever the writer does next, so a second quick
+    move isn't undone by the correction of the first. Undo entries take over the
+    new place (`noteSettled`).
+  - The home looks up neighbours only (first and last child, the ones next to a
+    given one: `firstChild`, `lastChild`, `neighbours` in `containment.ts`),
+    never the whole list. **Until M9** those see what is in memory: under a
+    parent whose children are partly in storage, "last" is last of the loaded
+    ones. From M9 a storage adapter answers.
+  - *Inferred:* when the sibling named is gone from there by the time the write
+    arrives, the writer's key stands; the write isn't refused.
+  - Undo sends the exact key, or a position where the siblings got other keys
+    since.
 - **Order keys** stay short: appends and prepends count in a fixed width, so
   only repeated inserts into one gap grow a key. Equal keys (concurrent
   inserts) tie by id. The deciding home sets them right after the set
@@ -488,7 +508,8 @@ observer, 0.4 M7):
 | `parent-not-allowed` | the type may not sit under that type |
 | `parent-mismatch` | the parent's id belongs to a document of another type |
 | `parent-removed` | the parent was removed |
-| `parent-unknown` | the deciding peer doesn't hold the new parent of a held document |
+| `parent-unknown` | the home never saw the parent (**decided**, user, 2026-12-30, for creates as for moves); one created earlier in the same batch counts as known. `incomplete` if the parent may be in storage |
+| `two-positions` | more than one of `at`, `before`, `after` |
 | `not-a-sibling` | `before` / `after` isn't held, or sits under another parent |
 | `not-found` | a move of a document that isn't held (the home also refuses a field write to one) |
 | `cycle` | the new parent is the document or sits below it |
@@ -624,8 +645,8 @@ Rules for unstored documents (`placeUnstored` and `dropUnstoredPlace` in `peer.t
 ### Writes (apply local → fan out → ack lifecycle)
 
 ```ts
-collection.create(doc: T, { parent?, before?, after? }): WriteHandle // see Placement
-collection.move(id, { parent?, before?, after? }): WriteHandle       // with everything below it
+collection.create(doc: T, { parent?, at?, before?, after? }): WriteHandle // see Placement
+collection.move(id, { parent?, at?, before?, after? }): WriteHandle  // with everything below it
 collection.update(id, partial: Partial<T>): WriteHandle  // path merge
 collection.set(id, path: string, value): WriteHandle     // single cell
 collection.remove(id): WriteHandle           // id and everything below it, one write
@@ -800,6 +821,12 @@ it for free, collaboration-safe by construction.
   left, when somebody else moved a document it moved, or, for a create, when
   others put persisted documents below it (undoing would take them along).
   `naive` always applies.
+- **A refused undo** (or redo) restores nothing, so `undo()` returns false, logs
+  the reason with `console.error`, and there is nothing to redo. That covers what
+  this peer can tell itself, such as undoing a removal without the right to
+  create. Where only the home knows, `undo()` has returned true by then: the
+  refusal is logged and the redo step goes when it arrives (`replayRefused`).
+  The peer-wide outcome observer (decision 27) is to carry both.
 - **API:** `undo()`, `redo()`, `canUndo()`, `canRedo()`, `undoStatus()`,
   `clearUndoHistory()`, `onUndoChange(cb)`, `recordUndoStep(step)`. Test
   matrix in `packages/mesh/test/undo.test.ts`.
@@ -1505,7 +1532,13 @@ provisionally where its op puts it before admission, which is what makes `create
 root and below". A write that gives a document a new parent also needs
 `create` at the new parent, as for a new child, so a grantee can't move a
 document out of its root, nor the root itself (vspark 18dffb28). A refused
-guarded write is nacked with `reason: 'denied'`. Replies to requests are
+guarded write is nacked with `reason: 'denied'`. A write that claims to come
+from the receiving peer or one of its own participants, sent by someone else, is
+refused whatever the grants. Other claimed origins are taken at their word:
+**decided** (user, 2026-12-30), forwards are dumb and trust doesn't depend on
+the path, so proof of origin comes with signed writes (0.4 M4/M8). A write that
+would leave something other than an object as the document is refused
+(`malformed`). Replies to requests are
 handled before admission: they never touch the replica, and the requester
 accepts only its addressee's answer.
 
@@ -2130,7 +2163,8 @@ TREE_FUZZ_FROM=<seed> TREE_FUZZ_SEEDS=1 TREE_FUZZ_TRACE=1 pnpm exec vitest run t
 `twoServers.ts` is the same for two servers: A shares a node with B, and both
 have tabs. A test is a script of steps (plain data). `passedOn.test.ts` holds
 the named ones, and `twoServersFuzz.test.ts` makes random ones, in every third
-seed with a tab that subscribes to a part of A's home. A failure prints its
+seed with a tab that subscribes to a part of A's home, in every fourth with
+parts that B and its tabs can't see. A failure prints its
 script: cut it down and add it to `passedOn.test.ts`.
 
 ```
@@ -2144,8 +2178,25 @@ types only.
 **Known gap** (seed 139 with `TWO_FUZZ_DROPS=ab,bt,aa`): a tab writes on a
 channel without acks while its link is down, and its server's link to the home
 is down too. When the tab reconnects first, its server can't vouch for the
-home's tree yet, so the tab keeps the value, and nobody else ever has it. It
+home's tree yet, so the tab keeps the value, and nobody else ever has it. The
+same with a removal that times out then, of a document the home never got: the
+tab brings it back, alone. It
 goes when the tab's subscription is next answered in full.
+
+**Known gap** (random edits, about 1 run in 900): a write without an ack crosses
+the removal of the node it goes under, or the refusal of the batch it is in.
+Another write brings the document back at the home, and one peer that has just
+let go of it doesn't get it again until its subscription is next answered. Two
+scripts:
+
+```
+s2 below n0; n3 below n1 (B). A#a removes n1, B#u moves s2 below n3, A moves s2 to R: B#u lacks s2.
+B#t in one batch: n23 below n14, s24 after n14; A removes n14; B#t creates s24 again: B and its tabs lack s24.
+```
+
+**Known gap:** a document created below a parent that a subscriber isn't shown
+(its type isn't granted) reaches it with the next snapshot, not at once, unless
+that parent is the root of its grant.
 
 ## Data shapes
 

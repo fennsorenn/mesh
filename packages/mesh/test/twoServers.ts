@@ -74,9 +74,12 @@ export interface WorldOptions {
   ackMs?: number;
   /** A#a subscribes to R only, and A holds a node X outside of it. */
   outside?: boolean;
+  /** B and its tabs get no parts: they place documents among siblings they
+   *  don't all see. */
+  hidden?: boolean;
 }
 
-export async function twoServers({ ackMs, outside }: WorldOptions = {}) {
+export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) {
   let ms = 1_000_000;
   const links: Record<LinkName, LoopbackPair> = {
     ab: createLoopbackPair('A', 'B'),
@@ -113,9 +116,10 @@ export async function twoServers({ ackMs, outside }: WorldOptions = {}) {
   A.collection<Doc>('node').create({ id: 'R' }, { parent: home('A') });
   if (outside)
     A.collection<Doc>('node').create({ id: 'X' }, { parent: home('A') });
-  A.grants.grant({ grantee: 'B', root: R, types: TYPES, rights: RUCD });
+  const shared = TYPES.filter((t) => !hidden || t !== 'part');
+  A.grants.grant({ grantee: 'B', root: R, types: shared, rights: RUCD });
   await flushAll();
-  void B.subscribe({ types: TYPES, root: R });
+  void B.subscribe({ types: shared, root: R });
   void peers['A#a'].subscribe({ types: TYPES, root: outside ? R : undefined });
   for (const t of ['B#t', 'B#u'] as const)
     void peers[t].subscribe({ types: [...TYPES, SHARE_RTYPE] });
@@ -159,16 +163,22 @@ export async function twoServers({ ackMs, outside }: WorldOptions = {}) {
   };
 
   /** What `p` holds below `root`: values, places and sibling order. */
-  const view = (p: MeshPeer, root: string) => {
+  const view = (p: MeshPeer, root: string, types: string[]) => {
     const docs: Record<string, unknown> = {};
-    for (const t of TYPES)
+    for (const t of types)
       for (const d of p.collection<Doc>(t).all()) {
         if (d.id !== root && !p.tree.isDescendant(d.id, root)) continue;
         const at = p.collection<Doc>(t).replica.placeOf(d.id);
         docs[d.id] = { t, d, under: at?.parent?.id, order: at?.order };
       }
     const order = Object.fromEntries(
-      Object.keys(docs).map((id) => [id, p.tree.children(id).map((c) => c.id)])
+      Object.keys(docs).map((id) => [
+        id,
+        p.tree
+          .children(id)
+          .filter((c) => types.includes(c.rtype))
+          .map((c) => c.id),
+      ])
     );
     return { docs, order };
   };
@@ -185,7 +195,11 @@ export async function twoServers({ ackMs, outside }: WorldOptions = {}) {
     const open = writes.find((w) => w.outcome === undefined);
     if (open) return `unanswered: ${JSON.stringify(open.edit)}`;
     const same = (n: PeerName, root: string, like: MeshPeer) => {
-      const [got, want] = [view(peers[n], root), view(like, root)];
+      const types = root === 'R' && n !== 'A#a' ? shared : TYPES;
+      const [got, want] = [
+        view(peers[n], root, types),
+        view(like, root, types),
+      ];
       if (deepEqual(got, want)) return undefined;
       return `${n} below ${root}:\n${JSON.stringify(got)}\nnot\n${JSON.stringify(want)}`;
     };
@@ -268,7 +282,8 @@ export async function playRandom(
     const sib = pick(p);
     if (sib && r(3) === 0) return r(2) ? { before: sib.id } : { after: sib.id };
     const into = pick(p, ['node']);
-    return under(into && r(5) ? into.id : 'R');
+    const to = under(into && r(5) ? into.id : 'R');
+    return r(6) ? to : { ...to, at: 'start' as const };
   };
   const some = (name: PeerName, batched: boolean): Step => {
     const p = w.peers[name];

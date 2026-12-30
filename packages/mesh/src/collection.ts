@@ -51,13 +51,17 @@ export interface WriteOpts {
   to?: string;
 }
 
-/** Where a document goes. */
+/** Where a document goes: a parent and one position under it (`at`, `before`
+ *  or `after`; more than one is refused). The position is what the home of the
+ *  tree goes by, also where it has siblings this peer can't see. */
 export interface PlaceOpts {
   /** The parent document. Default for a create: the writing peer's own home
    *  (a tab's own, on a tab), if the type may sit there. */
   parent?: NodeRef;
-  /** Right before this sibling. Without `before` or `after`, the document
-   *  goes after the parent's last child, whatever its type. */
+  /** Before the parent's first child or after its last, whatever their type.
+   *  Default: `'end'`. */
+  at?: 'start' | 'end';
+  /** Right before this sibling. */
   before?: string;
   /** Right after this sibling. */
   after?: string;
@@ -434,8 +438,8 @@ export class Collection<T extends object> {
   }
 
   /** Put `id` somewhere else, with everything below it: under `to.parent`,
-   *  next to a sibling (whose parent it then gets), or, with neither, last
-   *  among its own siblings. A write like any other: the home of the
+   *  next to a sibling (whose parent it then gets), or, with neither, among
+   *  its own siblings: last, or as `to.at` says. A write like any other: the home of the
    *  document's tree decides it, `validate` sees the new parent
    *  (`ctx.parent`), and it can be undone. It stays in its home's tree
    *  (`cross-home` otherwise). Fields written meanwhile are untouched. */
@@ -443,7 +447,12 @@ export class Collection<T extends object> {
     return this.peer.localWrite(this, {
       op: 'move',
       id,
-      at: { parent: to.parent, before: to.before, after: to.after },
+      at: {
+        parent: to.parent,
+        at: to.at,
+        before: to.before,
+        after: to.after,
+      },
       channel: this.requireRetained('move'),
       undo: opts?.undo,
     });
@@ -851,7 +860,8 @@ export class Collection<T extends object> {
 
 /** The placement part of a write's options, if it has one. */
 function placeOpts(o?: PlaceOpts): PlaceOpts | undefined {
-  if (!o || (!o.parent && o.before === undefined && o.after === undefined))
+  const { parent, at, before, after } = o ?? {};
+  if (!parent && !at && before === undefined && after === undefined)
     return undefined;
-  return { parent: o.parent, before: o.before, after: o.after };
+  return { parent, at, before, after };
 }

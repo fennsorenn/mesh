@@ -241,8 +241,9 @@ describe('homeOf', () => {
 
   it('is undefined for a dangling parent and an unknown doc; a cycle is refused', async () => {
     const { p, docs } = solo();
-    docs.create({ id: 'cached', parentId: 'elsewhere' });
-    docs.create({ id: 'x', parentId: 'y' });
+    // From storage: a create below a parent the home never saw is refused.
+    docs.put({ id: 'cached', parentId: 'elsewhere' }, { v: p.clock.tick() });
+    docs.put({ id: 'x', parentId: 'y' }, { v: p.clock.tick() });
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(await docs.create({ id: 'y', parentId: 'x' }).ack).toMatchObject({
       status: 'rejected',
@@ -519,6 +520,8 @@ describe('a subtree cached under grants from two issuers', () => {
     const A = open(a);
     const C = open(c);
     const B = open(b);
+    for (const p of [a, c])
+      p.collection('project', {}).create({ id: 'P' });
     for (const X of [A, C]) {
       X.scenes.create({ id: 'S', project: 'P', name: 'S' });
       X.nodes.create({ id: 'N', scene: 'S', name: 'n' });

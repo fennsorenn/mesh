@@ -54,7 +54,7 @@ Where a document sits is not a field of it: the mesh keeps its parent and its
 place among its siblings, on every peer, apart from what the app writes.
 
 ```ts
-notes.create(doc, { parent, before: 'n3' }); // or { after: 'n3' }; default: last
+notes.create(doc, { parent, before: 'n3' }); // or { after: 'n3' }, { at: 'start' }; default: last
 notes.move('n2', { after: 'n5' });           // next to n5, under n5's parent
 notes.move('n2', { parent });                // elsewhere, with everything below it
 notes.remove('n1');                          // with everything below it

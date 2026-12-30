@@ -26,6 +26,7 @@ describe('random edits of two servers agree', () => {
         drops: DROPS,
         ackMs: DROPS.length ? 100 : undefined,
         outside: seed % 3 === 0,
+        hidden: seed % 4 === 1,
       });
       if (difference)
         expect.fail(
