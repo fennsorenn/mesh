@@ -3,10 +3,12 @@
  * home parents for collections that would otherwise be parentless, and
  * subscriptions by type.
  */
-import type { Collection, ModelDecl } from '../src/collection.js';
+import type { Collection } from '../src/collection.js';
+import type { ModelClass } from '../src/model.js';
 import type { MeshPeer } from '../src/peer.js';
 import type { GrantInput, NodeRef, Rights } from '../src/sync.js';
 import type { SubscriptionRequest } from '../src/wire.js';
+import { colOf, declare, type Decls } from './declare.js';
 
 export const RUCD: Rights = {
   read: true,
@@ -35,6 +37,17 @@ export const treeParent =
 /** The types the test trees nest (what `placed` lets a type sit under). */
 const TEST_PARENTS = ['home', 'node', 'doc', 'note', 'project', 'scene'];
 
+/** Model classes for types {@link placed} opens. */
+export const placedModels = (types: Decls): ModelClass[] =>
+  declare(
+    Object.fromEntries(
+      Object.entries(types).map(([t, d]) => [
+        t,
+        { parents: TEST_PARENTS, ...d },
+      ])
+    )
+  );
+
 /** A collection whose documents go where `parent` says when they are written
  *  whole (`create`, `set` with no path, `put`), for tests that build a tree
  *  from a field of their documents. The mesh sees an ordinary parent; a null
@@ -42,9 +55,9 @@ const TEST_PARENTS = ['home', 'node', 'doc', 'note', 'project', 'scene'];
 export function placed<T extends { id: string }>(
   peer: MeshPeer,
   rtype: string,
-  { parent, ...decl }: ModelDecl<T> & { parent: (d: T) => NodeRef | null }
+  { parent }: { parent: (d: T) => NodeRef | null }
 ): Collection<T> {
-  const col = peer.collection<T>(rtype, { parents: TEST_PARENTS, ...decl });
+  const col = colOf<T>(peer, rtype);
   const { create, put, set } = {
     create: col.create.bind(col),
     put: col.put.bind(col),

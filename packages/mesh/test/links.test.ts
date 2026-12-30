@@ -23,7 +23,10 @@ import {
   type OpEnvelope,
 } from '../src/wire.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent, RUCD, placed } from './grantShapes.js';
+import { home, homeParent, RUCD, placed, placedModels } from './grantShapes.js';
+import { colOf, hashOf } from './declare.js';
+
+const MODELS = placedModels({ doc: {}, cmd: { channels: ['control'] } });
 
 interface Doc {
   id: string;
@@ -74,19 +77,23 @@ function square() {
   const s1a = link('S1', 'S1#a');
   const s2b = link('S2', 'S2#b');
   const s1 = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S1' },
     transports: [s1s2.a, s1a.a],
   });
   const s2 = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S2' },
     transports: [s1s2.b, s2b.a],
   });
   const atB: { from: string; msg: MeshMessage }[] = [];
   const a = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S1#a' },
     transports: [s1a.b],
   });
   const b = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S2#b' },
     transports: [recorded(s2b.b, atB)],
   });
@@ -174,6 +181,7 @@ describe('sources follow grants', () => {
     const lbZ = t.link('S1', 'S1#z');
     const az = t.link('S1#a', 'S1#z');
     const z = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S1#z' },
       transports: [lbZ.b, az.b],
     });
@@ -232,11 +240,10 @@ describe('link state', () => {
 
   it('an addressed message takes the direct link when there is one', async () => {
     const t = await shared();
-    const cmd = { channels: ['control'], parent };
-    const aCmds = t.a.collection<Doc>('cmd', cmd);
-    const bCmds = t.b.collection<Doc>('cmd', cmd);
-    t.s1.collection<Doc>('cmd', cmd);
-    t.s2.collection<Doc>('cmd', cmd);
+    const aCmds = colOf<Doc>(t.a, 'cmd');
+    const bCmds = colOf<Doc>(t.b, 'cmd');
+    colOf<Doc>(t.s1, 'cmd');
+    colOf<Doc>(t.s2, 'cmd');
     t.s1.grants.grant(grant('S2', 'cmd', { read: true }));
     t.linkDirect();
     await t.flush();
@@ -320,8 +327,9 @@ describe('direct links and grants', () => {
 describe('subscriptions survive reconnects', () => {
   it('are renewed when the link returns, and catch up on what was missed', async () => {
     const lb = createLoopbackPair('S', 'S#t');
-    const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [lb.a] });
+    const s = createMeshPeer({ models: MODELS, identity: { peerId: 'S' }, transports: [lb.a] });
     const t = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S#t' },
       transports: [lb.b],
     });
@@ -361,7 +369,7 @@ function rawPeer(
   let send: (m: MeshMessage) => void = () => {};
   lb.a.start({
     peerConnected: (_id, link) => {
-      link.send({ t: 'version', protocol: MESH_PROTOCOL, models: '0' });
+      link.send({ t: 'version', protocol: MESH_PROTOCOL, models: hashOf(MODELS) });
       send = (m) => link.send(m);
     },
     peerDisconnected: () => {},

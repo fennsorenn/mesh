@@ -44,6 +44,8 @@ export interface ApplyMeta {
 
 export interface AppliedChange<T> {
   op: DocOp | 'ephemeral';
+  /** The document's type: in a base class's collection, which one it is. */
+  rtype: string;
   id: string;
   /** patch/ephemeral: dotted path ('' = whole doc). */
   path?: string;
@@ -161,6 +163,8 @@ export function withoutWrite<T extends object>(
 const MAX_PARKED_PER_ID = 256;
 
 export class Replica<T extends object> {
+  constructor(private readonly rtype = '') {}
+
   private readonly docs = new Map<string, T>();
   private readonly rootStamps = new Map<string, HLC>();
   private readonly pathStamps = new Map<string, Map<string, HLC>>();
@@ -293,7 +297,7 @@ export class Replica<T extends object> {
       doc: this.get(id),
       v,
       place: this.places.get(id),
-      ...metaFields(meta),
+      ...this.about(meta),
     };
   }
 
@@ -320,7 +324,7 @@ export class Replica<T extends object> {
       doc: this.get(id),
       v,
       place: this.places.get(id),
-      ...metaFields(meta),
+      ...this.about(meta),
     };
   }
 
@@ -372,7 +376,7 @@ export class Replica<T extends object> {
       doc: this.get(id),
       v,
       place: this.places.get(id),
-      ...metaFields(meta),
+      ...this.about(meta),
     };
   }
 
@@ -397,7 +401,7 @@ export class Replica<T extends object> {
       doc: this.get(id),
       v,
       place: this.places.get(id),
-      ...metaFields(meta),
+      ...this.about(meta),
     };
   }
 
@@ -430,7 +434,7 @@ export class Replica<T extends object> {
     this.parked.delete(id);
     for (const p of later) this.park(id, p);
     this.tombs.set(id, { v, at: Date.now() });
-    return { op: 'remove', id, v, ...metaFields(meta) };
+    return { op: 'remove', id, v, ...this.about(meta) };
   }
 
   /** Apply one write of whatever kind. */
@@ -480,7 +484,7 @@ export class Replica<T extends object> {
     this.parked.delete(id);
     this.tombs.delete(id);
     if (!had) return null;
-    return { op: 'remove', id, ...metaFields(meta), dropped: true };
+    return { op: 'remove', id, ...this.about(meta), dropped: true };
   }
 
   /** Hydration: give `id`, just put with root stamp `root`, the per-field
@@ -524,7 +528,7 @@ export class Replica<T extends object> {
       id,
       path,
       doc: this.get(id),
-      ...metaFields(meta),
+      ...this.about(meta),
     };
   }
 
@@ -582,16 +586,23 @@ export class Replica<T extends object> {
     if (s.tomb) this.tombs.set(id, { ...s.tomb });
     else this.tombs.delete(id);
     return s.doc === undefined
-      ? { op: 'remove', id, ...metaFields(meta), restored: true }
+      ? { op: 'remove', id, ...this.about(meta), restored: true }
       : {
           op: 'upsert',
           id,
           doc: this.get(id),
           v: s.root,
           place: s.place,
-          ...metaFields(meta),
+          ...this.about(meta),
           restored: true,
         };
+  }
+
+  /** What every change says of where it came from. */
+  private about(meta: ApplyMeta): { rtype: string } & ReturnType<
+    typeof metaFields
+  > {
+    return { rtype: this.rtype, ...metaFields(meta) };
   }
 
   /** Was `id` removed (and not re-created since)? */

@@ -11,7 +11,10 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent, placed } from './grantShapes.js';
+import { home, homeParent, placed, placedModels } from './grantShapes.js';
+import { colOf } from './declare.js';
+
+const MODELS = placedModels({ cmd: { channels: ['control'] }, doc: {} });
 
 interface Cmd {
   id: string;
@@ -39,9 +42,8 @@ function doubled(t: MeshTransport): MeshTransport {
 function star(
   opts: { tabRights?: Record<string, boolean>; double?: string } = {}
 ) {
-  const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [] });
+  const s = createMeshPeer({ models: MODELS, identity: { peerId: 'S' }, transports: [] });
   const sCol = placed<Cmd>(s, 'cmd', {
-    channels: ['control'],
     parent: homeParent('S'),
   });
   // A grant to S's own id covers its tabs.
@@ -58,11 +60,11 @@ function star(
     const lb = createLoopbackPair('S', id);
     s.addTransport(lb.a);
     const peer = createMeshPeer({
+      models: MODELS,
       identity: { peerId: id },
       transports: [opts.double === name ? doubled(lb.b) : lb.b],
     });
     const col = placed<Cmd>(peer, 'cmd', {
-      channels: ['control'],
       parent: homeParent('S'),
     });
     tabs[name] = { peer, col };
@@ -163,8 +165,8 @@ describe('control: addressed', () => {
   });
 
   it('refuses addressing on a channel that carries state', () => {
-    const p = createMeshPeer({ identity: { peerId: 'P' } });
-    const col = p.collection<Cmd>('doc');
+    const p = createMeshPeer({ models: MODELS, identity: { peerId: 'P' } });
+    const col = colOf<Cmd>(p, 'doc');
     expect(() => col.set('x', '', { id: 'x' }, { to: 'Q' })).toThrow(
       /unstamped/
     );
@@ -280,6 +282,7 @@ describe('control: request / reply', () => {
     tabs.t3.col.reply(
       {
         op: 'upsert',
+        rtype: 'cmd',
         id: 'x',
         origin: 'S#t1',
         channel: 'control',

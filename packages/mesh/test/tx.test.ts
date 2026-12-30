@@ -11,7 +11,9 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { WriteOutcome } from '../src/collection.js';
 import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage, OpEnvelope } from '../src/wire.js';
-import { home, placed } from './grantShapes.js';
+import { home, placed, placedModels } from './grantShapes.js';
+
+const MODELS = placedModels({ doc: {} });
 
 interface Doc {
   id: string;
@@ -76,24 +78,24 @@ async function star() {
   const atA: MeshMessage[] = [];
   const atB: MeshMessage[] = [];
   const s: MeshPeer = createMeshPeer({
+    models: placedModels({ doc: { validate: rule } }),
     identity: { peerId: 'S' },
     transports: [recording(sa.a, atS), recording(sb.a, atS)],
     ackTimeoutMs: 500,
   });
   const a = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S#a' },
     transports: [recording(sa.b, atA)],
     ackTimeoutMs: 500,
   });
   const b = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S#b' },
     transports: [recording(sb.b, atB)],
     ackTimeoutMs: 500,
   });
-  const sDocs = placed<Doc>(s, 'doc', {
-    parent,
-    validate: rule,
-  });
+  const sDocs = placed<Doc>(s, 'doc', { parent });
   const aDocs = placed<Doc>(a, 'doc', { parent });
   const bDocs = placed<Doc>(b, 'doc', { parent });
   s.grants.grant(everything('S'));
@@ -281,6 +283,7 @@ describe('tx: a batch travels as one message', () => {
     t.pairs.push(lb);
     t.s.addTransport(lb.a);
     const late = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S#late' },
       transports: [lb.b],
     });
@@ -298,28 +301,31 @@ describe('tx: checks see the earlier ops of the set (ValidateContext.store)', ()
    *  inside a tx shows the set's earlier ops. */
   async function guarded() {
     const lb = createLoopbackPair('S', 'S#a');
+    const seen: (Doc | undefined)[] = [];
     const s = createMeshPeer({
+      models: placedModels({
+        doc: {
+          validate: (doc, ctx) => {
+            const d = doc as Doc;
+            if (!d.p) return d;
+            const there = ctx.store.get<Doc>('doc', d.p);
+            seen.push(there);
+            if (!there) throw new Error(`parent ${d.p} not found`);
+            return d;
+          },
+        },
+      }),
       identity: { peerId: 'S' },
       transports: [lb.a],
       ackTimeoutMs: 500,
     });
     const a = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S#a' },
       transports: [lb.b],
       ackTimeoutMs: 500,
     });
-    const seen: (Doc | undefined)[] = [];
-    const sDocs = placed<Doc>(s, 'doc', {
-      parent,
-      validate: (doc, ctx) => {
-        const d = doc as Doc;
-        if (!d.p) return d;
-        const there = ctx.store.get<Doc>('doc', d.p);
-        seen.push(there);
-        if (!there) throw new Error(`parent ${d.p} not found`);
-        return d;
-      },
-    });
+    const sDocs = placed<Doc>(s, 'doc', { parent });
     const aDocs = placed<Doc>(a, 'doc', { parent });
     s.grants.grant(everything('S'));
     const flush = async () => {
@@ -402,26 +408,26 @@ describe('tx: three hops (a space shared one way)', () => {
     const s2t = link('S2', 'S2#t');
     const atS1: MeshMessage[] = [];
     const s1 = createMeshPeer({
+      models: placedModels({ doc: { validate: rule } }),
       identity: { peerId: 'S1' },
       transports: [recording(s1s2.a, atS1)],
       ackTimeoutMs: 500,
     });
     const s2 = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S2' },
       transports: [s1s2.b, s2t.a],
       ackTimeoutMs: 500,
     });
     const t = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S2#t' },
       transports: [s2t.b],
       ackTimeoutMs: 500,
     });
     // The space hangs off S1's home: S1 decides it, wherever it is written.
     const s1Parent = (d: Doc) => (d.p ? { rtype: 'doc', id: d.p } : home('S1'));
-    const s1Docs = placed<Doc>(s1, 'doc', {
-      parent: s1Parent,
-      validate: rule,
-    });
+    const s1Docs = placed<Doc>(s1, 'doc', { parent: s1Parent });
     const s2Docs = placed<Doc>(s2, 'doc', { parent: s1Parent });
     const tDocs = placed<Doc>(t, 'doc', { parent: s1Parent });
     s1Docs.create({ id: 'space', name: 'space' });

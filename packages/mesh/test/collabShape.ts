@@ -13,6 +13,7 @@ import { SHARE_RTYPE, type ShareDoc } from '../src/share.js';
 import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
 import { home, placed } from './grantShapes.js';
+import { declare } from './declare.js';
 
 export interface Doc {
   id: string;
@@ -84,31 +85,37 @@ export async function linked(opts: { mount?: boolean; withC?: boolean } = {}) {
   const sc = link('S', 'C');
   const atA: MeshMessage[] = [];
   const atT: MeshMessage[] = [];
+  const models = declare({
+    doc: { mountOf, parents: ['home', 'doc', 'scene'] },
+  });
   const a = createMeshPeer({
+    models,
     identity: { peerId: 'A' },
     transports: [recording(as.a, atA)],
     ackTimeoutMs: 500,
   });
   const s = createMeshPeer({
+    models,
     identity: { peerId: 'S' },
     transports: [as.b, st.a, ...(opts.withC ? [sc.a] : [])],
     ackTimeoutMs: 500,
   });
   const t = createMeshPeer({
+    models,
     identity: { peerId: 'S#t' },
     transports: [recording(st.b, atT)],
     ackTimeoutMs: 500,
   });
   const c = createMeshPeer({
+    models,
     identity: { peerId: 'C' },
     transports: opts.withC ? [sc.b] : [],
     ackTimeoutMs: 500,
   });
-  const model = { parent, mountOf, parents: ['home', 'doc', 'scene'] };
-  const aDocs = placed<Doc>(a, 'doc', model);
-  const sDocs = placed<Doc>(s, 'doc', model);
-  const tDocs = placed<Doc>(t, 'doc', model);
-  const cDocs = placed<Doc>(c, 'doc', model);
+  const aDocs = placed<Doc>(a, 'doc', { parent });
+  const sDocs = placed<Doc>(s, 'doc', { parent });
+  const tDocs = placed<Doc>(t, 'doc', { parent });
+  const cDocs = placed<Doc>(c, 'doc', { parent });
   aDocs.create({ id: 'space', name: 'space' });
   aDocs.create({ id: 'inner', p: 'space', name: 'inner' });
   aDocs.create({ id: 'leaf', p: 'inner', name: 'leaf' });
@@ -160,7 +167,7 @@ export async function linked(opts: { mount?: boolean; withC?: boolean } = {}) {
     flush,
     mount,
     mountId: 'mount',
-    shares: s.collection<ShareDoc>(SHARE_RTYPE),
+    shares: s.collection(SHARE_RTYPE),
     as,
     st,
     sc,

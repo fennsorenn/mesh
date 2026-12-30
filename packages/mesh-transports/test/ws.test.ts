@@ -8,6 +8,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   blobSource,
   createMeshPeer,
+  field,
+  model,
   type Collection,
   type MeshPeer,
 } from '@fennsorenn/mesh';
@@ -15,10 +17,14 @@ import { makeClientParticipantId } from '@fennsorenn/mesh';
 import { WsServerTransport } from '../src/wsServer.js';
 import { WsBackendTransport } from '../src/wsClient.js';
 
-interface Node {
-  id: string;
-  name: string;
-  [k: string]: unknown;
+@model('node')
+class Node {
+  @field('string') id!: string;
+  @field('string') name!: string;
+  /** A blob each. */
+  @field('json') audio?: unknown;
+  @field('json') thumb?: unknown;
+  @field('json') pack?: unknown;
 }
 
 const SERVER_ID = 'srv-1';
@@ -63,9 +69,10 @@ beforeAll(async () => {
 
   backend = createMeshPeer({
     identity: { peerId: SERVER_ID },
+    models: [Node],
     transports: [transport],
   });
-  serverNodes = backend.collection<Node>('node');
+  serverNodes = backend.collection(Node);
   serverNodes.onCommitted((c) => {
     if (c.op === 'remove') db.delete(c.id);
     else db.set(c.id, c.doc as Node);
@@ -81,6 +88,7 @@ beforeAll(async () => {
   const participantId = makeClientParticipantId(SERVER_ID, 'tab-1');
   tab = createMeshPeer({
     identity: { peerId: participantId },
+    models: [Node],
     transports: [
       new WsBackendTransport({
         url: `ws://127.0.0.1:${port}/mesh`,
@@ -91,7 +99,7 @@ beforeAll(async () => {
       }),
     ],
   });
-  tabNodes = tab.collection<Node>('node');
+  tabNodes = tab.collection(Node);
   await waitFor(() => tab.status().peers.some((p) => p.id === SERVER_ID));
 });
 
@@ -208,6 +216,7 @@ describe('ws transport authentication', () => {
     const participantId = makeClientParticipantId(SERVER_ID, 'tab-2');
     const second = createMeshPeer({
       identity: { peerId: participantId },
+      models: [Node],
       transports: [
         new WsBackendTransport({
           url: `ws://127.0.0.1:${port}/mesh`,
@@ -260,6 +269,7 @@ describe('ws transport: one socket per participant', () => {
     const open = () => {
       const peer = createMeshPeer({
         identity: { peerId: participantId },
+        models: [Node],
         transports: [
           new WsBackendTransport({
             url: `ws://127.0.0.1:${port}/mesh`,
@@ -270,7 +280,7 @@ describe('ws transport: one socket per participant', () => {
           }),
         ],
       });
-      return { peer, nodes: peer.collection<Node>('node') };
+      return { peer, nodes: peer.collection(Node) };
     };
     const older = open();
     await older.peer.subscribe(sub);

@@ -24,7 +24,10 @@ import {
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
-import { home, homeParent, placed } from './grantShapes.js';
+import { home, homeParent, placed, placedModels } from './grantShapes.js';
+import { colOf } from './declare.js';
+
+const MODELS = placedModels({ cue: { channels: ['control'] }, doc: {}, cmd: { channels: ['control'] } });
 
 interface Doc {
   id: string;
@@ -63,13 +66,14 @@ const under = (server: string, rtype: string) => ({
 /** Server S with tabs S#t1, S#t2; `cue` on control, `doc` committed. */
 function star(opts: { now?: () => number; store?: BlobStore } = {}) {
   const s = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S' },
     transports: [],
     now: opts.now,
     blobStore: opts.store,
   });
   const parent = homeParent('S');
-  const sCue = placed<Doc>(s, 'cue', { channels: ['control'], parent });
+  const sCue = placed<Doc>(s, 'cue', { parent });
   const sDoc = placed<Doc>(s, 'doc', { parent });
   const gids: Record<string, string> = {};
   for (const rtype of ['cue', 'doc'])
@@ -87,14 +91,12 @@ function star(opts: { now?: () => number; store?: BlobStore } = {}) {
     const lb = createLoopbackPair('S', id);
     s.addTransport(lb.a);
     const peer = createMeshPeer({
+      models: MODELS,
       identity: { peerId: id },
       transports: [lb.b],
     });
     cols[name] = {
-      cue: placed<Doc>(peer, 'cue', {
-        channels: ['control'],
-        parent,
-      }),
+      cue: placed<Doc>(peer, 'cue', { parent }),
       doc: placed<Doc>(peer, 'doc', { parent }),
     };
     tabs[name] = peer;
@@ -248,21 +250,21 @@ describe('blobs over the mesh', () => {
 
   it('a tab of another server gets it through its own server (pull-through)', async () => {
     // A ── B ── B#t
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [] });
     const ab = createLoopbackPair('A', 'B');
     a.addTransport(ab.a);
     b.addTransport(ab.b);
     const bt = createLoopbackPair('B', 'B#t');
     b.addTransport(bt.a);
     const t = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'B#t' },
       transports: [bt.b],
     });
-    const cue = { channels: ['control'], parent: homeParent('A') };
-    const aCue = a.collection<Doc>('cue', cue);
-    b.collection<Doc>('cue', cue);
-    const tCue = t.collection<Doc>('cue', cue);
+    const aCue = colOf<Doc>(a, 'cue');
+    colOf<Doc>(b, 'cue');
+    const tCue = colOf<Doc>(t, 'cue');
     a.grants.grant({
       grantee: 'B',
       ...under('A', 'cue'),
@@ -331,8 +333,7 @@ describe('streaming blobs', () => {
   it('a tab uploads a large blob from a Blob and the server streams it in', async () => {
     const { s, tabs, flush } = star();
     await flush(); // links up (hello) and grants delivered before the request
-    const cmd = { channels: ['control'], parent: homeParent('S') };
-    const sCmd = s.collection<Doc>('cmd', cmd);
+    const sCmd = colOf<Doc>(s, 'cmd');
     s.grants.grant({
       grantee: 'S',
       ...under('S', 'cmd'),
@@ -350,7 +351,7 @@ describe('streaming blobs', () => {
           sCmd.reply(change, { id: change.id, ok: true });
         });
     });
-    const tCmd = tabs.t1.collection<Doc>('cmd', cmd);
+    const tCmd = colOf<Doc>(tabs.t1, 'cmd');
     // More than one window, not a multiple of the chunk size.
     const bytes = bytesOf(BLOB_CHUNK_BYTES * (BLOB_WINDOW_CHUNKS + 5) + 999, 3);
     const ref = await tabs.t1.blobs.putStream(

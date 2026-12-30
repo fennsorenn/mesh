@@ -5,27 +5,27 @@ import {
   createMeshPeer,
   field,
   model,
-  type ModelDecl,
   type ModelFields,
 } from '../src/index.js';
 
 it('README quick start works as written', async () => {
-  const models: Record<string, ModelDecl<any>> = {
-    note: { parents: ['home', 'note'] },
-  };
+  @model('note', { parents: ['home', 'note'] })
+  class Note {
+    @field('uuid') id!: string;
+    @field('string') text!: string;
+  }
   const link = createLoopbackPair('srv', 'srv#tab1');
   const server = createMeshPeer({
     identity: { peerId: 'srv' },
-    models,
+    models: [Note],
     transports: [link.a],
   });
   const tab = createMeshPeer({
     identity: { peerId: 'srv#tab1' },
-    models,
+    models: [Note],
     transports: [link.b],
   });
 
-  server.collection('note');
   server.grants.grant({
     grantee: 'srv',
     root: { rtype: 'home', id: 'srv' },
@@ -33,7 +33,7 @@ it('README quick start works as written', async () => {
     rights: { read: true, update: true, create: true, delete: true },
   });
 
-  const notes = tab.collection<{ id: string; text: string }>('note');
+  const notes = tab.collection(Note);
   await tab.subscribe({ types: ['note'] });
   const home = { rtype: 'home', id: 'srv' };
   const h = notes.create({ id: 'n1', text: 'hello' }, { parent: home });
@@ -74,7 +74,6 @@ it('README class models work as written', async () => {
     models: [Note],
     transports: [link.b],
   });
-  server.collection(Note);
   server.grants.grant({
     grantee: 'srv',
     root: { rtype: 'home', id: 'srv' },

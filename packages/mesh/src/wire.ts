@@ -305,7 +305,7 @@ export interface DropMsg {
 }
 
 /** The first message on every new link, both ways: which mesh protocol and
- *  which application models the sender speaks. Nothing else flows over the
+ *  which document types and channels the sender declares. Nothing else flows over the
  *  link until both sides have sent theirs and they match; on a mismatch the
  *  link stays unused and `MeshStatus.incompatible` reports it. Peers upgrade
  *  together: there is no negotiation of features. */
@@ -313,7 +313,8 @@ export interface VersionMsg {
   t: 'version';
   /** {@link MESH_PROTOCOL} of the sender's mesh package. */
   protocol: number;
-  /** The application's models version (`MeshPeerConfig.modelsVersion`). */
+  /** The hash of the sender's declarations: its document types and channels,
+   *  and `MeshPeerConfig.modelsVersion` (see `declarationHash`). */
   models: string;
 }
 

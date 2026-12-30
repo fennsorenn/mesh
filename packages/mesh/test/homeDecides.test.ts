@@ -16,7 +16,17 @@ import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
 import { shareIdFor } from '../src/sync.js';
 import { SHARE_RTYPE } from '../src/share.js';
-import { atHome, home, RUCD, placed } from './grantShapes.js';
+import { atHome, home, RUCD, placed, placedModels } from './grantShapes.js';
+
+const DECLS = {
+  project: {},
+  scene: {},
+  node: {},
+  vp: {},
+  doc: {},
+  ro: { channels: ['runtime'] },
+};
+const MODELS = placedModels(DECLS);
 
 interface Doc {
   id: string;
@@ -91,7 +101,29 @@ async function collab() {
   const commits: string[] = [];
   const afterLog: string[] = [];
   const seen: Seen[] = [];
+  /** What a node's validate sees, on peer `at`. */
+  const watch =
+    (at: string) =>
+    (doc: unknown, ctx: ValidateContext<Doc>): Doc => {
+      const d = doc as Doc;
+      seen.push({
+        peer: at,
+        id: d.id,
+        decides: ctx.decides,
+        parent: d.parentId ? ctx.store.get('node', d.parentId) : undefined,
+        inScene: d.scene ? ctx.store.descendants(d.scene, 'node').sort() : [],
+        removedThere: d.scene
+          ? ctx.store.get('node', 'N2') === undefined
+          : undefined,
+      });
+      if (ctx.decides && d.name === 'refused') throw new Error('refused');
+      ctx.afterCommit(() => afterLog.push(`${at}:${d.id}`));
+      return d;
+    };
+  const watched = (at: string) =>
+    placedModels({ ...DECLS, node: { validate: watch(at) } });
   const a = createMeshPeer({
+    models: watched('A'),
     identity: { peerId: 'A' },
     transports: [ab.a, ata.a],
     ackTimeoutMs: 500,
@@ -107,48 +139,29 @@ async function collab() {
     },
   });
   const b = createMeshPeer({
+    models: watched('B'),
     identity: { peerId: 'B' },
     transports: [recording(ab.b, atB), recording(bt.a, atB)],
     ackTimeoutMs: 500,
   });
   const t = createMeshPeer({
+    models: watched('B#t'),
     identity: { peerId: 'B#t' },
     transports: [bt.b],
     ackTimeoutMs: 500,
   });
   const ta = createMeshPeer({
+    models: watched('A#ta'),
     identity: { peerId: 'A#ta' },
     transports: [ata.b],
     ackTimeoutMs: 500,
   });
-  /** What a node's validate sees, on peer `p`. */
-  const watch =
-    (p: MeshPeer) =>
-    (doc: unknown, ctx: ValidateContext<Doc>): Doc => {
-      const d = doc as Doc;
-      seen.push({
-        peer: p.id,
-        id: d.id,
-        decides: ctx.decides,
-        parent: d.parentId ? ctx.store.get('node', d.parentId) : undefined,
-        inScene: d.scene ? ctx.store.descendants(d.scene, 'node').sort() : [],
-        removedThere: d.scene
-          ? ctx.store.get('node', 'N2') === undefined
-          : undefined,
-      });
-      if (ctx.decides && d.name === 'refused') throw new Error('refused');
-      ctx.afterCommit(() => afterLog.push(`${p.id}:${d.id}`));
-      return d;
-    };
   const open = (p: MeshPeer) => ({
     projects: placed<Doc>(p, 'project', { parent: projectParent }),
     scenes: placed<Doc>(p, 'scene', { parent: sceneParent }),
-    nodes: placed<Doc>(p, 'node', {
-      parent: nodeParent,
-      validate: watch(p),
-    }),
+    nodes: placed<Doc>(p, 'node', { parent: nodeParent }),
     vps: placed<Doc>(p, 'vp', { parent: vpParent }),
-    ros: placed<Doc>(p, 'ro', { parent: roParent, channels: ['runtime'] }),
+    ros: placed<Doc>(p, 'ro', { parent: roParent }),
   });
   const A = open(a);
   const B = open(b);
@@ -215,7 +228,7 @@ async function collab() {
 
 describe('homeOf', () => {
   function solo() {
-    const p = createMeshPeer({ identity: { peerId: 'P' } });
+    const p = createMeshPeer({ models: MODELS, identity: { peerId: 'P' } });
     const docs = placed<Doc>(p, 'doc', {
       parent: (d) =>
         d.parentId
@@ -504,9 +517,10 @@ describe('a subtree cached under grants from two issuers', () => {
     };
     const ab = link('A', 'B');
     const cb = link('C', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [ab.a] });
-    const c = createMeshPeer({ identity: { peerId: 'C' }, transports: [cb.a] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [ab.a] });
+    const c = createMeshPeer({ models: MODELS, identity: { peerId: 'C' }, transports: [cb.a] });
     const b = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'B' },
       transports: [ab.b, cb.b],
     });
@@ -521,7 +535,7 @@ describe('a subtree cached under grants from two issuers', () => {
     const C = open(c);
     const B = open(b);
     for (const p of [a, c])
-      p.collection('project', {}).create({ id: 'P' });
+      p.collection('project').create({ id: 'P' });
     for (const X of [A, C]) {
       X.scenes.create({ id: 'S', project: 'P', name: 'S' });
       X.nodes.create({ id: 'N', scene: 'S', name: 'n' });

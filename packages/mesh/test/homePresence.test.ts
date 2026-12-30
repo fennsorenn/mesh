@@ -15,6 +15,7 @@ import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport, TransportHandlers } from '../src/transport.js';
 import { HOME_RTYPE } from '../src/home.js';
 import { home } from './grantShapes.js';
+import { declare, colOf } from './declare.js';
 
 interface Vp {
   id: string;
@@ -47,14 +48,13 @@ async function topology(opts: { tabNow?: () => number } = {}) {
       await new Promise((r) => setTimeout(r, 20));
     }
   };
-  const cfg = { models: MODELS, clockHandshakeTimeoutMs: 50 };
+  const cfg = { models: declare(MODELS), clockHandshakeTimeoutMs: 50 };
   const startS = (links: LoopbackPair[]) => {
     const s = createMeshPeer({
       identity: { peerId: 'S' },
       transports: links.map((l) => l.a),
       ...cfg,
     });
-    s.collection('vp');
     // Every tab may read every page's presence (tab homes count as below
     // the server's home).
     s.grants.grant({
@@ -77,7 +77,6 @@ async function topology(opts: { tabNow?: () => number } = {}) {
     transports: [su1.b, su2.b],
     ...cfg,
   });
-  for (const p of [t, u]) p.collection('vp');
   await flush();
   await Promise.all([t, u].map((p) => p.subscribe({ types: ['vp'] })));
   await flush();
@@ -89,7 +88,7 @@ async function topology(opts: { tabNow?: () => number } = {}) {
     u,
     st1,
     flush,
-    vp: (p: MeshPeer) => p.collection<Vp>('vp'),
+    vp: (p: MeshPeer) => colOf<Vp>(p, 'vp'),
     /** The server restarts: a fresh peer, nothing hydrated (runtime). */
     async restartS() {
       st1.disconnect();
@@ -204,8 +203,8 @@ describe('presence on the home document', () => {
 
   it('a new leg of the server’s cache of a tab home drops what the tab removed in the gap', async () => {
     // The server's interest in T's home gets a new leg while T stays
-    // linked (the server opens another retained type the home grant names:
-    // unsubscribe, then subscribe again). T removes its presence between
+    // linked (T's home grant names other types than before: unsubscribe,
+    // then subscribe again). T removes its presence between
     // the two: no op reaches the server, so only T's complete snapshot can
     // say it is gone: the document's own home's snapshot decides.
     const models: Record<string, ModelDecl<any>> = {
@@ -240,7 +239,7 @@ describe('presence on the home document', () => {
         await new Promise((r) => setTimeout(r, 20));
       }
     };
-    const cfg = { models, clockHandshakeTimeoutMs: 50 };
+    const cfg = { models: declare(models), clockHandshakeTimeoutMs: 50 };
     const s = createMeshPeer({
       identity: { peerId: 'S' },
       transports: [lb.a],
@@ -252,27 +251,30 @@ describe('presence on the home document', () => {
       ...cfg,
     });
     try {
-      s.collection('vp');
-      t.collection('vp');
-      t.collection('vq');
       await flush();
-      t.collection<Vp>('vp').set(
+      colOf<Vp>(t, 'vp').set(
         'vp:' + T,
         '',
         { id: 'vp:' + T, scene: 'A' },
         { channel: 'runtime' }
       );
       await flush();
-      expect(s.collection<Vp>('vp').get('vp:' + T)).toMatchObject({
+      expect(colOf<Vp>(s, 'vp').get('vp:' + T)).toMatchObject({
         scene: 'A',
       });
       beforeSub = () =>
-        t.collection<Vp>('vp').remove('vp:' + T, { channel: 'runtime' });
-      s.collection('vq');
+        colOf<Vp>(t, 'vp').remove('vp:' + T, { channel: 'runtime' });
+      t.grants.grant({
+        id: 'home:' + T,
+        grantee: 'S',
+        root: home(T),
+        types: ['home', 'vp'],
+        rights: { read: true },
+      });
       await flush();
       expect(beforeSub).toBeNull();
-      expect(t.collection<Vp>('vp').get('vp:' + T)).toBeUndefined();
-      expect(s.collection<Vp>('vp').get('vp:' + T)).toBeUndefined();
+      expect(colOf<Vp>(t, 'vp').get('vp:' + T)).toBeUndefined();
+      expect(colOf<Vp>(s, 'vp').get('vp:' + T)).toBeUndefined();
     } finally {
       s.close();
       t.close();

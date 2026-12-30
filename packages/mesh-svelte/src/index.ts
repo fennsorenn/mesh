@@ -15,7 +15,7 @@
  *   useMeshField                  meshField(...) → { value, preview, commit, set, attrs }
  *   useMeshStatus / useCanWrite   meshStatus(peer) / meshCanWrite(peer, col)
  *   MeshProvider / useMesh /      setMeshContext(peer) / getMesh() /
- *     useCollection / useMeshCanWrite  getCollection(rtype) / getCanWrite(col)
+ *     useCollection / useMeshCanWrite  getCollection(model) / getCanWrite(col)
  */
 export {
   MeshSelector,

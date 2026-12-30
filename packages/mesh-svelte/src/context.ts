@@ -1,11 +1,16 @@
 /**
  * The peer as the app's store: provide it once from a root component
  * (`setMeshContext(peer)`), then reach it and its collections from any
- * descendant (`getMesh()`, `getCollection('note')`). Like all Svelte context,
+ * descendant (`getMesh()`, `getCollection(Note)`). Like all Svelte context,
  * these must be called during component initialisation.
  */
 import { getContext, hasContext, setContext } from 'svelte';
-import type { Collection, MeshPeer } from '@fennsorenn/mesh';
+import type {
+  Collection,
+  MeshPeer,
+  ModelClass,
+  ModelRead,
+} from '@fennsorenn/mesh';
 import type { Reactive } from './selector.js';
 import { meshCanWrite } from './status.js';
 
@@ -23,11 +28,16 @@ export function getMesh(): MeshPeer {
   return getContext<MeshPeer>(KEY);
 }
 
-/** A collection of the provided peer, by name. */
-export function getCollection<T extends object = Record<string, unknown>>(
+/** A collection of the provided peer, typed by its model class (by name: of
+ *  untyped documents). */
+export function getCollection<C extends ModelClass>(
+  model: C
+): Collection<ModelRead<C>>;
+export function getCollection(
   rtype: string
-): Collection<T> {
-  return getMesh().collection<T>(rtype);
+): Collection<Record<string, unknown>>;
+export function getCollection(model: string | ModelClass): Collection<any> {
+  return getMesh().collection(model as ModelClass);
 }
 
 /** `meshCanWrite` against the provided peer (mesh-react's `useMeshCanWrite`). */

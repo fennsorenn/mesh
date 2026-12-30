@@ -10,7 +10,18 @@ import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent, RUCD, placed } from './grantShapes.js';
+import { home, homeParent, RUCD, placed, placedModels } from './grantShapes.js';
+import { colOf, declare } from './declare.js';
+
+const MODELS = placedModels({
+  node: {},
+  beh: {},
+  guarded: {
+    validate: () => {
+      throw new Error('nope');
+    },
+  },
+});
 
 interface Node {
   id: string;
@@ -22,8 +33,8 @@ interface Node {
 /** A peer that decides its own writes (no home in the chain, no upstream),
  *  no transport — committed local writes resolve inline. */
 function solo(undo?: { depth?: number; policy?: 'guarded' | 'naive' }) {
-  const p = createMeshPeer({ identity: { peerId: 'S' }, undo });
-  const nodes = p.collection<Node>('node');
+  const p = createMeshPeer({ models: MODELS, identity: { peerId: 'S' }, undo });
+  const nodes = colOf<Node>(p, 'node');
   return { p, nodes };
 }
 
@@ -201,21 +212,20 @@ function pair(opts?: {
 }): Rig {
   const lb = createLoopbackPair('A', 'B');
   const a = createMeshPeer({
+    models: placedModels({ node: { validate: opts?.validateA } }),
     identity: { peerId: 'A' },
     transports: [lb.a],
     ackTimeoutMs: 60,
     undo: { policy: opts?.policy },
   });
   const b = createMeshPeer({
+    models: placedModels({ node: {} }),
     identity: { peerId: 'B' },
     transports: [lb.b],
     ackTimeoutMs: 60,
     undo: { policy: opts?.policy },
   });
-  const na = placed<Node>(a, 'node', {
-    parent: homeParent('A'),
-    validate: opts?.validateA,
-  });
+  const na = placed<Node>(a, 'node', { parent: homeParent('A') });
   const nb = placed<Node>(b, 'node', { parent: homeParent('A') });
   a.grants.grant({
     grantee: 'B',
@@ -384,11 +394,7 @@ describe('mesh undo/redo — batch()', () => {
 
   it('leaves no action behind when every write in the batch is rejected', async () => {
     const { p, nodes } = solo();
-    const guarded = p.collection<Node>('guarded', {
-      validate: () => {
-        throw new Error('nope');
-      },
-    });
+    const guarded = colOf<Node>(p, 'guarded');
     nodes.create({ id: 'keep', name: 'k' }); // an earlier, unrelated action
 
     const outcome = await p.batch(() => guarded.create({ id: 'x', name: 'x' }))
@@ -519,8 +525,9 @@ describe('mesh undo/redo — the undo:false opt-out', () => {
 describe('undo of a subtree removal', () => {
   it('removes a node and its cross-type dependents as one undoable action', async () => {
     const lb = createLoopbackPair('S', 'T');
-    const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [lb.a] });
+    const s = createMeshPeer({ models: MODELS, identity: { peerId: 'S' }, transports: [lb.a] });
     const t = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'T' },
       transports: [lb.b],
     });
@@ -603,13 +610,13 @@ describe('mesh undo/redo — field by field', () => {
   async function tabs() {
     const la = createLoopbackPair('S', 'S#a');
     const lb = createLoopbackPair('S', 'S#b');
-    const models = { node: { parents: ['home', 'node'] } };
+    const models = declare({ node: { parents: ['home', 'node'] } });
     const open = (peerId: string, transports: MeshTransport[]) =>
       createMeshPeer({ identity: { peerId }, models, transports });
     const s = open('S', [la.a, lb.a]);
     const a = open('S#a', [la.b]);
     const b = open('S#b', [lb.b]);
-    const [sn, an, bn] = [s, a, b].map((p) => p.collection<Node>('node'));
+    const [sn, an, bn] = [s, a, b].map((p) => colOf<Node>(p, 'node'));
     s.grants.grant({
       grantee: 'S',
       root: home('S'),
@@ -692,7 +699,7 @@ describe('mesh undo/redo — field by field', () => {
   it('is checked as one write: a rule across fields holds', async () => {
     const p = createMeshPeer({
       identity: { peerId: 'S' },
-      models: {
+      models: declare({
         span: {
           validate: (d) => {
             const s = d as { id: string; from: number; to: number };
@@ -700,9 +707,9 @@ describe('mesh undo/redo — field by field', () => {
             return s;
           },
         },
-      },
+      }),
     });
-    const c = p.collection<{ id: string; from: number; to: number }>('span');
+    const c = colOf<{ id: string; from: number; to: number }>(p, 'span');
     c.create({ id: 'x', from: 1, to: 2 });
     c.update('x', { from: 5, to: 6 });
     p.undo();

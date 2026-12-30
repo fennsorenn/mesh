@@ -1,21 +1,19 @@
 import {
   createLoopbackPair,
   createMeshPeer,
+  field,
+  model,
   type Collection,
-  type ModelDecl,
 } from '@fennsorenn/mesh';
 
-export interface Note {
-  id: string;
-  title: string;
-  n?: number;
-  [k: string]: unknown;
-}
-
 /** Notes form a tree. */
-const MODELS: Record<string, ModelDecl<any>> = {
-  note: { parents: ['home', 'note'] },
-};
+@model('note', { parents: ['home', 'note'] })
+export class Note {
+  @field('string') id!: string;
+  @field('string') title!: string;
+  @field('number') n?: number;
+}
+const MODELS = [Note];
 export const at = (parentId: string) => ({
   parent: { rtype: 'note', id: parentId },
 });
@@ -29,7 +27,7 @@ export function solo() {
     identity: { peerId: 'S' },
     models: MODELS,
   });
-  const notes = peer.collection<Note>('note');
+  const notes = peer.collection(Note);
   return { peer, notes };
 }
 
@@ -46,14 +44,14 @@ export async function serverAndTab() {
     models: MODELS,
     transports: [link.b],
   });
-  const srvNotes = srv.collection<Note>('note');
+  const srvNotes = srv.collection(Note);
   srv.grants.grant({
     grantee: 'srv',
     root: { rtype: 'home', id: 'srv' },
     types: ['note'],
     rights: RUCD,
   });
-  const tabNotes = tab.collection<Note>('note');
+  const tabNotes = tab.collection(Note);
   await link.flush();
   await tab.subscribe({ types: ['note'] });
   return { link, srv, tab, srvNotes, tabNotes };

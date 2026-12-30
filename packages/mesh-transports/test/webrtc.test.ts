@@ -11,11 +11,19 @@ import { describe, expect, it } from 'vitest';
 import {
   createLoopbackPair,
   createMeshPeer,
+  field,
+  model,
   type LoopbackPair,
 } from '@fennsorenn/mesh';
 import { WebRtcTransport } from '../src/webrtc.js';
 
 // --- a minimal in-memory RTCPeerConnection ------------------------------------
+
+@model('doc')
+class Doc {
+  @field('string') id!: string;
+  @field('number') x!: number;
+}
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -150,24 +158,26 @@ function world() {
     });
   const s1 = createMeshPeer({
     identity: { peerId: 'S1' },
+    models: [Doc],
     transports: [s1s2.a, s1a.a],
   });
   const s2 = createMeshPeer({
     identity: { peerId: 'S2' },
+    models: [Doc],
     transports: [s1s2.b, s2b.a],
   });
   const a = createMeshPeer({
     identity: { peerId: 'S1#a' },
+    models: [Doc],
     transports: [s1a.b, rtc()],
   });
   const b = createMeshPeer({
     identity: { peerId: 'S2#b' },
+    models: [Doc],
     transports: [s2b.b, rtc()],
   });
-  const s1Docs = s1.collection<{ id: string; x: number }>('doc');
-  s2.collection('doc');
-  a.collection('doc');
-  const bDocs = b.collection<{ id: string; x: number }>('doc');
+  const s1Docs = s1.collection(Doc);
+  const bDocs = b.collection(Doc);
   s1.grants.grant(grant('S1'));
   s2.grants.grant(grant('S2'));
   const share = s1.grants.grant(grant('S2'));

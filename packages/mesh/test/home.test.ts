@@ -8,6 +8,7 @@ import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
+import { colOf, declare } from './declare.js';
 
 /** Passes what the wrapped side SENDS through `map` (log or rewrite it). */
 function tapping(
@@ -35,8 +36,7 @@ describe('home documents', () => {
     expect(tab.home()).toEqual({ id: 'S#t1', kind: 'client' });
     // Its own home only.
     expect(
-      tab
-        .collection<HomeDoc>(HOME_RTYPE)
+      tab.collection(HOME_RTYPE)
         .all()
         .map((h) => h.id)
     ).toEqual(['S#t1']);
@@ -57,16 +57,16 @@ describe('home documents', () => {
 
   it('an app cannot declare its own home type', () => {
     expect(() =>
-      createMeshPeer({ identity: { peerId: 'S' }, models: { home: {} } })
+      createMeshPeer({ identity: { peerId: 'S' }, models: declare({ home: {} }) })
     ).toThrow(/built-in/);
   });
 
   it('a document of an app type can hang off the home', () => {
     const p = createMeshPeer({
       identity: { peerId: 'S' },
-      models: { thing: {} },
+      models: declare({ thing: {} }),
     });
-    p.collection<{ id: string }>('thing').create({ id: 'x' });
+    colOf<{ id: string }>(p, 'thing').create({ id: 'x' });
     expect(p.tree.parentOf('x')?.id).toBe('S');
     expect(p.tree.isDescendant('x', p.homeId)).toBe(true);
   });
@@ -74,13 +74,13 @@ describe('home documents', () => {
   it('a dependent swept after its parent is removed still names the home in its ancestry', () => {
     const p = createMeshPeer({
       identity: { peerId: 'S' },
-      models: {
+      models: declare({
         thing: {},
         part: { parents: ['thing'] },
-      },
+      }),
     });
-    const things = p.collection<{ id: string }>('thing');
-    const parts = p.collection<{ id: string }>('part');
+    const things = colOf<{ id: string }>(p, 'thing');
+    const parts = colOf<{ id: string }>(p, 'part');
     things.create({ id: 'x' });
     parts.create({ id: 'y' }, { parent: { rtype: 'thing', id: 'x' } });
     const seen: string[][] = [];
@@ -94,7 +94,7 @@ describe('home documents', () => {
 
   it('a peer writes only its own home', () => {
     const p = createMeshPeer({ identity: { peerId: 'S' } });
-    const homes = p.collection<HomeDoc>(HOME_RTYPE);
+    const homes = p.collection(HOME_RTYPE);
     expect(() =>
       homes.put({ id: 'other', kind: 'server' }, { v: p.clock.tick() })
     ).not.toThrow();
@@ -138,9 +138,9 @@ describe('home documents', () => {
     const sub = a.subscribe(sel);
     await flush();
     await sub;
-    const aHomes = a.collection<HomeDoc>(HOME_RTYPE);
+    const aHomes = a.collection(HOME_RTYPE);
     expect(aHomes.get('B')).toEqual({ id: 'B', kind: 'server' });
-    const bHomes = b.collection<HomeDoc>(HOME_RTYPE);
+    const bHomes = b.collection(HOME_RTYPE);
     // An honest update arrives...
     bHomes.update('B', { displayName: 'Bee' });
     await flush();
@@ -173,19 +173,19 @@ describe('home documents', () => {
             : [];
     const a = createMeshPeer({
       identity: { peerId: 'A' },
-      models: { doc: {} },
+      models: declare({ doc: {} }),
       transports: [tapping(lt.a, logTo('A#t')), tapping(lu.a, logTo('A#u'))],
       clockHandshakeTimeoutMs: 50,
     });
     const t = createMeshPeer({
       identity: { peerId: 'A#t' },
-      models: { doc: {} },
+      models: declare({ doc: {} }),
       transports: [tapping(lt.b, logTo('A'))],
       clockHandshakeTimeoutMs: 50,
     });
     const u = createMeshPeer({
       identity: { peerId: 'A#u' },
-      models: { doc: {} },
+      models: declare({ doc: {} }),
       transports: [tapping(lu.b, logTo('A'))],
       clockHandshakeTimeoutMs: 50,
     });
@@ -210,8 +210,7 @@ describe('home documents', () => {
     // The server caches each linked tab's home (the tab's home grant).
     expect(got.A.flatMap(homeDocs).sort()).toEqual(['A#t', 'A#u']);
     expect(
-      a
-        .collection<HomeDoc>(HOME_RTYPE)
+      a.collection(HOME_RTYPE)
         .all()
         .map((h) => h.id)
         .sort()

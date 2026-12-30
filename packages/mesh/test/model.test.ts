@@ -1,24 +1,28 @@
 /**
  * Class-based models (model.ts; plan: dev-notes/plans/class-models.md): a
- * decorated class compiles to the same `ModelDecl` a record declares and
- * behaves the same on a live pair, subclasses add statics without changing
- * their base, peers in one process keep their own model lists, and documents
- * can optionally be instances of their class.
+ * decorated class compiles to a `ModelDecl`, a peer has all of its declared
+ * types open and no others, a subclass without `@model` adds statics on one
+ * peer, peers in one process keep their own model lists, and documents can
+ * optionally be instances of their class. (Types that extend each other:
+ * inheritance.test.ts.)
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
-import type { ModelDecl, ValidateContext } from '../src/collection.js';
+import type { ValidateContext } from '../src/collection.js';
 import {
   clockField,
   field,
   isModelClass,
+  metadataOf,
   model,
   modelOf,
   type ModelClass,
   type ModelFields,
 } from '../src/model.js';
-import { atHome, RUCD } from './grantShapes.js';
+import { HOME_RTYPE } from '../src/home.js';
+import { declare, hashOf, pretending } from './declare.js';
+import { atHome, home, RUCD } from './grantShapes.js';
 
 @model('project')
 class Project {
@@ -51,18 +55,11 @@ class Scene {
 type SceneData = ModelFields<Scene>;
 const P1 = { rtype: 'project', id: 'p1' };
 
-/** The record form of the same two types. */
-const RECORD_MODELS: Record<string, ModelDecl<any>> = {
-  project: {},
-  scene: {
-    parents: ['project'],
-    validate: (doc: any) => Scene.validate(doc, undefined as never),
-    clockFields: ['startEpoch'],
-    channels: ['committed', 'preview'],
-  },
-};
-
-function pair(models: MeshPeerModels, tabModels = models, instances = false) {
+function pair(
+  models: readonly ModelClass[],
+  tabModels = models,
+  instances = false
+) {
   const lb = createLoopbackPair('S', 'S#t');
   const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [lb.a], models });
   const t = createMeshPeer({
@@ -77,10 +74,9 @@ function pair(models: MeshPeerModels, tabModels = models, instances = false) {
   };
   return { s, t, flush };
 }
-type MeshPeerModels = Record<string, ModelDecl<any>> | readonly ModelClass[];
 
 describe('compiling a class', () => {
-  it('declares what the record form declares', () => {
+  it('gives its declaration', () => {
     const { rtype, decl } = modelOf(Scene);
     expect(rtype).toBe('scene');
     expect(decl.clockFields).toEqual(['startEpoch']);
@@ -96,9 +92,8 @@ describe('compiling a class', () => {
     expect(modelOf(Project).decl.parents).toBeUndefined(); // under a home
   });
 
-  it('a subclass adds statics and fields without changing its base', () => {
+  it('a subclass without @model is the same type with more statics', () => {
     class SceneStore extends Scene {
-      @field('string') note?: string;
       static async load() {
         return null;
       }
@@ -108,9 +103,29 @@ describe('compiling a class', () => {
     expect(sub.rtype).toBe('scene');
     expect(sub.decl.load).toBeTypeOf('function');
     expect(sub.decl.validate).toBeTypeOf('function'); // inherited static
-    expect(sub.decl.fields!.map((f) => f.name)).toContain('note');
+    expect(sub.decl.fields).toEqual(modelOf(Scene).decl.fields);
     expect(modelOf(Scene).decl.load).toBeUndefined();
+  });
+
+  it('such a subclass can’t declare what other peers would have to know', () => {
+    class WithField extends Scene {
+      @field('string') note?: string;
+    }
+    class WithMount extends Scene {
+      static mountOf() {
+        return null;
+      }
+    }
+    class Further extends WithField {}
+    expect(() => modelOf(WithField)).toThrow(/adds fields to the type 'scene'/);
+    expect(() => modelOf(WithMount)).toThrow(/adds mountOf/);
+    expect(() => modelOf(Further)).toThrow(/WithField adds fields/);
     expect(modelOf(Scene).decl.fields!.map((f) => f.name)).not.toContain('note');
+    expect(() => {
+      @model('scene')
+      class Again extends Scene {}
+      return Again;
+    }).toThrow(/leave out @model/);
   });
 
   it('refuses what it cannot compile', () => {
@@ -125,18 +140,14 @@ describe('compiling a class', () => {
   });
 });
 
-describe.each([
-  ['record', RECORD_MODELS],
-  ['class', [Project, Scene] as readonly ModelClass[]],
-])('a live pair with %s models', (_form, models) => {
+describe('a live pair', () => {
   it('replicates, places by parent and runs the checks', async () => {
-    const { s, t, flush } = pair(models);
-    const sp = s.collection<Project>('project');
-    const ss = s.collection<SceneData>('scene');
+    const { s, t, flush } = pair([Project, Scene]);
+    const sp = s.collection(Project);
+    const ss = s.collection(Scene);
     sp.create({ id: 'p1', name: 'P' });
     ss.create({ id: 's1', name: 'One' }, { parent: P1 });
-    t.collection<Project>('project');
-    const ts = t.collection<SceneData>('scene');
+    const ts = t.collection(Scene);
     await t.subscribe({ types: ['project', 'scene'] });
     expect(ts.get('s1')?.name).toBe('One');
     // Placed under its project: the cross-type subtree holds it.
@@ -154,30 +165,223 @@ describe.each([
 
 describe('model lists per peer', () => {
   it('two peers in one process keep their own', async () => {
-    const a = createMeshPeer({ identity: { peerId: 'A' }, models: [Scene] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, models: [] });
+    const a = createMeshPeer({ identity: { peerId: 'A' }, models: [Project, Scene] });
+    a.collection(Project).create({ id: 'p1', name: 'P' });
+    // B's scenes have no check.
+    const b = createMeshPeer({
+      identity: { peerId: 'B' },
+      models: declare({ scene: {} }),
+    });
     const refused = await a
       .collection(Scene)
       .create({ id: 'x', name: '' }, { parent: P1 }).ack;
-    expect(refused.status).toBe('rejected');
+    expect(refused).toMatchObject({ reason: 'a scene needs a name' });
     expect(a.collection(Scene).get('x')).toBeUndefined();
-    // B declares nothing: its 'scene' has no check.
     b.collection('scene').create({ id: 'x', name: '' });
     expect(b.collection('scene').get('x')).toEqual({ id: 'x', name: '' });
   });
 
-  it('collection(Class) opens the declared model of that type', () => {
+  it('collection(Class) is that of its type, as this peer declared it', () => {
     class SceneStore extends Scene {
       static async load() {
         return null;
       }
     }
     const p = createMeshPeer({ identity: { peerId: 'A' }, models: [SceneStore] });
-    // Shared code opens the base class; the backend's subclass is what applies.
+    // Shared code asks for the shared class; the backend's is what applies.
     expect(p.collection(Scene).cfg.load).toBeTypeOf('function');
-    // Not declared: the class itself is the model.
-    const q = createMeshPeer({ identity: { peerId: 'B' } });
-    expect(q.collection(Scene).cfg.clockFields).toEqual(['startEpoch']);
+    // By name it is the same collection, of untyped documents.
+    expect(p.collection('scene')).toBe(p.collection(Scene));
+  });
+
+  it('has every declared type open at once, and no other', () => {
+    const p = createMeshPeer({
+      identity: { peerId: 'A' },
+      models: [Project, Scene],
+    });
+    expect(p.collection('project').rtype).toBe('project');
+    expect(p.collection(HOME_RTYPE).get('A')?.kind).toBe('server');
+    expect(() => p.collection('note')).toThrow("type 'note' is not declared");
+    @model('note')
+    class Note {}
+    expect(() => p.collection(Note)).toThrow("type 'note' is not declared");
+    @model('scene')
+    class OtherScene {}
+    expect(() => p.collection(OtherScene)).toThrow(/declared by another class/);
+  });
+
+  it('what arrives for a type nobody asked for is kept', async () => {
+    const { s, t, flush } = pair([Project, Scene]);
+    s.collection(Project).create({ id: 'p1', name: 'P' });
+    await t.subscribe({ types: ['project'] });
+    s.collection(Project).create({ id: 'p2', name: 'Q' });
+    await flush();
+    expect(t.tree.children('S').map((c) => c.id)).toEqual(['p1', 'p2']);
+  });
+
+  it('is typed by the class (0.4 decision 6; checked by tsc)', () => {
+    const p = createMeshPeer({
+      identity: { peerId: 'A' },
+      models: [Project, Scene],
+    });
+    const scenes = p.collection(Scene);
+    const unused = () => {
+      // @ts-expect-error a scene has no `title`
+      scenes.create({ id: 's1', name: 'One', title: 'x' });
+      // @ts-expect-error nor can one be written into it
+      scenes.update('s1', { title: 'x' });
+      // @ts-expect-error `fps` is a number, at any depth
+      scenes.update('s1', { settings: { fps: 'many' } });
+      // @ts-expect-error the types come from the class, not from the call
+      p.collection<{ id: string }>('scene');
+      scenes.update('s1', { settings: { fps: 60 } });
+      const name: string | undefined = scenes.get('s1')?.name;
+      // By name: untyped.
+      const field: unknown = p.collection('scene').get('s1')?.name;
+      return [name, field];
+    };
+    expect(unused).toBeTypeOf('function');
+  });
+
+  it('a value is one document of a model with a `value` field', () => {
+    @model('volume')
+    class Volume {
+      @field('string') id!: string;
+      @field('number') value!: number;
+    }
+    const p = createMeshPeer({ identity: { peerId: 'A' }, models: [Volume] });
+    const v = p.value(Volume, 'master');
+    const seen: (number | undefined)[] = [];
+    v.observe((x) => seen.push(x));
+    v.set(3);
+    expect(v.get()).toBe(3);
+    expect(seen).toEqual([3]);
+  });
+});
+
+describe('types nobody declared', () => {
+  const odd = declare({ odd: { channels: ['committed', 'control'] } });
+  const more = [Project, ...odd];
+  /** S and its tab, one with a type the other doesn't have, which hides that. */
+  async function rogue(who: 'S' | 'S#t' = 'S#t') {
+    const lb = createLoopbackPair('S', 'S#t');
+    const s = createMeshPeer({
+      identity: { peerId: 'S' },
+      transports: [who === 'S' ? pretending(lb.a, more, [Project]) : lb.a],
+      models: who === 'S' ? more : [Project],
+    });
+    const t = createMeshPeer({
+      identity: { peerId: 'S#t' },
+      transports: [who === 'S' ? lb.b : pretending(lb.b, more, [Project])],
+      models: who === 'S' ? [Project] : more,
+      ackTimeoutMs: 200,
+    });
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await lb.flush();
+    };
+    s.grants.grant(atHome('S', 'S', ['project', 'odd'], RUCD));
+    await flush();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => {
+      errors.mockRestore();
+      s.close();
+      t.close();
+    });
+    return { s, t, flush, errors, parent: home('S') };
+  }
+
+  it('a write of one is refused with an error', async () => {
+    const { t, flush, errors, parent } = await rogue();
+    const h = t.collection('odd').create({ id: 'x' }, { parent });
+    await flush();
+    expect(await h.ack).toMatchObject({
+      status: 'rejected',
+      reason: "unknown-type: 'odd'",
+    });
+    expect(t.collection('odd').get('x')).toBeUndefined();
+    expect(errors.mock.calls.flat().join()).toMatch(/unknown-type: 'odd'/);
+  });
+
+  it('a set with one in it is refused whole', async () => {
+    const { s, t, flush, parent } = await rogue();
+    const acks = t.batch(() => [
+      t.collection(Project).create({ id: 'p', name: 'P' }, { parent }).ack,
+      t.collection('odd').create({ id: 'x' }, { parent }).ack,
+    ]);
+    await flush();
+    for (const o of await Promise.all(acks))
+      expect(o).toMatchObject({ status: 'rejected' });
+    expect(s.collection(Project).get('p')).toBeUndefined();
+    expect(t.collection(Project).get('p')).toBeUndefined();
+  });
+
+  it('a request on one is answered with the error, not left to time out', async () => {
+    const { t, flush, parent } = await rogue();
+    const r = t
+      .collection('odd')
+      .request('x', { id: 'x' }, { to: 'S', parent, timeoutMs: 4000 });
+    await flush();
+    expect(await r).toEqual({
+      status: 'error',
+      reason: "unknown-type: 'odd'",
+    });
+  });
+
+  it('a snapshot document of one is skipped with an error, the rest applies', async () => {
+    const { s, t, flush, errors } = await rogue('S');
+    s.collection('odd').create({ id: 'x' });
+    s.collection(Project).create({ id: 'p', name: 'P' });
+    void t.subscribe({ types: ['project', 'odd'] });
+    await flush();
+    expect(t.collection(Project).get('p')?.name).toBe('P');
+    expect(errors.mock.calls.flat().join()).toMatch(
+      /skipped odd 'x' .*unknown-type/
+    );
+  });
+});
+
+describe('an app’s own annotations (0.4 decision 11)', () => {
+  const LIVE = Symbol('app.live');
+  /** The app's decorator: its own key beside the mesh's. */
+  const live =
+    (max: number) => (_v: undefined, ctx: ClassFieldDecoratorContext) => {
+      const md = ctx.metadata as Record<PropertyKey, unknown>;
+      md[LIVE] = { ...(md[LIVE] as object), [ctx.name]: max };
+    };
+  const liveOf = (cls: Function) => metadataOf(cls)?.[LIVE];
+
+  @model('lamp')
+  class Lamp {
+    @field('uuid') id!: string;
+    @live(100) @field('number') power!: number;
+  }
+
+  it('sit on the class, are inherited, and mean nothing to the mesh', () => {
+    expect(liveOf(Lamp)).toEqual({ power: 100 });
+    @model('spot')
+    class Spot extends Lamp {
+      @live(90) @field('number') angle!: number;
+    }
+    expect(liveOf(Spot)).toEqual({ power: 100, angle: 90 });
+    expect(liveOf(Lamp)).toEqual({ power: 100 });
+    expect(modelOf(Lamp).decl.fields).toEqual([
+      { name: 'id', kind: 'uuid' },
+      { name: 'power', kind: 'number' },
+    ]);
+  });
+
+  it('are no part of the declaration hash, also on one peer’s subclass', () => {
+    @model('lamp')
+    class Bare {
+      @field('uuid') id!: string;
+      @field('number') power!: number;
+    }
+    class Tuned extends Lamp {
+      @live(5) override power = 5;
+    }
+    expect(hashOf([Lamp])).toBe(hashOf([Bare]));
+    expect(hashOf([Tuned])).toBe(hashOf([Lamp]));
+    expect(liveOf(Tuned)).toEqual({ power: 5 });
   });
 });
 
@@ -186,7 +390,6 @@ describe('instances', () => {
     const r = pair([Project, Scene], [Project, Scene], instances);
     r.s.collection(Project).create({ id: 'p1', name: 'P' });
     r.s.collection(Scene).create({ id: 's1', name: 'One' }, { parent: P1 });
-    r.t.collection(Project);
     const ts = r.t.collection(Scene);
     await r.t.subscribe({ types: ['project', 'scene'] });
     return { ...r, ts, ss: r.s.collection(Scene) };
@@ -248,14 +451,12 @@ describe('instances', () => {
   });
 
   it('a class with static instances = true reads as instances, typed', async () => {
-    @model('scene')
     class LiveScene extends Scene {
       static instances = true as const;
     }
     const r = pair([Project, Scene], [Project, LiveScene]);
     r.s.collection(Project).create({ id: 'p1', name: 'P' });
     r.s.collection(Scene).create({ id: 's1', name: 'One' }, { parent: P1 });
-    r.t.collection(Project);
     const ts = r.t.collection(LiveScene);
     await r.t.subscribe({ types: ['project', 'scene'] });
     // Typed as the class: label() needs no cast.
