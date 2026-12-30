@@ -628,8 +628,9 @@ collection.observe(selector, callback): Unsubscribe
 //   Change<T> = { op: 'upsert' | 'patch' | 'remove', id, path?, doc?, v?, origin, channel }
 
 collection.onCommitted(callback): Unsubscribe
-//   sugar: only remote-origin, retained-channel changes
-//   (for durable peers' persist taps)
+//   committed, retained-channel changes of local AND remote origin
+//   (for durable peers' persist taps; a throw refuses the set on the
+//   deciding peer)
 ```
 
 A remove may carry `dropped: true` (the peer stopped holding the document, it
