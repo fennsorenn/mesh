@@ -61,7 +61,12 @@ import {
   setPath,
   type FieldWrite,
 } from './paths.js';
-import type { AppliedChange, ApplyMeta, DocState } from './replica.js';
+import {
+  withoutWrite,
+  type AppliedChange,
+  type ApplyMeta,
+  type DocState,
+} from './replica.js';
 import type { MeshTransport, PeerDirectory, PeerLink } from './transport.js';
 import type {
   AckMsg,
@@ -233,6 +238,12 @@ interface UndoGroup {
   placed: boolean;
 }
 
+/** A move passed on toward its home, unanswered (see yieldMoves). */
+type ForwardedMove = Pick<
+  PendingAck,
+  'col' | 'id' | 'stamp' | 'pre' | 'write' | 'yielded'
+>;
+
 /** One applied write of an open set, kept to roll the set back. */
 interface SetEntry {
   col: AnyCollection;
@@ -248,6 +259,9 @@ interface SetEntry {
   preTomb?: TombPlace;
   /** Its stamp, for one kept beyond its set (see applyCarried). */
   stamp?: HLC;
+  /** What arrived for the document since, under it: applied again if the
+   *  write is taken back. */
+  under?: OpEnvelope[];
 }
 
 /** A removed document's recorded place (`tombChains`, `tombHomes`), kept
@@ -536,6 +550,7 @@ export class MeshPeer implements PeerCore {
       timer: ReturnType<typeof setTimeout>;
       /** A removal: what it took here, to put back if it is refused. */
       carried?: SetEntry[];
+      move?: ForwardedMove;
     }
   >();
   /** Subtrees whose removal this peer decided, by their root's id: the
@@ -1386,6 +1401,10 @@ export class MeshPeer implements PeerCore {
       }
       this.restoreEntry(e);
     }
+    // What the set put on other channels isn't part of it, but goes with a
+    // document it created.
+    for (const { col, id } of set.entries)
+      if (!col.replica.has(id)) this.forgetDocs(this.unackedBelow(id));
     for (const p of pending.reverse())
       p.resolve({ status: 'rejected', reason, current: p.col.get(p.id) });
     for (const s of set.settles) s.resolve({ status: 'rejected', reason });
@@ -1943,6 +1962,33 @@ export class MeshPeer implements PeerCore {
       if (p.col === col && p.id === id) p.yielded = true;
   }
 
+  /** The home puts `id` below a document that an unanswered move of ours (or
+   *  one we passed on) has below `id`: it will refuse that move. It makes way
+   *  at once: in a loop, no grant covers either document, and what the home
+   *  sends about them would be refused here. */
+  private yieldMoves(id: string, parent: NodeRef | null | undefined): void {
+    const loop = (): Set<string> | undefined => {
+      const seen = new Set<string>();
+      let cur: string | null | undefined = parent?.id;
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (cur === id) return seen;
+        cur = this.index.parentOf(cur);
+      }
+      return undefined;
+    };
+    for (const p of [
+      ...this.pendingAcks.values(),
+      ...[...this.forwardedAcks.values()].flatMap((f) => f.move ?? []),
+    ].reverse()) {
+      const on = loop();
+      if (!on) return;
+      if (p.write.op !== 'move' || !on.has(p.id)) continue;
+      this.revertPending(p);
+      p.yielded = true;
+    }
+  }
+
   indexUpsert(rtype: string, id: string, place: Place): void {
     const at = this.placement(rtype, id, place);
     this.index.set(rtype, id, at.parent, at.order);
@@ -2102,6 +2148,27 @@ export class MeshPeer implements PeerCore {
     return out;
   }
 
+  /** What sits right below `id` on channels without acks. When `id` is gone
+   *  at the home, these are writes of ours it dropped without a word. (A
+   *  document with acks still there, and what is below it, gets a verdict of
+   *  its own.) */
+  private unackedBelow(id: string): { rtype: string; id: string }[] {
+    const out: { rtype: string; id: string }[] = [];
+    const seen = new Set([id]);
+    const walk = (from: string): void => {
+      for (const c of this.index.childrenOf(from)) {
+        const col = this.collections.get(this.index.rtypeOf(c) ?? '');
+        if (seen.has(c) || !col?.retainedChannel) continue;
+        if (this.channels.get(col.retainedChannel)?.ack) continue;
+        seen.add(c);
+        if (col.replica.has(c)) out.push({ rtype: col.rtype, id: c });
+        walk(c);
+      }
+    };
+    walk(id);
+    return out;
+  }
+
   /** `id` and what sits below it, as a restore needs it: the persisted
    *  documents (runtime values come back from their writer). */
   private removedDocs(col: AnyCollection, id: string): RemovedDoc[] {
@@ -2220,12 +2287,88 @@ export class MeshPeer implements PeerCore {
   private revertCarried(carried: readonly SetEntry[]): SetEntry[] {
     const out: SetEntry[] = [];
     for (const e of [...carried].reverse()) {
-      const cur = e.col.replica.newestStamp(e.id);
-      if (!cur || !e.stamp || compareHLC(cur, e.stamp) !== 0) continue;
-      this.restoreEntry(e);
+      if (!e.stamp) continue;
+      const pre = this.takeOut(e, e.stamp);
+      if (!pre) continue;
+      this.restoreEntry({ ...e, pre });
+      for (const u of e.under ?? []) {
+        const change = e.col.applyOp(
+          u.op,
+          u.id,
+          u.path,
+          u.data,
+          u.v,
+          { origin: u.origin, channel: u.ch },
+          u.at
+        );
+        if (change) this.safeTaps(e.col, change);
+      }
       out.push(e);
     }
     return out;
+  }
+
+  /** The write `e`, stamped `stamp`, is taken back: the state the document
+   *  goes to, or undefined when nothing of it is left there. Unanswered
+   *  writes made on top of it no longer go back to what it wrote. */
+  private takeOut(
+    e: Pick<SetEntry, 'col' | 'id' | 'pre' | 'unplace' | 'preTomb' | 'under'>,
+    stamp: HLC
+  ): SetEntry['pre'] | undefined {
+    const waiting = [
+      ...this.pendingAcks.values(),
+      ...this.forwardedAcks.values(),
+    ].flatMap(
+      (
+        p
+      ): Pick<SetEntry, 'col' | 'id' | 'pre' | 'unplace' | 'preTomb' | 'under'>[] => [
+        ...('pre' in p ? [p] : p.move ? [p.move] : []),
+        ...(p.carried ?? []),
+      ]
+    );
+    for (const o of waiting) {
+      if (o === e || o.col !== e.col || o.id !== e.id) continue;
+      const pre = withoutWrite(o.pre, e.pre, stamp);
+      if (!pre) continue;
+      o.pre = pre;
+      if (pre === e.pre) {
+        o.unplace = e.unplace;
+        o.preTomb = e.preTomb;
+      }
+      if (e.under) o.under = [...e.under, ...(o.under ?? [])];
+    }
+    const now = e.col.replica.captureState(e.id);
+    return withoutWrite(now, e.pre, stamp) ?? undefined;
+  }
+
+  /** `env` arrived for a document that an unanswered removal (or restore)
+   *  took along here: keep it in case that is taken back. */
+  private noteUnder(env: OpEnvelope): void {
+    for (const { carried } of [
+      ...this.pendingAcks.values(),
+      ...this.forwardedAcks.values(),
+    ])
+      for (const e of carried ?? [])
+        if (e.id === env.id && e.col.rtype === env.rtype)
+          (e.under ??= []).push(env);
+  }
+
+  /** The home took our removal of `id`. What it had moved out from below
+   *  before that (we heard, but hid it) is still there: show it. */
+  private showSpared(id: string, carried: readonly SetEntry[]): SetEntry[] {
+    const byId = new Map(carried.map((e) => [e.id, e]));
+    const spared = (e: SetEntry): boolean => {
+      let place = e.pre.place;
+      for (const { at, v = at?.v } of e.under ?? [])
+        if (at && v && (!place?.v || compareHLC(v, place.v) > 0))
+          place = { ...at, v };
+      const p = place?.parent;
+      if (!p || p.id === id) return false;
+      const up = byId.get(p.id);
+      if (up) return up !== e && spared(up);
+      return p.rtype === HOME_RTYPE || this.index.has(p.id);
+    };
+    return this.revertCarried(carried.filter((e) => e.id !== id && spared(e)));
   }
 
   /** Our write was refused, or never answered: put back the document and
@@ -4346,6 +4489,7 @@ export class MeshPeer implements PeerCore {
         reason,
         value: col.get(env.id),
         v: col.replica.rootStamp(env.id),
+        paths: col.replica.pathStampsOf(env.id),
         at: col.replica.placeOf(env.id),
         rtype: env.rtype,
         id: env.id,
@@ -4355,6 +4499,20 @@ export class MeshPeer implements PeerCore {
       (senderId !== env.origin || !env.ack)
     )
       this.issueCanonical(col, env.id);
+  }
+
+  /** `peer`'s write to `id` was refused. The refusal carries what stands; if
+   *  nothing does, or nothing it may read (the same answer for both), it is
+   *  to forget the document: what it goes back to may rest on another
+   *  refused write, or be gone since. */
+  private tellIfGone(peer: string, col: AnyCollection, id: string): void {
+    if (!col.retainedChannel) return;
+    if (!col.replica.has(id) || !this.readable(peer, col.rtype, id))
+      this.transmit(peer, {
+        t: 'drop',
+        docs: [{ rtype: col.rtype, id }],
+        refused: true,
+      });
   }
 
   // --- incoming sets ---------------------------------------------------------------------
@@ -4471,6 +4629,8 @@ export class MeshPeer implements PeerCore {
             col,
             ch,
             env,
+            /** As it arrived. */
+            sent: env,
             data: env.data,
             corrected: false,
             provisional: false,
@@ -4480,6 +4640,8 @@ export class MeshPeer implements PeerCore {
             preRecipients: undefined as string[] | undefined,
             change: null as AppliedChange<Record<string, unknown>> | null,
             v: env.v,
+            /** A restore: what came back. */
+            back: undefined as NodeRef[] | undefined,
             /** Its validate's afterCommit callbacks. */
             after: [] as (() => void)[],
           },
@@ -4547,9 +4709,23 @@ export class MeshPeer implements PeerCore {
     // already applied reaches it as a removal only while it is placed — so
     // the creates after the op that failed are placed too.
     const refuse = (reason: string): (() => void)[] => {
+      // Nobody awaits a verdict: news of what was decided elsewhere. What we
+      // can't take of it must not cost us the rest.
+      if (items.length > 1 && !items.some((it) => it.guarded)) {
+        for (const id of provisional) this.indexRemove(id);
+        return items.flatMap((it) => this.applyTx(senderId, [it.sent]));
+      }
       for (const it of items) place(it);
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
       for (const id of provisional) this.indexRemove(id);
+      const told = new Set<string>();
+      for (const { col, env, guarded, decider: d } of items) {
+        // One that came through a forwarder was restated to all (refuseOp).
+        if (!guarded || d !== 'self' || senderId !== env.origin) continue;
+        if (told.has(env.id)) continue;
+        told.add(env.id);
+        this.tellIfGone(senderId, col, env.id);
+      }
       return [];
     };
 
@@ -4680,7 +4856,12 @@ export class MeshPeer implements PeerCore {
           data,
           cur
         );
-        if (next !== undefined) staged.set(key, next);
+        // One older than the document's removal changes nothing.
+        const tomb = col.replica.captureState(env.id).tomb;
+        const late = !staged.has(key) && tomb && compareHLC(env.v!, tomb.v) <= 0;
+        if (late && it.guarded && it.decider === 'self')
+          return refuse(`removed: ${env.rtype} '${env.id}'`);
+        if (next !== undefined && !late) staged.set(key, next);
       }
     }
 
@@ -4739,7 +4920,11 @@ export class MeshPeer implements PeerCore {
             // Its place is taken by the documents themselves.
             if (it.provisional) this.indexRemove(env.id);
             it.provisional = false;
-            this.bringBack(kept(env)!.docs, env.at!, env.v);
+            const { docs } = kept(env)!;
+            this.bringBack(docs, env.at!, env.v);
+            it.back = docs
+              .filter((d) => this.collections.get(d.rtype)?.replica.has(d.id))
+              .map((d) => ({ rtype: d.rtype, id: d.id }));
             if (set.failed !== undefined) throw new SetRefused(set.failed);
             continue;
           }
@@ -4786,6 +4971,19 @@ export class MeshPeer implements PeerCore {
               console.error(`[mesh] tap failed for ${env.rtype}:${env.id}:`, e);
           }
           if (set.failed !== undefined) throw new SetRefused(set.failed);
+          // Written anew over a removal, where it sat before that. A move
+          // the removal undid may still stand at a peer that never applied
+          // the removal: say where it is.
+          const at = change.op === 'upsert' && col.replica.placeOf(env.id);
+          if (at && at.v && pre.tomb && compareHLC(at.v, pre.tomb.v) <= 0)
+            this.localWrite(col, {
+              op: 'move',
+              id: env.id,
+              channel: col.retainedChannel!,
+              place: { parent: at.parent, order: at.order },
+              undo: false,
+            });
+          if (set.failed !== undefined) throw new SetRefused(set.failed);
         }
         if (set.failed !== undefined) throw new SetRefused(set.failed);
       });
@@ -4806,6 +5004,11 @@ export class MeshPeer implements PeerCore {
           t: 'ack',
           opId: env.ack!,
           status: corrected ? 'corrected' : 'acked',
+          lost:
+            env.op === 'remove' && !change && col.replica.has(env.id)
+              ? true
+              : undefined,
+          back: it.back,
           value: corrected ? data : undefined,
           v: corrected ? it.v : undefined,
           at: corrected ? col.replica.placeOf(env.id) : undefined,
@@ -4850,6 +5053,8 @@ export class MeshPeer implements PeerCore {
   ): void {
     const { col, env, data } = it;
     this.clock.observe(env.v!);
+    this.noteUnder(env);
+    if (env.at && !it.guarded) this.yieldMoves(env.id, env.at.parent);
     const hop =
       it.decider === 'self' ? undefined : this.hopToward(it.decider, senderId);
     if (env.op === 'restore') {
@@ -4894,11 +5099,27 @@ export class MeshPeer implements PeerCore {
             cached: true,
           });
       }
+      const move: ForwardedMove | undefined =
+        env.op === 'move'
+          ? {
+              col,
+              id: env.id,
+              stamp: env.v!,
+              pre: col.replica.captureState(env.id),
+              write: {
+                op: 'move',
+                data: undefined,
+                place: env.at,
+                meta: { origin: env.origin, channel: env.ch },
+              },
+            }
+          : undefined;
       this.forwardAck(
         env.ack!,
         senderId,
         `${env.rtype}\0${env.id}`,
-        carried
+        carried,
+        move
       );
     } else if (
       env.op === 'remove' &&
@@ -4925,6 +5146,8 @@ export class MeshPeer implements PeerCore {
       if (it.provisional) this.indexRemove(env.id);
       return;
     }
+    if (env.op === 'remove' && !it.guarded)
+      this.forgetDocs(this.unackedBelow(env.id), { except: senderId });
     // Non-deciding peers persist remote committed state through taps too
     // (the symmetric-mount case); failures here can't nack, so they log.
     try {
@@ -5553,6 +5776,11 @@ export class MeshPeer implements PeerCore {
         continue;
       const col = this.collections.get(d.rtype);
       if (!col?.retainedChannel) continue;
+      if (msg.refused) {
+        if (!this.pendingKeys().has(`${d.rtype}\0${d.id}`))
+          out.push(...this.unackedBelow(d.id));
+        if (!col.replica.has(d.id)) continue;
+      }
       const selected = legs.some(
         (l) =>
           this.channelOk(l.sub, col.retainedChannel!, col) &&
@@ -5667,16 +5895,23 @@ export class MeshPeer implements PeerCore {
       }
       // A refused removal: its root comes back in the restatement as well,
       // what it took along only from here.
-      if (msg.status === 'rejected')
-        for (const e of this.revertCarried(fwd.carried ?? [])) {
+      if (msg.status === 'acked' && fwd.move?.yielded) {
+        this.applyPendingAgain(fwd.move);
+        this.restate(fwd.move.col, fwd.move.id, undefined, fwd.to);
+      }
+      const back = fwd.carried ?? [];
+      if (back.length)
+        for (const e of msg.status === 'rejected' || msg.lost
+          ? this.revertCarried(back)
+          : this.showSpared(msg.id ?? '', back)) {
           const doc = e.col.replica.raw(e.id);
           if (doc)
             this.safeTaps(e.col, {
               op: 'upsert',
               id: e.id,
               doc,
-              v: e.pre.root,
-              place: e.pre.place,
+              v: e.col.replica.rootStamp(e.id),
+              place: e.col.replica.placeOf(e.id),
               origin: senderId,
               channel: e.channel,
             });
@@ -5693,7 +5928,17 @@ export class MeshPeer implements PeerCore {
     if (msg.status === 'acked') {
       if (p.yielded) this.applyPendingAgain(p);
       if (p.write.place) this.forgetLeft(p.id, p.pre.place?.parent);
-      if (p.undo) this.pushUndo(p.undo, p.undoGroup);
+      if (p.write.op === 'restore' && msg.back) {
+        // What we showed that the home did not bring back.
+        const back = new Set(msg.back.map((d) => d.id));
+        this.revertCarried((p.carried ?? []).filter((e) => !back.has(e.id)));
+      }
+      if (p.write.op === 'remove')
+        for (const e of msg.lost
+          ? this.revertCarried(p.carried ?? [])
+          : this.showSpared(p.id, p.carried ?? []))
+          this.restate(e.col, e.id);
+      if (p.undo && !msg.lost) this.pushUndo(p.undo, p.undoGroup);
       p.resolve({ status: 'acked' });
       return;
     }
@@ -5783,11 +6028,43 @@ export class MeshPeer implements PeerCore {
     from: string,
     col: AnyCollection,
     id: string,
-    { value, v, at }: AckMsg
+    { status, value, v, paths, at }: AckMsg
   ): void {
     if (value === undefined || !v) return;
     this.clock.observe(v);
+    if (at?.v) this.clock.observe(at.v);
     const meta = { origin: from, channel: col.retainedChannel ?? 'committed' };
+    // Refused, and no other write of ours to it is waiting: it is what the
+    // home has, whatever a write of ours left here.
+    if (
+      status === 'rejected' &&
+      at &&
+      !this.pendingKeys().has(`${col.rtype}\0${id}`)
+    ) {
+      const was = col.replica.captureState(id);
+      const moved = this.beginMove(col.rtype, id, at);
+      const change = col.replica.restoreState(
+        id,
+        {
+          doc: value as Record<string, unknown>,
+          root: v,
+          paths: new Map(Object.entries(paths ?? {})),
+          place: at,
+          tomb: undefined,
+        },
+        meta
+      );
+      this.replaceRestored(col, id, false, undefined);
+      if (
+        !deepEqual(was.doc, value) ||
+        was.place?.parent?.id !== at.parent?.id ||
+        was.place?.order !== at.order
+      ) {
+        this.safeTaps(col, change);
+        moved?.(change);
+      }
+      return;
+    }
     const changes = [col.applyOp('upsert', id, undefined, value, v, meta, at)];
     if (at?.v) {
       this.clock.observe(at.v);
@@ -5831,35 +6108,26 @@ export class MeshPeer implements PeerCore {
     });
   }
 
-  /** Recency gate: roll back only if our write is still the newest on the doc
-   *  — otherwise someone built on top and the rollback would clobber them. */
-  private revertPending(p: PendingAck, at?: Place): void {
+  /** Take a write of ours back (see takeOut); a move to `at`, if the home
+   *  said where the document is. */
+  private revertPending(
+    p: Pick<PendingAck, 'col' | 'id' | 'stamp' | 'write' | 'pre'> &
+      Partial<PendingAck>,
+    at?: Place
+  ): void {
     const { col, id } = p;
-    const meta = {
+    let pre = this.takeOut(p, p.stamp);
+    if (!pre) return;
+    if (p.write.op === 'move' && at) pre = { ...pre, place: at };
+    const preChain = col.ancestorChain(id);
+    const moved = pre.place && this.beginMove(col.rtype, id, pre.place);
+    const restored = col.replica.restoreState(id, pre, {
       origin: this.id,
       channel: col.retainedChannel ?? 'committed',
-    };
-    const last = (v: HLC | undefined): boolean =>
-      !!v && compareHLC(v, p.stamp) === 0;
-    const preChain = col.ancestorChain(id);
-    let restored: AppliedChange<Record<string, unknown>> | null;
-    let moved: ReturnType<MeshPeer['beginMove']>;
-    if (p.write.op === 'move') {
-      // Only the place is ours to take back, whatever was written since.
-      const to = at ?? p.pre.place;
-      if (!to || !last(col.replica.placeOf(id)?.v)) return;
-      moved = this.beginMove(col.rtype, id, to);
-      restored = col.replica.restorePlace(id, to, meta);
-    } else {
-      if (!last(col.replica.newestStamp(id))) return;
-      if (p.pre.place) moved = this.beginMove(col.rtype, id, p.pre.place);
-      restored = col.replica.restoreState(id, p.pre, meta);
-    }
+    });
     this.replaceRestored(col, id, p.unplace, p.preTomb);
-    if (restored) {
-      col.notify(restored, preChain);
-      moved?.(restored);
-    }
+    col.notify(restored, preChain);
+    moved?.(restored);
     this.flushShares();
   }
 
@@ -5871,13 +6139,20 @@ export class MeshPeer implements PeerCore {
     opId: string,
     writer: string,
     key: string,
-    carried?: SetEntry[]
+    carried?: SetEntry[],
+    move?: ForwardedMove
   ): void {
     const timer = setTimeout(
       () => this.forwardedAcks.delete(opId),
       (this.cfg.ackTimeoutMs ?? 4000) * 2
     );
-    this.forwardedAcks.set(opId, { to: writer, key, timer, carried });
+    this.forwardedAcks.set(opId, {
+      to: writer,
+      key,
+      timer,
+      carried,
+      move,
+    });
   }
 
   /** Restate what stands for `id` after refusing a write others may already
@@ -6099,13 +6374,24 @@ export class MeshPeer implements PeerCore {
         return { ...msg, docs, tombstones };
       }
       case 'ack': {
+        if (msg.back)
+          msg = {
+            ...msg,
+            back: msg.back.filter((d) => this.readable(peerId, d.rtype, d.id)),
+          };
         if (msg.value === undefined) return msg;
         // A rejected writer must not learn a value it cannot read.
         return msg.rtype !== undefined &&
           msg.id !== undefined &&
           this.readable(peerId, msg.rtype, msg.id)
           ? msg
-          : { ...msg, value: undefined, v: undefined, at: undefined };
+          : {
+              ...msg,
+              value: undefined,
+              v: undefined,
+              paths: undefined,
+              at: undefined,
+            };
       }
       default:
         return msg;

@@ -101,6 +101,53 @@ export interface DocState<T> {
   tomb: { v: HLC; at: number } | undefined;
 }
 
+/** `s` without the write stamped `v`, which was made on top of `pre`: what
+ *  that write set (the document, single fields, its place, or its removal)
+ *  is as in `pre` again; what was written since stands. Null when nothing in
+ *  `s` is from that write. */
+export function withoutWrite<T extends object>(
+  s: DocState<T>,
+  pre: DocState<T>,
+  v: HLC
+): DocState<T> | null {
+  const from = (x: HLC | undefined): boolean => !!x && compareHLC(x, v) === 0;
+  if (s.doc === undefined) return from(s.tomb?.v) ? pre : null;
+  const whole = from(s.root);
+  if (whole && pre.doc === undefined) return pre;
+  let hit = false;
+  const next: DocState<T> = { ...s, paths: new Map(s.paths) };
+  if (whole) {
+    hit = true;
+    next.doc = pre.doc;
+    next.root = pre.root;
+    next.paths = new Map(pre.paths);
+  }
+  const put = (doc: T, src: T, path: string): T =>
+    hasPath(src, path)
+      ? setPath(doc, path, getPath(src, path))
+      : deletePath(doc, path);
+  if (!whole && pre.doc !== undefined)
+    for (const [path, pv] of s.paths) {
+      if (!from(pv)) continue;
+      hit = true;
+      next.doc = put(next.doc!, pre.doc, path);
+      next.paths.delete(path);
+      for (const [p, v0] of pre.paths)
+        if (pathAtOrAbove(path, p)) next.paths.set(p, v0);
+    }
+  if (hit)
+    for (const [path, pv] of s.paths)
+      if (compareHLC(pv, v) > 0) {
+        next.doc = put(next.doc!, s.doc, path);
+        next.paths.set(path, pv);
+      }
+  if (from(s.place?.v) && pre.place) {
+    hit = true;
+    next.place = pre.place;
+  }
+  return hit ? next : null;
+}
+
 const MAX_PARKED_PER_ID = 256;
 
 export class Replica<T extends object> {
@@ -204,7 +251,9 @@ export class Replica<T extends object> {
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
     const root = this.rootStamps.get(id);
-    if (root && compareHLC(v, root) <= 0) return null;
+    // An older document may still say where it was put since.
+    if (root && compareHLC(v, root) <= 0)
+      return place ? this.move(id, place, place.v ?? v, meta) : null;
 
     // Preserve concurrent field edits newer than this doc replace.
     const old = this.docs.get(id);
@@ -347,6 +396,21 @@ export class Replica<T extends object> {
     if (root && compareHLC(v, root) <= 0) return null;
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
+    // Newer writes of single fields, or of the place, don't keep the
+    // document, but count if it is created again: wherever the create came
+    // before them, they apply.
+    const doc = this.docs.get(id);
+    const place = this.places.get(id);
+    const later = [
+      ...(this.parked.get(id) ?? []),
+      ...[...(this.pathStamps.get(id) ?? [])].map(
+        ([path, pv]): ParkedPatch =>
+          hasPath(doc, path)
+            ? { path, value: getPath(doc, path), v: pv }
+            : { path, value: undefined, gone: true, v: pv }
+      ),
+      ...(place?.v ? [{ path: '', value: undefined, v: place.v, place }] : []),
+    ].filter((p) => compareHLC(p.v, v) > 0);
     this.docs.delete(id);
     this.composed.delete(id);
     this.rootStamps.delete(id);
@@ -354,6 +418,7 @@ export class Replica<T extends object> {
     this.places.delete(id);
     this.overlays.delete(id);
     this.parked.delete(id);
+    for (const p of later) this.park(id, p);
     this.tombs.set(id, { v, at: Date.now() });
     return { op: 'remove', id, v, ...metaFields(meta) };
   }
@@ -488,28 +553,6 @@ export class Replica<T extends object> {
         };
   }
 
-  /** Take back a refused move: `id` sits at `place` again, whatever the
-   *  stamps (the caller checked that the refused move is still the last). */
-  restorePlace(
-    id: string,
-    place: Place,
-    meta: ApplyMeta
-  ): AppliedChange<T> | null {
-    if (!this.docs.has(id)) return null;
-    this.places.set(id, place);
-    return {
-      op: 'move',
-      id,
-      doc: this.get(id),
-      v: place.v,
-      place,
-      ...metaFields(meta),
-      restored: true,
-    };
-  }
-
-  // --- snapshots / tombstones ----------------------------------------------------
-
   /** Was `id` removed (and not re-created since)? */
   isTombstoned(id: string): boolean {
     return this.tombs.has(id);
@@ -559,14 +602,20 @@ export class Replica<T extends object> {
     const eff = this.effectiveStamp(id, path);
     if (eff && compareHLC(v, eff) <= 0) return false;
     const doc = this.docs.get(id) as T;
-    this.docs.set(id, gone ? deletePath(doc, path) : setPath(doc, path, value));
+    let next = gone ? deletePath(doc, path) : setPath(doc, path, value);
     this.composed.delete(id);
     let stamps = this.pathStamps.get(id);
     if (!stamps) this.pathStamps.set(id, (stamps = new Map()));
-    // This write covers descendants with older stamps.
-    for (const [p, pv] of [...stamps])
-      if (p !== path && pathAtOrAbove(path, p) && compareHLC(pv, v) <= 0)
-        stamps.delete(p);
+    // This write covers descendants with older stamps; newer ones stand.
+    for (const [p, pv] of [...stamps]) {
+      if (p === path || !pathAtOrAbove(path, p)) continue;
+      if (compareHLC(pv, v) <= 0) stamps.delete(p);
+      else
+        next = hasPath(doc, p)
+          ? setPath(next, p, getPath(doc, p))
+          : deletePath(next, p);
+    }
+    this.docs.set(id, next);
     if (path === '') {
       this.rootStamps.set(id, v);
       stamps.clear();

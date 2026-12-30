@@ -170,6 +170,13 @@ export interface AckMsg {
   status: 'acked' | 'corrected' | 'rejected';
   value?: unknown;
   v?: HLC;
+  /** An acked removal that took nothing: the document was written anew
+   *  since. */
+  lost?: true;
+  /** An acked restore: the documents that came back. */
+  back?: NodeRef[];
+  /** The stamps of paths newer than `v`, with a refusal. */
+  paths?: Record<string, HLC>;
   /** Where the authority has the document of `value`. */
   at?: Place;
   reason?: string;
@@ -286,6 +293,9 @@ export interface TxMsg {
 export interface DropMsg {
   t: 'drop';
   docs: { rtype: string; id: string }[];
+  /** Answers a refused write: only a held document goes, its tombstone
+   *  stays. */
+  refused?: true;
 }
 
 /** The first message on every new link, both ways: which mesh protocol and
