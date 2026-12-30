@@ -30,6 +30,8 @@ const run = (cases: Case[], opts?: WorldOptions) =>
     expect(got.difference).toBeUndefined();
     if (outcomes) expect(got.outcomes.slice(had.length)).toEqual(outcomes);
   });
+/** Out of what A#a and B see. */
+const out = under('X');
 const rejected = expect.stringMatching(/^rejected/);
 
 describe('a write the home refuses is taken back on the way', () => {
@@ -210,7 +212,6 @@ describe('moves that cross', () => {
 });
 
 describe('what leaves a subscription while a write to it waits', () => {
-  const out = { parent: { rtype: 'node', id: 'X' } };
   run(
     [
       [
@@ -321,6 +322,295 @@ describe('a link drops with a write unanswered', () => {
           edit('A#a', 'move', 's7', under('n5')),
         ],
       ],
+    ],
+    { ackMs: 60 }
+  );
+});
+
+describe('found by random edits', () => {
+  run(
+    [
+      ['a removal taken after the home’s own: what arrived below it meanwhile goes', [], [
+        make('A#a', 'n0'),
+        make('A#a', 'p1'),
+        flush(),
+        make('A', 'n2', { before: 'n0' }),
+        edit('B#t', 'move', 'p1', under('R')),
+        flush('bt'),
+        edit('A#a', 'remove', 'n2'),
+        make('A', 's9', under('n2')),
+        tick,
+        edit('B#t', 'remove', 'n2'),
+      ]],
+      ['the same below a document the removal took along', [], [
+        make('B#t', 'n0'),
+        make('A', 'p1'),
+        flush('aa'),
+        flush('bu'),
+        make('A', 'n5', under('n0')),
+        flush(),
+        make('B#t', 'n6', under('n5')),
+        make('B#u', 'n7', under('n5')),
+        flush('bt'),
+        make('A', 'n8', under('n7')),
+        edit('B#u', 'move', 'n6', { after: 'n5' }),
+        make('B#u', 'p9'),
+        edit('B#u', 'remove', 'n5'),
+        { p: 'A', m: 'undo' },
+      ]],
+      ['what moved below a document that is gone, in a loop here, goes with it', [], [
+        make('B', 'n1'),
+        make('A', 'n2'),
+        make('B#t', 'n3'),
+        flush('bu'),
+        edit('A#a', 'move', 'n3', under('n2')),
+        edit('B#u', 'move', 'n2', under('n3')),
+        edit('B#u', 'remove', 'n2'),
+      ]],
+      ['a move and a removal in one batch, undone', [], [
+        make('A#a', 'n1'),
+        make('A#a', 'p2'),
+        make('B#u', 'n3'),
+        make('B', 'n5'),
+        flush('ab'),
+        batch(edit('B#u', 'move', 'p2', under('n1')), edit('B#u', 'remove', 'p2')),
+        flush(),
+        { p: 'B#u', m: 'undo' },
+      ]],
+      ['a field write and a removal in one batch, undone', [], [
+        make('B#t', 'n2'),
+        make('A', 'n5'),
+        batch(edit('B#t', 'set', 'n2', 'o.x', 51), edit('B#t', 'remove', 'n2')),
+        make('A#a', 'n7'),
+        flush('bt'),
+        { p: 'B#t', m: 'undo' },
+      ]],
+      ['an undo shows only what the home still had', [], [
+        make('B', 'n0'),
+        make('A', 'n1'),
+        make('B#u', 'n2'),
+        flush('bt'),
+        edit('B#t', 'move', 'n2', under('n1')),
+        flush(),
+        edit('A', 'remove', 'n2'),
+        edit('B', 'remove', 'n1'),
+        flush('aa'),
+        { p: 'B', m: 'undo' },
+      ]],
+      ['a removal, another’s create over it and a removal again', [], [
+        make('A#a', 'n0'),
+        flush(),
+        edit('B#t', 'remove', 'n0'),
+        make('B', 'n4'),
+        tick,
+        again('A#a', 'n0', 7),
+        flush('ab'),
+        edit('B#t', 'remove', 'n0'),
+      ]],
+      ['a set refused on the way says what is gone', [], [
+        make('B', 'n0'),
+        flush('ab'),
+        edit('B#u', 'remove', 'n0'),
+        make('B#t', 'n4', under('n0')),
+        batch(edit('B#t', 'move', 'n4', under('R')), again('B#t', 'n0', 4)),
+      ]],
+      ['a write on top of one that is refused, neither with an answer', [], [
+        make('B#t', 'n0'),
+        make('B', 's3'),
+        flush('bu'),
+        edit('B', 'remove', 'n0'),
+        edit('B#t', 'move', 's3', under('n0')),
+        edit('B#t', 'set', 's3', 'v', 45),
+      ]],
+      ['a write without an answer below a document removed and brought back', [], [
+        make('A#a', 'n1'),
+        make('B#u', 'n3'),
+        flush('aa'),
+        edit('A', 'remove', 'n3'),
+        { p: 'A', m: 'undo' },
+        make('B#t', 's17', under('n3')),
+      ]],
+      ['a create over a removal that came with a move of its parent', [], [
+        make('B#t', 'n0'),
+        make('A#a', 'n2'),
+        flush(),
+        make('A#a', 'p9', under('n2')),
+        make('A#a', 'n10', under('n0')),
+        flush('aa'),
+        batch(edit('A#a', 'move', 'n2', under('n10')), edit('A#a', 'remove', 'p9')),
+        tick,
+        again('B', 'p9', 2),
+      ]],
+      ['a move and a removal in one refused batch', [], [
+        make('B#t', 'n0'),
+        make('B', 'n1'),
+        make('B#t', 'n3'),
+        flush(),
+        make('A', 'n5', under('n3')),
+        make('B#u', 'p6', under('n0')),
+        flush('bu'),
+        edit('B#t', 'move', 'p6', under('n1')),
+        edit('A', 'set', 'n1', 'w', 0),
+        make('A#a', 'n9', under('n0')),
+        flush('bt'),
+        batch(edit('B#u', 'move', 'n9', under('n5')), edit('B#u', 'remove', 'n9')),
+        edit('A#a', 'remove', 'n5'),
+      ]],
+      ['a create below a document hidden by a write that is refused', [], [
+        make('A#a', 'n0'),
+        make('A', 'n4'),
+        flush('ab'),
+        make('B', 's6', { after: 'n0' }),
+        flush('bu'),
+        make('A', 'n9', { after: 's6' }),
+        make('B', 'n10', under('n0')),
+        make('B', 'n11', under('n4')),
+        edit('B', 'move', 'n4', under('n0')),
+        flush('ab'),
+        batch(edit('B', 'move', 'n0', under('n9')), edit('B', 'remove', 'n4')),
+        edit('B#u', 'move', 'n10', under('n11')),
+        make('A', 'n14', under('n10')),
+      ]],
+      ['a removal without an answer, moved out before', [], [
+        make('B#u', 'n0'),
+        flush(),
+        make('A#a', 'p7', under('n0')),
+        make('B#u', 'n8', { before: 'n0' }),
+        flush('aa'),
+        make('B#t', 'n9', { after: 'p7' }),
+        make('A', 'n10', under('n8')),
+        flush('ab'),
+        edit('B', 'move', 'n8', under('n9')),
+        make('B#u', 's15', under('n8')),
+        flush(),
+        edit('A', 'move', 's15', under('R')),
+        edit('B#t', 'remove', 's15'),
+        tick,
+        edit('B', 'remove', 'n0'),
+      ]],
+      ['a re-keyed sibling, while a refused removal hides it', [], [
+        make('B', 'n0'),
+        make('B#u', 'n1'),
+        make('A#a', 'n2'),
+        flush('bt'),
+        edit('B#t', 'remove', 'n1'),
+        make('B', 'p3', under('n2')),
+        make('B#u', 'n4', under('n2')),
+        batch(edit('B#u', 'set', 'n1', 'v', 30), edit('B#u', 'remove', 'n2')),
+      ]],
+      ['a refused field write does not come back with the document', [], [
+        make('B', 'n0'),
+        make('B#u', 'n1'),
+        make('A', 'n2'),
+        flush('bt'),
+        edit('A', 'remove', 'n1'),
+        edit('B', 'set', 'n1', 'o.x', 80),
+        again('A#a', 'n1', 0),
+      ]],
+      ['a field write to a create refused and made by another', [], [
+        make('B#t', 'n3'), flush('bu'),
+        batch(edit('B#u', 'set', 'n3', 'w', 66), make('B#u', 'n10')),
+        edit('A', 'remove', 'n3'), flush('aa'),
+        again('B#t', 'n10', 8), edit('B#u', 'set', 'n10', 'v', 77),
+      ]],
+      ['a refused move of what another tab’s refused removal hides', [], [
+        make('B#t', 'n1'), make('A#a', 'n2'), make('B#t', 's3', under('n1')), flush(),
+        edit('A#a', 'remove', 'n1'),
+        batch(make('B#u', 'n5', { before: 's3' }), edit('B#u', 'remove', 'n1')),
+        edit('B', 'move', 'n2', { before: 's3' }),
+      ]],
+      ['a refused field write goes back to what replaced the document since', [], [
+        make('B', 'p3'), flush(), again('B#t', 'p3', 4),
+        edit('A#a', 'remove', 'p3'),
+        edit('B', 'move', 'p3', under('R')), edit('B', 'set', 'p3', 'v', 54),
+      ]],
+      ['a removal that waits, and two refused creates over it', [], [
+        make('B#t', 'n2'), flush(), edit('B#u', 'remove', 'n2'), edit('A#a', 'remove', 'n2'),
+        batch(again('B', 'n2', 3), again('B', 'n2', 4)),
+      ]],
+      ['a write without an answer below a document that comes back', [], [
+        make('B', 'n1'), make('B#u', 'n5'), flush('bt'), edit('B#u', 'remove', 'n5'), tick,
+        again('A', 'n5', 4), make('B', 's9', under('n5')),
+      ]],
+    ]
+  );
+});
+
+describe('found by random edits, with a part of the home out of view', () => {
+  run(
+    [
+      ['moved out and removed in one batch', [], [
+        make('A#a', 's2'),
+        flush('aa'),
+        batch(edit('A', 'move', 's2', out), edit('A', 'remove', 's2')),
+      ]],
+      ['moved in, with a create below it in the same batch', [], [
+        make('A', 'n0', out),
+        batch(edit('A', 'move', 'n0', under('R')), make('A', 's7', under('n0'))),
+      ]],
+      ['a move without an answer into what has left', [], [
+        make('B#t', 'n0'),
+        make('B#u', 's1'),
+        flush('bu'),
+        make('A', 'n2', out),
+        edit('B#t', 'move', 's1', under('n0')),
+        edit('A', 'move', 'n0', under('n2')),
+      ]],
+      ['a field write to a document not here reaches the home', [], [
+        make('A#a', 's2'),
+        flush(),
+        edit('B#t', 'remove', 's2'),
+        tick,
+        edit('B#u', 'set', 's2', 'o.x', 47),
+        again('A', 's2', 0),
+      ]],
+      ['created below what has left, without an answer', [], [
+        make('A#a', 'n0'), flush(), edit('A', 'move', 'n0', out), make('A#a', 's8', under('n0')),
+      ]],
+      ['moved out in a batch that is refused', [], [
+        make('A', 'n4', out), make('A', 's6'), make('A', 'n7', out),
+        batch(edit('A', 'move', 'n4', under('n4')), edit('A', 'move', 's6', { after: 'n7' })),
+      ]],
+      ['replaced and moved out in one batch', [], [
+        make('A', 's4'), batch(again('A', 's4', 0), edit('A', 'move', 's4', out)),
+      ]],
+      ['an undo that brings a document back out of view', [], [
+        make('A', 'n0', out), make('B#t', 'n4'), flush(), edit('A#a', 'remove', 'n4'),
+        edit('A', 'move', 'n4', under('n0')), flush('bt'), { p: 'A#a', m: 'undo' },
+      ]],
+    ],
+    { outside: true }
+  );
+});
+
+describe('found by random edits, with a link that drops', () => {
+  run(
+    [
+      ['a create of what the server was told to forget', [], [
+        make('A', 's0'),
+        flush(),
+        make('B#t', 'n1', { before: 's0' }),
+        make('A#a', 'p3'),
+        edit('A', 'set', 's0', 'o.x', 59),
+        flush('bt'),
+        { m: 'drop', l: 'ab' },
+        { m: 'connect', l: 'ab' },
+        { p: 'A#a', m: 'undo' },
+        edit('B#u', 'move', 'p3', under('n1')),
+        { p: 'B#t', m: 'undo' },
+        flush('bu'),
+        again('B#t', 'p3', 3),
+      ]],
+      ['what came below a document while a lost removal hid it', [], [
+        make('B#u', 'n1'),
+        make('B#u', 'n2'),
+        flush(),
+        { p: 'B#u', m: 'undo' },
+        edit('B#t', 'set', 'n1', 'w', 19),
+        { m: 'drop', l: 'bt' },
+        { m: 'drop', l: 'ab' },
+        make('A', 'n6', under('n2')),
+      ]],
     ],
     { ackMs: 60 }
   );

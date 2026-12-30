@@ -669,6 +669,8 @@ export class MeshPeer implements PeerCore {
   /** While a tx scope is open (see `txScope`): the stamped ops to send, per
    *  recipient, in issue order. */
   private txOut: Map<string, OpEnvelope[]> | null = null;
+  /** What runs once it is closed (see `afterTx`). */
+  private readonly txThen: (() => void)[] = [];
   /** While a tx is being applied: observer notifications, held until all of
    *  it is in (see `notifyLater`). */
   private heldNotes: (() => void)[] | null = null;
@@ -1544,7 +1546,14 @@ export class MeshPeer implements PeerCore {
       for (const [peer, ops] of out)
         if (ops.length > 1) this.transmit(peer, { t: 'tx', ops });
         else for (const op of ops) this.transmit(peer, op);
+      for (const fn of this.txThen.splice(0)) fn();
     }
+  }
+
+  /** Run `fn` once what the open tx scope queued is out; without one, now. */
+  private afterTx(fn: () => void): void {
+    if (this.txOut) this.txThen.push(fn);
+    else fn();
   }
 
   /** How much is queued in the open tx scope, per recipient. */
@@ -2569,6 +2578,11 @@ export class MeshPeer implements PeerCore {
     this.revertCarried(p.carried ?? []);
     return () => {
       for (const e of all) this.restate(e.col, e.id, e.had, e.except);
+      if (p.write.op !== 'remove' || this.upstream) return;
+      // What came below them while they were away, nobody has.
+      const known = new Set(all.map((e) => e.id));
+      for (const { col, id } of this.below(p.id))
+        if (!known.has(id)) this.restate(col, id);
     };
   }
 
@@ -2698,7 +2712,7 @@ export class MeshPeer implements PeerCore {
       // Without an ack it stands even if the set it is in is refused.
       const ch = this.collections.get(rtype)?.retainedChannel;
       if (ch && this.channels.get(ch)?.ack) this.afterCommit(serve);
-      else serve();
+      else this.afterTx(serve);
     };
   }
 
@@ -6496,7 +6510,8 @@ export class MeshPeer implements PeerCore {
         const back = new Set(msg.back.map((d) => d.id));
         const not = (p.carried ?? []).filter((e) => !back.has(e.id));
         const had = not.map((e) => this.holders(e.col, e.id));
-        this.revertCarried(not);
+        if (back.has(p.id)) this.revertCarried(not);
+        else this.takeBack(p)();
         not.forEach((e, i) => this.restate(e.col, e.id, had[i]));
       }
       if (p.write.op === 'remove')
@@ -7088,7 +7103,17 @@ export class MeshPeer implements PeerCore {
         if (msg.back)
           msg = {
             ...msg,
-            back: msg.back.filter((d) => this.readable(peerId, d.rtype, d.id)),
+            // What came back somewhere it isn't served, it doesn't get.
+            back: msg.back.filter((d) => {
+              const col = this.collections.get(d.rtype);
+              return (
+                col &&
+                this.readable(peerId, d.rtype, d.id) &&
+                (!this.inSubs.has(peerId) ||
+                  !col.replica.has(d.id) ||
+                  this.holders(col, d.id).includes(peerId))
+              );
+            }),
           };
         if (msg.value === undefined) return msg;
         // A rejected writer must not learn a value it cannot read.
