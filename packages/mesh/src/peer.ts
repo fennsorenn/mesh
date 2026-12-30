@@ -4102,6 +4102,8 @@ export class MeshPeer implements PeerCore {
     const env = this.envelope(col, { ...w, data }, v, opId);
     set?.envs.add(env);
     this.fanout(col, env, preRecipients, decider);
+    if (decider === 'self' && change.op === 'upsert' && pre && !pre.doc)
+      this.tellParked(col, w.id);
 
     if (!set) {
       // Hydrate or runtime: in as applied, not part of a set's decision.
@@ -4527,6 +4529,13 @@ export class MeshPeer implements PeerCore {
     }
   }
 
+  /** This peer, the home, took a create of `id`. Field writes that came
+   *  while there was no document count now, and nobody else has them. */
+  private tellParked(col: AnyCollection, id: string): void {
+    if (this.upstream || !col.replica.pathStampsOf(id)) return;
+    for (const p of this.holders(col, id)) this.sendWhole(id, p);
+  }
+
   /** A create without an ack arrived from its writer: tell it how it went.
    *  Nothing was stored if the document was removed since. If it was, the
    *  writer gets it back once: it may have let go of it, had its parent been
@@ -4687,6 +4696,8 @@ export class MeshPeer implements PeerCore {
             preRecipients: undefined as string[] | undefined,
             change: null as AppliedChange<Record<string, unknown>> | null,
             v: env.v,
+            /** It created the document. */
+            fresh: false,
             /** A restore: what came back. */
             back: undefined as NodeRef[] | undefined,
             /** Its validate's afterCommit callbacks. */
@@ -5008,6 +5019,7 @@ export class MeshPeer implements PeerCore {
             env.at
           );
           it.change = change;
+          it.fresh = change?.op === 'upsert' && pre.doc === undefined;
           if (!change) continue;
           set.entries.push({
             col,
@@ -5090,6 +5102,7 @@ export class MeshPeer implements PeerCore {
         it.preRecipients,
         it.guarded ? 'self' : it.decider
       );
+      if (it.fresh) this.tellParked(col, env.id);
       this.answerUnacked(senderId, it);
     }
     return this.closeSet(set);
