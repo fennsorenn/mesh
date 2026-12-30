@@ -720,7 +720,7 @@ describe('remove takes the subtree', () => {
     }
   });
 
-  it('refused, all of it comes back, the runtime documents included', async () => {
+  it('refused, all of it comes back, what only has unpersisted values included', async () => {
     const x = await forest();
     x.s.parts.onCommitted((c) => {
       if (c.op === 'remove') throw new Error('store says no');
@@ -830,6 +830,135 @@ describe('remove takes the subtree', () => {
     } finally {
       x.close();
     }
+  });
+});
+
+describe('peers agree again', () => {
+  /** s1 ⊃ n1 ⊃ (n2 ⊃ p1, st1), n3; the home refuses what `no` names. */
+  async function pair(no: (c: AppliedChange<Doc>) => boolean = () => false) {
+    const x = await star();
+    x.s.scenes.create({ id: 's1' });
+    x.s.nodes.create({ id: 'n1', name: 'one' }, scene('s1'));
+    x.s.nodes.create({ id: 'n2' }, node('n1'));
+    x.s.parts.create({ id: 'p1' }, node('n2'));
+    x.s.status.create({ id: 'st1' }, node('n1'));
+    x.s.nodes.create({ id: 'n3' }, scene('s1'));
+    await x.flush();
+    x.s.nodes.onCommitted((c) => {
+      if (no(c)) throw new Error('store says no');
+    });
+    /** Every peer holds the same documents at the same places. */
+    const same = () => {
+      const of = (o: (typeof x)['s']) =>
+        [o.scenes, o.nodes, o.parts, o.status].map((c) =>
+          c
+            .all()
+            .map((d) => [d, o.peer.tree.parentOf(d.id)?.id])
+            .sort((p, q) => (JSON.stringify(p) < JSON.stringify(q) ? -1 : 1))
+        );
+      for (const o of [x.a, x.b]) expect(of(o)).toEqual(of(x.s));
+    };
+    return { ...x, same };
+  }
+
+  it('an older write of an object keeps a newer value inside it', async () => {
+    const x = await pair();
+    x.s.nodes.set('n1', 'o', { x: 1, y: 1 });
+    x.a.nodes.set('n1', 'o.x', 2);
+    await x.flush();
+    expect(x.a.nodes.get('n1')?.o).toEqual({ x: 2, y: 1 });
+    x.same();
+  });
+
+  it('a refused write goes, the ones after it stay', async () => {
+    const x = await pair((c) => c.doc?.name === 'bad');
+    const bad = x.a.nodes.set('n1', 'name', 'bad');
+    x.a.nodes.set('n1', 'tag', 'ok');
+    expect(await x.out(bad)).toMatchObject({ status: 'rejected' });
+    await x.flush();
+    expect(x.a.nodes.get('n1')).toMatchObject({ name: 'one' });
+    x.same();
+  });
+
+  it('a move into a circle makes way, so news from below still comes', async () => {
+    const x = await pair();
+    const mine = x.a.nodes.move('n1', node('n3'));
+    x.s.nodes.move('n3', node('n1'));
+    x.s.parts.create({ id: 'q' }, node('n3'));
+    expect(await x.out(mine)).toMatchObject({ status: 'rejected' });
+    expect(x.a.parts.get('q')).toBeDefined();
+    x.same();
+  });
+
+  it('a move below a document whose create was refused does too', async () => {
+    const x = await pair((c) => c.id === 'new');
+    x.a.nodes.create({ id: 'new' }, scene('s1'));
+    const mine = x.a.nodes.move('n1', node('new'));
+    x.s.parts.create({ id: 'q' }, node('n1'));
+    expect(await x.out(mine)).toMatchObject({ status: 'rejected' });
+    expect(x.a.parts.get('q')).toBeDefined();
+    x.same();
+  });
+
+  it('a batch arrives in its order: moved out first, a document stays', async () => {
+    const x = await pair();
+    x.a.peer.batch(() => {
+      x.a.status.move('st1', node('n3'));
+      x.a.nodes.remove('n1');
+    });
+    await x.flush();
+    for (const o of x.all) expect(o.peer.tree.parentOf('st1')?.id).toBe('n3');
+    x.same();
+  });
+
+  it('a batch can’t write below what it took along at the home', async () => {
+    const x = await pair();
+    x.s.nodes.move('n1', node('n3'));
+    const [, , last] = x.a.peer.batch(() => [
+      x.a.nodes.remove('n3'),
+      x.a.nodes.set('n1', 'name', 'late'),
+      x.a.parts.create({ id: 'q' }, node('n1')),
+    ]);
+    expect(await x.out(last)).toMatchObject({
+      status: 'rejected',
+      reason: "not-found: node 'n1'",
+    });
+    for (const o of x.all) expect(o.nodes.get('n1')?.name).toBe('one');
+    x.same();
+  });
+
+  it('two removals, the second refused: it brings back what is below it now', async () => {
+    const x = await pair((c) => c.op === 'remove' && c.id === 'n3');
+    x.s.nodes.move('n2', node('n3'));
+    x.a.nodes.remove('n1');
+    const no = x.a.nodes.remove('n3');
+    expect(await x.out(no)).toMatchObject({ status: 'rejected' });
+    await x.flush();
+    for (const o of x.all) expect(o.peer.tree.parentOf('p1')?.id).toBe('n2');
+    x.same();
+  });
+
+  it('writes without acks survive their parent’s removal and return', async () => {
+    const x = await pair();
+    x.a.status.create({ id: 'st2', up: false }, node('n1'));
+    x.a.status.set('st2', 'up', true);
+    x.s.nodes.remove('n1');
+    expect(x.s.peer.undo()).toBe(true);
+    await x.flush();
+    for (const o of x.all) expect(o.status.get('st2')?.up).toBe(true);
+    x.same();
+  });
+
+  it('a field write to a document the home removed is refused', async () => {
+    const x = await pair();
+    x.s.nodes.remove('n2');
+    const t = Date.now();
+    while (Date.now() < t + 2); // newer than the removal, which is on its way
+    expect(await x.out(x.a.nodes.set('n2', 'name', 'late'))).toMatchObject({
+      status: 'rejected',
+      reason: "not-found: node 'n2'",
+    });
+    x.same();
   });
 });
 
