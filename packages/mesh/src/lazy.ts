@@ -158,6 +158,21 @@ export class Lazy implements LazyApi {
     return this.complete.has(id);
   }
 
+  /** `id` now sits somewhere else: what was complete above it no longer is,
+   *  unless everything below `id` is in memory. */
+  moved(id: string): void {
+    if (!this.active || this.complete.has(id)) return;
+    const seen = new Set<string>();
+    for (
+      let cur = this.host.parentOf(id);
+      cur && !seen.has(cur);
+      cur = this.host.parentOf(cur)
+    ) {
+      seen.add(cur);
+      this.complete.delete(cur);
+    }
+  }
+
   isLoading(id: string): boolean {
     return (
       this.inflight.has(key(id, "node")) ||

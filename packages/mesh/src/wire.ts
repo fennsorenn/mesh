@@ -6,11 +6,12 @@
 import type { Place } from './containment.js';
 import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
-export type DocOp = 'upsert' | 'patch' | 'remove';
+export type DocOp = 'upsert' | 'patch' | 'move' | 'remove';
 
 /** One write. `op:'patch'` with a `path` sets that path; without a path it is
  *  a merge-patch (`data` is a partial flattened to leaves on apply, all leaves
- *  sharing one stamp). Unstamped (`v` absent) writes are ephemeral overlays. */
+ *  sharing one stamp). `op:'move'` changes only where the document sits (`at`,
+ *  stamped `v`). Unstamped (`v` absent) writes are ephemeral overlays. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;
@@ -23,7 +24,7 @@ export interface OpEnvelope {
    *  that doesn't hold the document can place it; its stamp is `v` unless
    *  it carries its own (a replace of a document placed earlier). Unstamped
    *  ops carry it when their document isn't stored: a command, a stream
-   *  frame. */
+   *  frame. On a move: where to. */
   at?: Place;
   /** originating participant (loop suppression; HLC tiebreak id). */
   origin: string;

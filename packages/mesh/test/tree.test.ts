@@ -10,6 +10,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { ModelDecl } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import { keyAfter, keyBefore, keyBetween } from '../src/fracIndex.js';
+import { linked } from './collabShape.js';
 import { atHome, home, RUCD } from './grantShapes.js';
 
 interface Doc {
@@ -285,6 +286,401 @@ describe('sibling order', () => {
     await x.flush();
     for (const { peer } of x.all)
       expect(ids(peer.tree.children('s1'))).toEqual(['n1', 'a', 'b']);
+  });
+});
+
+describe('move', () => {
+  /** s1 ⊃ n1 ⊃ (p1, st1), n2, n3; s2. */
+  async function scenes() {
+    const x = await star();
+    x.s.scenes.create({ id: 's1' });
+    x.s.scenes.create({ id: 's2' });
+    for (const n of ['n1', 'n2', 'n3'])
+      x.s.nodes.create({ id: n, name: n }, scene('s1'));
+    x.s.parts.create({ id: 'p1' }, node('n1'));
+    x.s.status.create({ id: 'st1' }, node('n1'));
+    await x.flush();
+    return x;
+  }
+
+  it('goes last, next to a sibling, or under another parent, subtree and all', async () => {
+    const x = await scenes();
+    const order = () =>
+      x.all.map(({ peer }) => ids(peer.tree.children('s1')).join());
+    await x.out(x.a.nodes.move('n1', {}));
+    expect(order()).toEqual(Array(3).fill('n2,n3,n1'));
+    await x.out(x.a.nodes.move('n1', { before: 'n3' }));
+    expect(order()).toEqual(Array(3).fill('n2,n1,n3'));
+    await x.out(x.b.nodes.move('n2', { after: 'n3' }));
+    expect(order()).toEqual(Array(3).fill('n1,n3,n2'));
+    expect(await x.out(x.a.nodes.move('n1', scene('s2')))).toEqual({
+      status: 'acked',
+    });
+    expect(order()).toEqual(Array(3).fill('n3,n2'));
+    for (const { peer, nodes } of x.all) {
+      expect(ids(peer.tree.subtree('s2')).sort()).toEqual([
+        'n1',
+        'p1',
+        's2',
+        'st1',
+      ]);
+      expect(nodes.get('n1')).toEqual({ id: 'n1', name: 'n1' });
+    }
+    // `before` alone names the parent too.
+    await x.out(x.a.nodes.move('n3', { before: 'n1' }));
+    expect(ids(x.b.peer.tree.children('s2'))).toEqual(['n3', 'n1']);
+  });
+
+  it('leaves a field written meanwhile alone, and the reverse', async () => {
+    const x = await scenes();
+    x.a.nodes.set('n1', 'name', 'renamed');
+    x.b.nodes.move('n1', scene('s2'));
+    x.b.nodes.set('n2', '', { id: 'n2', name: 'whole' });
+    x.a.nodes.move('n2', scene('s2'));
+    await x.flush();
+    for (const { peer, nodes } of x.all) {
+      expect(nodes.get('n1')?.name).toBe('renamed');
+      expect(nodes.get('n2')?.name).toBe('whole');
+      expect(ids(peer.tree.children('s2')).sort()).toEqual(['n1', 'n2']);
+    }
+  });
+
+  it('two peers move one document: everyone ends at one place', async () => {
+    const x = await scenes();
+    x.a.nodes.move('n1', scene('s2'));
+    x.b.nodes.move('n1', node('n2'));
+    await x.flush();
+    const at = x.s.peer.tree.parentOf('n1');
+    for (const { peer } of x.all)
+      expect(peer.tree.parentOf('n1')).toEqual(at);
+  });
+
+  it('two moves that would close a circle: the second is refused', async () => {
+    const x = await scenes();
+    const h1 = x.a.nodes.move('n1', node('n2'));
+    const h2 = x.b.nodes.move('n2', node('n1'));
+    await x.flush();
+    const outs = [await h1.ack, await h2.ack];
+    expect(outs.map((o) => o.status).sort()).toEqual(['acked', 'rejected']);
+    expect(outs.find((o) => o.status === 'rejected')).toMatchObject({
+      reason: expect.stringMatching(/^cycle/),
+    });
+    const tree = ids(x.s.peer.tree.subtree('s1'));
+    expect(tree).toContain('n1');
+    for (const { peer } of x.all)
+      expect(ids(peer.tree.subtree('s1'))).toEqual(tree);
+  });
+
+  it('a circle inside one set is refused, here and at the home', async () => {
+    const x = await scenes();
+    for (const p of [x.s, x.a]) {
+      const hs = p.peer.batch(() => [
+        p.nodes.move('n1', node('n2')),
+        p.nodes.move('n2', node('n1')),
+      ]);
+      await x.flush();
+      for (const h of hs) expect((await h.ack).status).toBe('rejected');
+      expect(ids(x.b.peer.tree.children('s1'))).toEqual(['n1', 'n2', 'n3']);
+    }
+  });
+
+  it('is refused: unknown document, disallowed or removed parent, another home', async () => {
+    const x = await scenes();
+    x.a.scenes.create({ id: 'mine' }); // under a's own home
+    await x.flush();
+    const no = async (h: { ack: Promise<unknown> }, why: RegExp) =>
+      expect(await x.out(h)).toMatchObject({
+        status: 'rejected',
+        reason: expect.stringMatching(why),
+      });
+    await no(x.a.nodes.move('nope', scene('s1')), /^not-found/);
+    await no(x.a.parts.move('p1', scene('s1')), /^parent-not-allowed/);
+    await no(x.s.nodes.move('n1', scene('gone')), /^parent-unknown/);
+    await no(x.a.nodes.move('n1', scene('gone')), /^denied/); // no grant there
+    await no(x.a.nodes.move('n1', scene('mine')), /^cross-home/);
+    await no(x.s.nodes.move('n1', scene('mine')), /^cross-home/);
+    // The scene goes while the move is on its way.
+    x.s.scenes.remove('s2');
+    await no(x.a.nodes.move('n1', scene('s2')), /^parent-removed/);
+    await x.flush();
+    for (const { peer } of x.all)
+      expect(peer.tree.parentOf('n1')?.id).toBe('s1');
+  });
+
+  it('a refused move goes back even when a field was written after it', async () => {
+    const x = await scenes();
+    x.s.scenes.remove('s2');
+    const h = x.a.nodes.move('n1', scene('s2'));
+    x.a.nodes.set('n1', 'name', 'later');
+    expect((await x.out(h) as { status: string }).status).toBe('rejected');
+    for (const { peer, nodes } of x.all) {
+      expect(peer.tree.parentOf('n1')?.id).toBe('s1');
+      expect(nodes.get('n1')?.name).toBe('later');
+    }
+  });
+
+  it('checks see the new parent and may refuse or correct', async () => {
+    const seen: unknown[] = [];
+    const p = createMeshPeer({
+      identity: { peerId: 'S' },
+      models: {
+        node: {
+          parents: ['home', 'node'],
+          validate: (d, ctx) => {
+            seen.push(ctx.parent?.id);
+            if (ctx.parent?.id === 'locked') throw new Error('locked');
+            return { ...(d as Doc), under: ctx.parent!.id } as Doc;
+          },
+        },
+      },
+    });
+    const n = p.collection<Doc>('node');
+    for (const id of ['a', 'locked', 'x']) n.create({ id });
+    expect(await n.move('x', node('locked')).ack).toMatchObject({
+      reason: 'locked',
+    });
+    expect(p.tree.parentOf('x')?.id).toBe('S');
+    expect(await n.move('x', node('a')).ack).toMatchObject({
+      status: 'corrected',
+    });
+    expect(n.get('x')).toEqual({ id: 'x', under: 'a' });
+    expect(p.tree.parentOf('x')?.id).toBe('a');
+    expect(seen.slice(-2)).toEqual(['locked', 'a']);
+  });
+
+  it('observers of both subtrees hear it, for what it carries along too', async () => {
+    const x = await scenes();
+    const heard: string[] = [];
+    for (const root of ['s1', 's2', 'n1'])
+      for (const t of ['nodes', 'parts'] as const)
+        x.b[t].observe({ subtree: root }, (c) =>
+          heard.push(`${root}:${c.op}:${c.id}`)
+        );
+    await x.out(x.a.nodes.move('n1', scene('s2')));
+    expect(heard.sort()).toEqual([
+      'n1:move:n1',
+      's1:move:n1',
+      's1:move:p1',
+      's2:move:n1',
+      's2:move:p1',
+    ]);
+  });
+
+  it('is persisted: the tap reports the new place', async () => {
+    const x = await scenes();
+    const rows: AppliedChange<Doc>[] = [];
+    x.s.nodes.onCommitted((c) => rows.push(c));
+    await x.out(x.a.nodes.move('n1', scene('s2')));
+    expect(rows).toMatchObject([
+      {
+        op: 'move',
+        id: 'n1',
+        doc: { id: 'n1', name: 'n1' },
+        place: { parent: { rtype: 'scene', id: 's2' } },
+      },
+    ]);
+  });
+
+  it('missed while offline, it arrives with the next snapshot', async () => {
+    const x = await scenes();
+    x.lb.disconnect();
+    await x.flush();
+    await x.out(x.a.nodes.move('n1', scene('s2')));
+    expect(x.b.peer.tree.parentOf('n1')?.id).toBe('s1');
+    x.lb.connect();
+    for (let i = 0; i < 20 && x.b.peer.tree.parentOf('n1')?.id === 's1'; i++) {
+      await x.flush();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(x.b.peer.tree.parentOf('n1')?.id).toBe('s2');
+  });
+
+  describe('across what is shared', () => {
+    /** Tab `t` of S subscribes to s1 only; the other tab moves things. */
+    async function partial(rights = RUCD) {
+      const lt = createLoopbackPair('S', 'S#t');
+      const la = createLoopbackPair('S', 'S#a');
+      const s = open('S', [lt.a, la.a]);
+      const t = open('S#t', [lt.b]);
+      const a = open('S#a', [la.b]);
+      s.peer.grants.grant(atHome('S', 'S', TYPES, rights));
+      for (const id of ['s1', 's2']) s.scenes.create({ id });
+      s.nodes.create({ id: 'in' }, scene('s1'));
+      s.parts.create({ id: 'pin' }, node('in'));
+      s.nodes.create({ id: 'out', name: 'o' }, scene('s2'));
+      s.parts.create({ id: 'pout' }, node('out'));
+      const flush = async () => {
+        for (let i = 0; i < 8; i++) {
+          await lt.flush();
+          await la.flush();
+        }
+      };
+      await flush();
+      const root = { rtype: 'scene', id: 's1' };
+      void t.peer.subscribe({ types: TYPES, root });
+      void a.peer.subscribe({ types: TYPES });
+      await flush();
+      s.nodes.set('out', 'name', 'o2');
+      return { s, t, a, flush };
+    }
+
+    it('out of a subscription it is forgotten with its subtree, into one it arrives whole', async () => {
+      const x = await partial();
+      const dropped: unknown[] = [];
+      x.t.nodes.onCommitted((c) => dropped.push([c.id, c.op, c.dropped]));
+      x.a.nodes.move('in', scene('s2'));
+      x.a.nodes.move('out', scene('s1'));
+      await x.flush();
+      expect(dropped).toContainEqual(['in', 'remove', true]);
+      expect(x.t.nodes.all()).toEqual([{ id: 'out', name: 'o2' }]);
+      expect(x.t.parts.all()).toEqual([{ id: 'pout' }]);
+      expect(x.t.nodes.replica.isTombstoned('in')).toBe(false);
+      expect(ids(x.t.peer.tree.subtree('s1'))).toEqual(['s1', 'out', 'pout']);
+      expect(x.t.nodes.replica.placeOf('out')).toEqual(
+        x.s.nodes.replica.placeOf('out')
+      );
+      // Live from here on, and back again.
+      x.a.parts.set('pout', 'name', 'p');
+      x.a.nodes.move('in', scene('s1'));
+      await x.flush();
+      expect(x.t.parts.get('pout')?.name).toBe('p');
+      expect(x.t.parts.get('pin')).toBeDefined();
+    });
+
+    it('the mover, too, stops holding what it moved out of its subscription', async () => {
+      const x = await partial();
+      const h = x.t.nodes.move('in', scene('s2'));
+      await x.flush();
+      expect((await h.ack).status).toBe('acked');
+      await x.flush();
+      expect(x.t.nodes.get('in')).toBeUndefined();
+      expect(x.t.parts.get('pin')).toBeUndefined();
+      expect(x.a.peer.tree.parentOf('in')?.id).toBe('s2');
+    });
+  });
+
+  it('needs update on it, and create where it goes when that is another parent', async () => {
+    for (const [rights, reorder, away] of [
+      [{ read: true, update: true }, 'acked', 'rejected'],
+      [{ read: true, update: true, create: true }, 'acked', 'acked'],
+      [{ read: true, create: true, delete: true }, 'rejected', 'rejected'],
+    ] as const) {
+      const link = createLoopbackPair('S', 'S#t');
+      const s = open('S', [link.a]);
+      const t = open('S#t', [link.b]);
+      s.peer.grants.grant(atHome('S', 'S', TYPES, rights));
+      for (const id of ['s1', 's2']) s.scenes.create({ id });
+      for (const id of ['n1', 'n2']) s.nodes.create({ id }, scene('s1'));
+      await t.peer.subscribe({ types: TYPES });
+      const r = await t.nodes.move('n1', { after: 'n2' }).ack;
+      const m = await t.nodes.move('n1', scene('s2')).ack;
+      expect([r.status, m.status]).toEqual([reorder, away]);
+    }
+  });
+
+  it('is undone and redone as one step, fields untouched', async () => {
+    const x = await scenes();
+    await x.out(x.a.nodes.move('n1', scene('s2')));
+    x.b.nodes.set('n1', 'name', 'by b');
+    await x.flush();
+    x.a.peer.undo();
+    await x.flush();
+    const s1 = () => ids(x.b.peer.tree.children('s1'));
+    expect(s1()).toEqual(['n1', 'n2', 'n3']);
+    expect(x.a.nodes.get('n1')?.name).toBe('by b');
+    x.a.peer.redo();
+    await x.flush();
+    expect(s1()).toEqual(['n2', 'n3']);
+    // Moved on by somebody else: left alone.
+    await x.out(x.b.nodes.move('n1', node('n2')));
+    expect(x.a.peer.undo()).toBe(false);
+  });
+});
+
+describe('order keys that grow or collide', () => {
+  it('the home spreads them, keeping the order; undo still finds its place', async () => {
+    const x = await star();
+    x.s.scenes.create({ id: 's1' });
+    for (const n of ['first', 'x', 'last']) x.s.nodes.create({ id: n }, scene('s1'));
+    await x.flush();
+    await x.out(x.a.nodes.move('x', { before: 'first' })); // to be undone
+    let longest = 0;
+    for (let i = 0; i < 300; i++) {
+      x.s.nodes.create({ id: `i${i}` }, { after: 'first' });
+      const o = x.s.nodes.replica.placeOf(`i${i}`)!.order;
+      longest = Math.max(longest, o.length);
+    }
+    await x.flush();
+    const want = [
+      'x',
+      'first',
+      ...Array.from({ length: 300 }, (_, i) => `i${299 - i}`),
+      'last',
+    ];
+    expect(longest).toBeLessThanOrEqual(40);
+    for (const { peer } of x.all)
+      expect(ids(peer.tree.children('s1'))).toEqual(want);
+    expect(x.s.peer.canUndo()).toBe(true);
+    x.s.peer.undo(); // the last insert, not the spreading
+    await x.flush();
+    expect(x.a.nodes.get('i299')).toBeUndefined();
+    expect(x.a.nodes.get('i298')).toBeDefined();
+  });
+
+  it('two inserts at one spot get different keys', async () => {
+    const x = await star();
+    x.s.scenes.create({ id: 's1' });
+    for (const n of ['n1', 'n2']) x.s.nodes.create({ id: n }, scene('s1'));
+    await x.flush();
+    x.a.nodes.create({ id: 'a' }, { after: 'n1' });
+    x.b.nodes.create({ id: 'b' }, { after: 'n1' });
+    await x.flush();
+    for (const { peer, nodes } of x.all) {
+      const kids = ids(peer.tree.children('s1'));
+      expect(kids).toEqual(['n1', 'a', 'b', 'n2']);
+      expect(new Set(kids.map((k) => nodes.replica.placeOf(k)!.order)).size).toBe(4);
+    }
+    await x.out(x.a.nodes.create({ id: 'c' }, { before: 'b' }));
+    expect(ids(x.b.peer.tree.children('s1'))).toEqual(['n1', 'a', 'c', 'b', 'n2']);
+  });
+});
+
+describe('a server’s write another home refuses', () => {
+  it('is taken back at its tabs as well', async () => {
+    const x = await linked();
+    try {
+      const sees = () => [x.s, x.t].map((p) => p.tree.parentOf('leaf')?.id);
+      await x.flush();
+      expect(sees()).toEqual(['inner', 'inner']);
+      x.a.collection<Doc>('doc').onCommitted((c) => {
+        if (c.origin === 'S') throw new Error('no');
+      });
+      const m = x.s.collection<Doc>('doc').move('leaf', { parent: { rtype: 'doc', id: 'space' } });
+      await x.flush();
+      expect((await m.ack).status).toBe('rejected');
+      await x.flush();
+      expect(sees()).toEqual(['inner', 'inner']);
+      const h = x.s.collection<Doc>('doc').set('leaf', 'name', 'refused');
+      await x.flush();
+      expect((await h.ack).status).toBe('rejected');
+      await x.flush();
+      expect(x.s.collection<Doc>('doc').get('leaf')?.name).toBe('leaf');
+      expect(x.t.collection<Doc>('doc').get('leaf')?.name).toBe('leaf');
+      // A refused create and a refused removal, too.
+      const c = x.s
+        .collection<Doc>('doc')
+        .create({ id: 'new' }, { parent: { rtype: 'doc', id: 'space' } });
+      const r = x.s.collection<Doc>('doc').remove('leaf');
+      await x.flush();
+      expect((await c.ack).status).toBe('rejected');
+      expect((await r.ack).status).toBe('rejected');
+      await x.flush();
+      expect(x.t.collection<Doc>('doc').get('new')).toBeUndefined();
+      expect(x.t.collection<Doc>('doc').get('leaf')?.name).toBe('leaf');
+      expect(sees()).toEqual(['inner', 'inner']);
+    } finally {
+      x.close();
+    }
   });
 });
 

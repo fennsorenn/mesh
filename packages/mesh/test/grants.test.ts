@@ -339,12 +339,12 @@ describe('peer: grant changes on a live subscription', () => {
     a.grants.grant(atRoot(RUCD));
     await b.subscribe(subNodes);
     const started = Date.now();
-    const outcome = await nb.set('kid', '', { ...nb.get('kid')!, parentId: null }).ack;
+    const outcome = await nb.move('kid', { parent: home('A') }).ack;
     expect(outcome.status).toBe('rejected');
     expect(Date.now() - started).toBeLessThan(50); // not the 60 ms timeout
     await flush();
-    expect(na.get('kid')?.parentId).toBe('root');
-    expect(nb.get('kid')?.parentId).toBe('root');
+    expect(a.tree.parentOf('kid')?.id).toBe('root');
+    expect(b.tree.parentOf('kid')?.id).toBe('root');
   });
 });
 

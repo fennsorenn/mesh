@@ -75,10 +75,12 @@ export interface AppliedChange<T> {
   cached?: boolean;
 }
 
+/** A patch — or a move (`place`) — that came before its document. */
 interface ParkedPatch {
   path: string;
   value: unknown;
   v: HLC;
+  place?: Place;
 }
 
 /** Captured pre-write LWW state of one doc (see {@link Replica.captureState}). */
@@ -285,6 +287,31 @@ export class Replica<T extends object> {
     };
   }
 
+  /** Put the document somewhere else. Null when it sits where it does by a
+   *  newer write (or isn't here yet: the move is parked). */
+  move(
+    id: string,
+    place: Place,
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    const tomb = this.tombs.get(id);
+    if (tomb && compareHLC(v, tomb.v) <= 0) return null;
+    if (!this.docs.has(id)) {
+      this.park(id, { path: '', value: undefined, v, place });
+      return null;
+    }
+    if (!this.applyPlace(id, place, v)) return null;
+    return {
+      op: 'move',
+      id,
+      doc: this.get(id),
+      v,
+      place: this.places.get(id),
+      ...metaFields(meta),
+    };
+  }
+
   remove(id: string, v: HLC, meta: ApplyMeta): AppliedChange<T> | null {
     const root = this.rootStamps.get(id);
     if (root && compareHLC(v, root) <= 0) return null;
@@ -431,6 +458,26 @@ export class Replica<T extends object> {
         };
   }
 
+  /** Take back a refused move: `id` sits at `place` again, whatever the
+   *  stamps (the caller checked that the refused move is still the last). */
+  restorePlace(
+    id: string,
+    place: Place,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    if (!this.docs.has(id)) return null;
+    this.places.set(id, place);
+    return {
+      op: 'move',
+      id,
+      doc: this.get(id),
+      v: place.v,
+      place,
+      ...metaFields(meta),
+      restored: true,
+    };
+  }
+
   // --- snapshots / tombstones ----------------------------------------------------
 
   /** Was `id` removed (and not re-created since)? */
@@ -512,7 +559,8 @@ export class Replica<T extends object> {
     this.parked.delete(id);
     for (const p of list) {
       if (!this.docs.has(id)) break;
-      this.applyLeaf(id, p.path, p.value, p.v);
+      if (p.place) this.applyPlace(id, p.place, p.v);
+      else this.applyLeaf(id, p.path, p.value, p.v);
     }
   }
 }

@@ -51,10 +51,10 @@ export interface WriteOpts {
   to?: string;
 }
 
-/** Where a new document goes. */
+/** Where a document goes. */
 export interface PlaceOpts {
-  /** The parent document; default: the home (see `MeshPeer.homeId`), if the
-   *  type may sit there. */
+  /** The parent document. Default for a create: the writing peer's own home
+   *  (a tab's own, on a tab), if the type may sit there. */
   parent?: NodeRef;
   /** Right before this sibling. Without `before` or `after`, the document
    *  goes after the parent's last child, whatever its type. */
@@ -193,7 +193,7 @@ export interface LocalWrite {
   path?: string;
   data?: unknown;
   channel: string;
-  /** Where to put the document (create). */
+  /** Where to put the document (create, move). */
   at?: PlaceOpts;
   /** The exact place (hydration, undo, and what `at` resolved to). */
   place?: Place;
@@ -235,6 +235,13 @@ export interface PeerCore {
    *  `MeshPeer` OutSub.touched). */
   noteTouched(rtype: string, id: string): void;
   indexUpsert(rtype: string, id: string, place: Place): void;
+  /** Before document (rtype, id) goes to `place`: when that changes its
+   *  parent here, what to call once it is there. */
+  beginMove(
+    rtype: string,
+    id: string,
+    place: Place
+  ): ((change: AppliedChange<any>) => void) | undefined;
   placeUnstored(rtype: string, id: string, place: Place): boolean;
   /** The type whose document already uses `id`, if it isn't `rtype`. */
   idClash(rtype: string, id: string): string | undefined;
@@ -413,6 +420,22 @@ export class Collection<T extends object> {
     });
   }
 
+  /** Put `id` somewhere else, with everything below it: under `to.parent`,
+   *  next to a sibling (whose parent it then gets), or, with neither, last
+   *  among its own siblings. A write like any other: the home of the
+   *  document's tree decides it, `validate` sees the new parent
+   *  (`ctx.parent`), and it can be undone. It stays in its home's tree
+   *  (`cross-home` otherwise). Fields written meanwhile are untouched. */
+  move(id: string, to: PlaceOpts, opts?: { undo?: boolean }): WriteHandle {
+    return this.peer.localWrite(this, {
+      op: 'move',
+      id,
+      at: { parent: to.parent, before: to.before, after: to.after },
+      channel: this.requireRetained('move'),
+      undo: opts?.undo,
+    });
+  }
+
   /** Remove `id` and everything under it in the cross-type containment tree
    *  (child docs and the documents hanging off them), children first, as one
    *  undo action. See {@link MeshPeer.removeTree}. */
@@ -576,6 +599,11 @@ export class Collection<T extends object> {
     }
     let change: AppliedChange<T> | null;
     let preChain: string[] | undefined;
+    let moved: ReturnType<PeerCore['beginMove']>;
+    if (place && op !== 'remove' && this.replica.has(id)) {
+      moved = this.peer.beginMove(this.rtype, id, place);
+      if (moved) preChain = this.ancestorChain(id);
+    }
     if (op === 'remove') {
       preChain = this.ancestorChain(id);
       // Whose it is, asked while its place is still known.
@@ -591,6 +619,8 @@ export class Collection<T extends object> {
       // The last guard: writers are told why before it gets here.
       if (this.peer.idClash(this.rtype, id) !== undefined) return null;
       change = this.replica.upsert(id, data as T, v, meta, place);
+    } else if (op === 'move') {
+      change = place ? this.replica.move(id, place, v, meta) : null;
     } else {
       change =
         path !== undefined && path !== ''
@@ -599,13 +629,14 @@ export class Collection<T extends object> {
     }
     if (!change) return null;
     // A field write leaves the document where it is.
-    if (op === 'upsert' && change.place)
+    if ((op === 'upsert' || op === 'move') && change.place)
       this.peer.indexUpsert(this.rtype, id, change.place);
     if (this.cfg.mountOf)
       this.peer.noteMount(this.rtype, id, this.replica.raw(id));
     this.peer.noteTouched(this.rtype, id);
     const applied = change;
     this.peer.notifyLater(() => this.notify(applied, preChain));
+    moved?.(applied);
     return change;
   }
 
@@ -690,7 +721,32 @@ export class Collection<T extends object> {
     );
   }
 
-  /** @internal Notify observers of a (possibly restored) change. */
+  /** @internal An ancestor of `id` moved: tell the observers of the subtrees
+   *  it left or entered with it (`above`: the ancestors it lost or gained). */
+  notifyCarried(
+    id: string,
+    above: ReadonlySet<string>,
+    by: AppliedChange<any>
+  ): void {
+    const obs = this.observers.filter(
+      (o) => typeof o.sel === 'object' && above.has(o.sel.subtree)
+    );
+    if (!obs.length) return;
+    const change: AppliedChange<T> = {
+      op: 'move',
+      id,
+      doc: this.out(this.replica.get(id)),
+      place: this.replica.placeOf(id),
+      v: by.v,
+      origin: by.origin,
+      channel: by.channel,
+      restored: by.restored,
+    };
+    for (const o of obs) o.cb(change);
+  }
+
+  /** @internal Notify observers of a (possibly restored) change. `preChain`:
+   *  `id` and its ancestors before the change, when it changed them. */
   notify(change: AppliedChange<T>, preChain?: string[]): void {
     if (this.asInstances && change.doc !== undefined)
       change = { ...change, doc: this.out(change.doc) };
@@ -700,9 +756,11 @@ export class Collection<T extends object> {
         if (o.sel === change.id) o.cb(change);
       } else {
         const root = o.sel.subtree;
-        const inSubtree = preChain
-          ? preChain.includes(root)
-          : change.id === root || this.peer.tree.isDescendant(change.id, root);
+        const inSubtree =
+          preChain?.includes(root) ||
+          (!(preChain && change.op === 'remove') &&
+            (change.id === root ||
+              this.peer.tree.isDescendant(change.id, root)));
         if (inSubtree) o.cb(change);
       }
     }
