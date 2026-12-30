@@ -24,7 +24,7 @@ import {
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
-import { home, homeParent } from './grantShapes.js';
+import { home, homeParent, placed } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -69,8 +69,8 @@ function star(opts: { now?: () => number; store?: BlobStore } = {}) {
     blobStore: opts.store,
   });
   const parent = homeParent('S');
-  const sCue = s.collection<Doc>('cue', { channels: ['control'], parent });
-  const sDoc = s.collection<Doc>('doc', { parent });
+  const sCue = placed<Doc>(s, 'cue', { channels: ['control'], parent });
+  const sDoc = placed<Doc>(s, 'doc', { parent });
   const gids: Record<string, string> = {};
   for (const rtype of ['cue', 'doc'])
     gids[rtype] = s.grants.grant({
@@ -91,11 +91,11 @@ function star(opts: { now?: () => number; store?: BlobStore } = {}) {
       transports: [lb.b],
     });
     cols[name] = {
-      cue: peer.collection<Doc>('cue', {
+      cue: placed<Doc>(peer, 'cue', {
         channels: ['control'],
         parent,
       }),
-      doc: peer.collection<Doc>('doc', { parent }),
+      doc: placed<Doc>(peer, 'doc', { parent }),
     };
     tabs[name] = peer;
     flushes.push(lb.flush);

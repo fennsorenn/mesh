@@ -20,18 +20,27 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Transports: WS server/client, tab↔tab WebRTC (redial backoff, `maxRedialMs`), `browserTransports` helper | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#direct-links-tabs) |
 | React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
 | Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
-| Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | planned | [plans/lazy-types.md](plans/lazy-types.md) |
+| Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#lazy-loading) |
+| Class-based models (`@model`, `@field`; optional instances) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#two-forms-a-record-or-a-class) |
+| Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
+| Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | WIP (built and reviewed on feature/mesh-0.4-tree, not merged) | [modules/mesh.md](modules/mesh.md#placement) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
-| Sibling direct links (same-server tabs), TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
+| TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
+
+Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, branch `feature/mesh-review-2`.
 
 ## How it fits together
 
 - Every participant runs a `MeshPeer` with an in-memory `Replica` per collection.
   Writes apply locally, fan out over links, and converge by per-path HLC LWW.
 - Every peer has a `home` document; every document hangs off a home, directly
-  or through its ancestors. The **home of a document's tree decides** its
+  or through its ancestors. The mesh keeps where each document sits (parent and
+  sibling order), with its own stamp; apps give it at `create` and `move` and
+  read it through `peer.tree`. The **home of a document's tree decides** its
   committed writes (ack / correct / reject); writes travel hop by hop toward it.
+  A refused write is taken back by its stamp, and its writer ends up with the
+  home's document.
   Every other replica is a **cache** of its subscriptions: a complete snapshot
   from the home replaces it, and what nothing covers is dropped.
 - Access is whitelist grants on (root, types, rights), checked per document at
@@ -49,7 +58,12 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 ## Key decisions
 
 - Durability is never in the package (hydrate + tap) — apps own storage.
-  Subtree deletes stay with the app (**decided**, user, 2026-12-24).
+- The parent is mesh-managed, not an app field; models list allowed parent types
+  as plain data, and a document that names no parent goes under the writing
+  peer's home (**decided**, user, 2026-12-30).
+- Removing a document removes its whole subtree on every peer, and undo restores
+  it from the home (**decided**, user, 2026-12-30; supersedes "subtree deletes
+  stay with the app", 2026-12-24).
 - The home of a document's tree decides it; there is no per-collection
   `authority` override (**decided**, user, 2026-12-23).
 - Grants are explicit (root, types, rights) whitelists, per document, with no
@@ -57,7 +71,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
   grant per tab (**decided**, user, 2026-12-23).
 - Peers upgrade together: a link is used only when protocol and models versions
   match (**decided**, user, 2026-12-23).
-- Lazy loading will be a per-type property at node/subtree granularity
+- Lazy loading is a per-type property at node/subtree granularity
   (**decided**, user, 2026-12-24; [plans/lazy-types.md](plans/lazy-types.md)).
 - The package carries its own core sync model (`sync.ts`, `containment.ts`,
   `fracIndex.ts`); vspark's legacy envelope bus was left behind.

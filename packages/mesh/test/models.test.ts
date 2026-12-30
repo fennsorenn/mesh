@@ -10,7 +10,7 @@ import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { ModelDecl } from '../src/collection.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent } from './grantShapes.js';
+import { home, homeParent, placed } from './grantShapes.js';
 
 interface Inst {
   id: string;
@@ -51,11 +51,11 @@ async function pair(opts?: {
     models: MODELS,
     ...(opts?.skewB ? { now: () => Date.now() + opts.skewB! } : {}),
   });
-  const ia = a.collection<Inst>('inst', {
+  const ia = placed<Inst>(a, 'inst', {
     parent: homeParent('A'),
     ...(opts?.localValidate ? { validate: opts.localValidate } : {}),
   });
-  const ib = b.collection<Inst>('inst', {
+  const ib = placed<Inst>(b, 'inst', {
     parent: homeParent('A'),
   });
   a.grants.grant({
@@ -131,10 +131,10 @@ describe('one validator, every write shape', () => {
       models: MODELS,
     });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
-    const ia = a.collection<Inst>('inst', {
+    const ia = placed<Inst>(a, 'inst', {
       parent: homeParent('A'),
     });
-    const ib = b.collection<Inst>('inst', {
+    const ib = placed<Inst>(b, 'inst', {
       parent: homeParent('A'),
     });
     a.grants.grant({
@@ -274,7 +274,7 @@ describe('clock handshake', () => {
       transports: [delayPongs(lb.a, 40)],
       models: MODELS,
     });
-    const ia = a.collection<Inst>('inst', {
+    const ia = placed<Inst>(a, 'inst', {
       parent: homeParent('A'),
     });
     a.grants.grant({
@@ -292,7 +292,7 @@ describe('clock handshake', () => {
       models: MODELS,
       now: () => Date.now() + SKEW,
     });
-    const ib = b.collection<Inst>('inst', {
+    const ib = placed<Inst>(b, 'inst', {
       parent: homeParent('A'),
     });
     try {
@@ -315,7 +315,7 @@ describe('clock handshake', () => {
       transports: [delayPongs(lb.a, 60_000)],
       models: MODELS,
     });
-    const ia = a.collection<Inst>('inst', {
+    const ia = placed<Inst>(a, 'inst', {
       parent: homeParent('A'),
     });
     a.grants.grant({
@@ -331,7 +331,7 @@ describe('clock handshake', () => {
       models: MODELS,
       clockHandshakeTimeoutMs: 100,
     });
-    const ib = b.collection<Inst>('inst', {
+    const ib = placed<Inst>(b, 'inst', {
       parent: homeParent('A'),
     });
     try {

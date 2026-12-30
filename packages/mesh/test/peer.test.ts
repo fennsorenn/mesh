@@ -9,7 +9,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent, RUCD } from './grantShapes.js';
+import { home, homeParent, RUCD, placed } from './grantShapes.js';
 
 interface Node {
   id: string;
@@ -68,11 +68,11 @@ function rig(opts?: {
   });
   const parent = (n: Node) =>
     n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
-  const na = a.collection<Node>('node', {
+  const na = placed<Node>(a, 'node', {
     parent,
     validate: opts?.validateA,
   });
-  const nb = b.collection<Node>('node', { parent });
+  const nb = placed<Node>(b, 'node', { parent });
 
   const db = new Map<string, Node>();
   na.onCommitted((c: AppliedChange<Node>) => {
@@ -320,8 +320,8 @@ describe('mesh peer pair', () => {
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
     const c = createMeshPeer({ identity: { peerId: 'C' }, transports: [lb.b] });
     // Both hang off A's home: C's write is A's to decide.
-    const na = a.collection<Node>('node', { parent: homeParent('A') });
-    const nc = c.collection<Node>('node', { parent: homeParent('A') });
+    const na = placed<Node>(a, 'node', { parent: homeParent('A') });
+    const nc = placed<Node>(c, 'node', { parent: homeParent('A') });
     na.create({ id: 'n1', name: 'secret' });
     let resolved = false;
     void c.subscribe(subAll()).then(() => (resolved = true));
@@ -359,8 +359,8 @@ describe('one-way place (read grant + subscribe, no write rights)', () => {
     const r = createMeshPeer({ identity: { peerId: 'R' }, transports: [lb.b] });
     const parent = (n: Node) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('O');
-    const no = o.collection<Node>('node', { parent });
-    const nr = r.collection<Node>('node', { parent });
+    const no = placed<Node>(o, 'node', { parent });
+    const nr = placed<Node>(r, 'node', { parent });
     no.create({ id: 'obj', name: 'avatar', parentId: null });
     no.create({ id: 'limb', name: 'arm', parentId: 'obj' });
     o.grants.grant({
@@ -394,21 +394,26 @@ describe('one-way place (read grant + subscribe, no write rights)', () => {
 });
 
 describe('pure-stream collections (preview-only, routed by containment)', () => {
-  it("frames keyed by another collection's ids ride subtree subscriptions", async () => {
+  it("frames under a node ride subtree subscriptions", async () => {
     const lb = createLoopbackPair('A', 'B');
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
     const parent = (n: Node) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
-    const na = a.collection<Node>('node', { parent });
-    b.collection<Node>('node', { parent });
+    const na = placed<Node>(a, 'node', { parent });
+    placed<Node>(b, 'node', { parent });
+    const STREAM = { channels: ['preview'], parents: ['node'] };
     interface Frame {
       id: string;
       kind: string;
       [k: string]: unknown;
     }
-    const sa = a.collection<Frame>('stream', { channels: ['preview'] });
-    const sb = b.collection<Frame>('stream', { channels: ['preview'] });
+    const sa = a.collection<Frame>('stream', STREAM);
+    const sb = b.collection<Frame>('stream', STREAM);
+    const under = (id: string) => ({
+      channel: 'preview',
+      parent: { rtype: 'node', id },
+    });
     const seen: Frame[] = [];
     sb.observe('**', (c) => {
       if (c.doc) seen.push(c.doc);
@@ -427,30 +432,21 @@ describe('pure-stream collections (preview-only, routed by containment)', () => 
       root: { rtype: 'node', id: 'root' },
     });
 
-    // Frame keyed by a scene-node id: containment (from the 'node' collection)
+    // A frame has its own id and names its node as parent: containment
     // routes it through the subtree subscription; nothing is retained.
-    sa.set(
-      'avatar',
-      '',
-      { id: 'avatar', kind: 'pose' },
-      { channel: 'preview' }
-    );
+    sa.create({ id: 'stream:avatar', kind: 'pose' }, under('avatar'));
     await lb.flush();
     expect(seen.map((f) => f.kind)).toEqual(['pose']);
     // Delivered to observers, not kept: with no retained channel there is no
     // document for an overlay to preview.
-    expect(sb.get('avatar')).toBeUndefined();
-    expect(sb.replica.raw('avatar')).toBeUndefined();
+    expect(sb.get('stream:avatar')).toBeUndefined();
+    expect(sb.replica.raw('stream:avatar')).toBeUndefined();
 
-    // A frame keyed OUTSIDE the granted subtree never crosses.
-    sa.set(
-      'elsewhere',
-      '',
-      { id: 'elsewhere', kind: 'x' },
-      { channel: 'preview' }
-    );
+    // A frame OUTSIDE the granted subtree never crosses.
+    na.create({ id: 'elsewhere', name: 'e', parentId: null });
+    sa.create({ id: 'stream:elsewhere', kind: 'x' }, under('elsewhere'));
     await lb.flush();
-    expect(sb.get('elsewhere')).toBeUndefined();
+    expect(seen).toHaveLength(1);
   });
 });
 
@@ -474,13 +470,13 @@ describe('relay carries the validated (localized) doc to subscribers', () => {
     }
     const parent = (d: Doc) =>
       d.parentId ? { rtype: 'node', id: d.parentId } : home('A');
-    const na = a.collection<Doc>('node', { parent });
+    const na = placed<Doc>(a, 'node', { parent });
     // B re-scopes every incoming doc's projectId to 'B-proj' (the collab localize).
-    const nb = b.collection<Doc>('node', {
+    const nb = placed<Doc>(b, 'node', {
       parent,
       validate: (data) => ({ ...(data as Doc), projectId: 'B-proj' }),
     });
-    const nt = t.collection<Doc>('node', { parent });
+    const nt = placed<Doc>(t, 'node', { parent });
 
     // A grants B (collab subtree), B grants T (its tab — full rights).
     a.grants.grant({
@@ -568,8 +564,8 @@ describe('tombstone scoping + epoch reset', () => {
     const lb = createLoopbackPair('A', 'B');
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
-    const na = a.collection<Node>('node', { parent });
-    const nb = b.collection<Node>('node', { parent });
+    const na = placed<Node>(a, 'node', { parent });
+    const nb = placed<Node>(b, 'node', { parent });
 
     // B independently holds scene X (e.g. a preserved copy of a dissolved
     // collaboration) with the SAME ids A once had and has since deleted.
@@ -601,8 +597,8 @@ describe('tombstone scoping + epoch reset', () => {
     const lb = createLoopbackPair('A', 'B');
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
-    const na = a.collection<Node>('node', { parent });
-    const nb = b.collection<Node>('node', { parent });
+    const na = placed<Node>(a, 'node', { parent });
+    const nb = placed<Node>(b, 'node', { parent });
 
     // Shared scene S on both sides; A deleted a child while B was offline.
     na.create({ id: 's-root', name: 'S', parentId: null });
@@ -627,7 +623,7 @@ describe('tombstone scoping + epoch reset', () => {
   it('clearTombstone voids a deletion so older-stamped state applies again', () => {
     const lb = createLoopbackPair('A', 'B');
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const na = a.collection<Node>('node', { parent });
+    const na = placed<Node>(a, 'node', { parent });
 
     na.put(
       { id: 'n1', name: 'v1', parentId: null },
@@ -667,9 +663,9 @@ describe('snapshot relay (subscribe-through topology)', () => {
 
     const parent = (n: Node) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('O');
-    const ns = s.collection<Node>('node', { parent });
-    const nt = t.collection<Node>('node', { parent });
-    const no = o.collection<Node>('node', { parent });
+    const ns = placed<Node>(s, 'node', { parent });
+    const nt = placed<Node>(t, 'node', { parent });
+    const no = placed<Node>(o, 'node', { parent });
 
     no.create({ id: 'obj', name: 'shared', parentId: null });
     // S lets its tabs do everything with what it holds: what O shares with
@@ -708,8 +704,8 @@ describe('subtree-scoped collab (grant on a root, not the rtype)', () => {
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
     const parent = (n: Node) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
-    const na = a.collection<Node>('node', { parent });
-    const nb = b.collection<Node>('node', { parent });
+    const na = placed<Node>(a, 'node', { parent });
+    const nb = placed<Node>(b, 'node', { parent });
     const db = new Map<string, Node>();
     na.onCommitted((c) => {
       if (c.op === 'remove') db.delete(c.id);

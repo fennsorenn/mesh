@@ -18,7 +18,17 @@
  * (the landing write supersedes the preview).
  */
 import { compareHLC, type HLC } from './sync.js';
-import { flattenToLeaves, getPath, pathAtOrAbove, setPath } from './paths.js';
+import {
+  deletePath,
+  flattenToLeaves,
+  getPath,
+  hasPath,
+  isPlainObject,
+  pathAtOrAbove,
+  setPath,
+  type FieldWrite,
+} from './paths.js';
+import type { Place } from './containment.js';
 import type { DocOp } from './wire.js';
 
 export interface ApplyMeta {
@@ -40,6 +50,10 @@ export interface AppliedChange<T> {
   /** composed (overlay-aware) doc after the change; undefined after remove. */
   doc?: T;
   v?: HLC;
+  /** Where the document sits after the change (its parent, order key and
+   *  their own stamp), on every change that leaves a committed document. A
+   *  durable peer stores it and gives it back to `put`. */
+  place?: Place;
   origin: string;
   channel: string;
   hydrate?: boolean;
@@ -70,10 +84,13 @@ export interface AppliedChange<T> {
   cached?: boolean;
 }
 
+/** A patch — or a move (`place`) — that came before its document. */
 interface ParkedPatch {
   path: string;
   value: unknown;
   v: HLC;
+  gone?: true;
+  place?: Place;
 }
 
 /** Captured pre-write LWW state of one doc (see {@link Replica.captureState}). */
@@ -81,7 +98,64 @@ export interface DocState<T> {
   doc: T | undefined;
   root: HLC | undefined;
   paths: Map<string, HLC>;
+  place: Place | undefined;
   tomb: { v: HLC; at: number } | undefined;
+}
+
+/** `s` without the write stamped `v`, which was made on top of `pre`: what
+ *  that write set (the document, single fields, its place, or its removal)
+ *  is as in `pre` again; what was written since stands. Null when nothing in
+ *  `s` is from that write. */
+export function withoutWrite<T extends object>(
+  s: DocState<T>,
+  pre: DocState<T>,
+  v: HLC
+): DocState<T> | null {
+  const from = (x: HLC | undefined): boolean => !!x && compareHLC(x, v) === 0;
+  if (s.doc === undefined) return from(s.tomb?.v) ? pre : null;
+  const whole = from(s.root);
+  if (whole && pre.doc === undefined) return pre;
+  let hit = false;
+  const next: DocState<T> = { ...s, paths: new Map(s.paths) };
+  if (whole) {
+    hit = true;
+    next.doc = pre.doc;
+    next.root = pre.root;
+    next.paths = new Map(pre.paths);
+  }
+  const put = (doc: T, src: T, path: string): T => {
+    if (hasPath(src, path)) return setPath(doc, path, getPath(src, path));
+    // With the objects that were made only to hold it.
+    let out = deletePath(doc, path);
+    for (let i = path.lastIndexOf('.'); i > 0; i = path.lastIndexOf('.', i - 1)) {
+      const up = path.slice(0, i);
+      const held = getPath(out, up);
+      if (hasPath(src, up) || !isPlainObject(held)) break;
+      if (Object.keys(held).length) break;
+      out = deletePath(out, up);
+    }
+    return out;
+  };
+  if (!whole && pre.doc !== undefined)
+    for (const [path, pv] of s.paths) {
+      if (!from(pv)) continue;
+      hit = true;
+      next.doc = put(next.doc!, pre.doc, path);
+      next.paths.delete(path);
+      for (const [p, v0] of pre.paths)
+        if (pathAtOrAbove(path, p)) next.paths.set(p, v0);
+    }
+  if (hit)
+    for (const [path, pv] of s.paths)
+      if (compareHLC(pv, v) > 0) {
+        next.doc = put(next.doc!, s.doc, path);
+        next.paths.set(path, pv);
+      }
+  if (from(s.place?.v) && pre.place) {
+    hit = true;
+    next.place = pre.place;
+  }
+  return hit ? next : null;
 }
 
 const MAX_PARKED_PER_ID = 256;
@@ -90,6 +164,8 @@ export class Replica<T extends object> {
   private readonly docs = new Map<string, T>();
   private readonly rootStamps = new Map<string, HLC>();
   private readonly pathStamps = new Map<string, Map<string, HLC>>();
+  /** id → where the document sits, under its own stamp (see `Place`). */
+  private readonly places = new Map<string, Place>();
   private readonly tombs = new Map<string, { v: HLC; at: number }>();
   /** id → path → value. Channel identity is routing-only; overlays merge. */
   private readonly overlays = new Map<string, Map<string, unknown>>();
@@ -154,6 +230,11 @@ export class Replica<T extends object> {
     return best;
   }
 
+  /** Where `id` sits, as its writer placed it. */
+  placeOf(id: string): Place | undefined {
+    return this.places.get(id);
+  }
+
   /** Every per-path stamp on `id` (fields written after the root). */
   pathStampsOf(id: string): Record<string, HLC> | undefined {
     const m = this.pathStamps.get(id);
@@ -168,11 +249,21 @@ export class Replica<T extends object> {
 
   // --- retained writes ---------------------------------------------------------
 
-  upsert(id: string, doc: T, v: HLC, meta: ApplyMeta): AppliedChange<T> | null {
+  /** `place` (stamped `v` unless it says otherwise) counts only if newer
+   *  than where the document sits: replacing a document doesn't move it. */
+  upsert(
+    id: string,
+    doc: T,
+    v: HLC,
+    meta: ApplyMeta,
+    place?: Place
+  ): AppliedChange<T> | null {
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
     const root = this.rootStamps.get(id);
-    if (root && compareHLC(v, root) <= 0) return null;
+    // An older document may still say where it was put since.
+    if (root && compareHLC(v, root) <= 0)
+      return place ? this.move(id, place, place.v ?? v, meta) : null;
 
     // Preserve concurrent field edits newer than this doc replace.
     const old = this.docs.get(id);
@@ -180,7 +271,10 @@ export class Replica<T extends object> {
     let next = doc;
     if (old && stamps) {
       for (const [p, pv] of [...stamps]) {
-        if (compareHLC(pv, v) > 0) next = setPath(next, p, getPath(old, p));
+        if (compareHLC(pv, v) > 0)
+          next = hasPath(old, p)
+            ? setPath(next, p, getPath(old, p))
+            : deletePath(next, p);
         else stamps.delete(p);
       }
       if (stamps.size === 0) this.pathStamps.delete(id);
@@ -191,8 +285,16 @@ export class Replica<T extends object> {
     this.rootStamps.set(id, v);
     this.tombs.delete(id);
     this.overlays.delete(id);
+    if (place) this.applyPlace(id, place, v);
     this.replayParked(id);
-    return { op: 'upsert', id, doc: this.get(id), v, ...metaFields(meta) };
+    return {
+      op: 'upsert',
+      id,
+      doc: this.get(id),
+      v,
+      place: this.places.get(id),
+      ...metaFields(meta),
+    };
   }
 
   /** Single-path patch. Parks (returns null) if the doc isn't here yet. */
@@ -211,28 +313,54 @@ export class Replica<T extends object> {
     }
     if (!this.applyLeaf(id, path, value, v)) return null;
     this.clearOverlaysBelow(id, path);
-    return { op: 'patch', id, path, doc: this.get(id), v, ...metaFields(meta) };
+    return {
+      op: 'patch',
+      id,
+      path,
+      doc: this.get(id),
+      v,
+      place: this.places.get(id),
+      ...metaFields(meta),
+    };
   }
 
   /** Merge-patch: flatten `partial` to leaves, apply each under one stamp.
-   *  Null when nothing won LWW (or the doc isn't here — leaves are parked). */
+   *  See `fields`. */
   mergePatch(
     id: string,
     partial: unknown,
     v: HLC,
     meta: ApplyMeta
   ): AppliedChange<T> | null {
+    const leaves = flattenToLeaves(partial);
+    return this.fields(
+      id,
+      leaves.map(([path, value]) => ({ path, value })),
+      v,
+      meta
+    );
+  }
+
+  /** Write (or remove) several paths under one stamp. A removed key keeps
+   *  its stamp, so an older write doesn't bring it back.
+   *  Null when nothing won LWW (or the doc isn't here — leaves are parked). */
+  fields(
+    id: string,
+    writes: readonly FieldWrite[],
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
-    const leaves = flattenToLeaves(partial);
     if (!this.docs.has(id)) {
-      for (const [p, val] of leaves) this.park(id, { path: p, value: val, v });
+      for (const { path, value, gone } of writes)
+        this.park(id, { path, value, gone, v });
       return null;
     }
     let applied = false;
-    for (const [p, val] of leaves) {
-      if (this.applyLeaf(id, p, val, v)) {
-        this.clearOverlaysBelow(id, p);
+    for (const { path, value, gone } of writes) {
+      if (this.applyLeaf(id, path, value, v, gone)) {
+        this.clearOverlaysBelow(id, path);
         applied = true;
       }
     }
@@ -243,6 +371,32 @@ export class Replica<T extends object> {
       path: '',
       doc: this.get(id),
       v,
+      place: this.places.get(id),
+      ...metaFields(meta),
+    };
+  }
+
+  /** Put the document somewhere else. Null when it sits where it does by a
+   *  newer write (or isn't here yet: the move is parked). */
+  move(
+    id: string,
+    place: Place,
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    const tomb = this.tombs.get(id);
+    if (tomb && compareHLC(v, tomb.v) <= 0) return null;
+    if (!this.docs.has(id)) {
+      this.park(id, { path: '', value: undefined, v, place });
+      return null;
+    }
+    if (!this.applyPlace(id, place, v)) return null;
+    return {
+      op: 'move',
+      id,
+      doc: this.get(id),
+      v,
+      place: this.places.get(id),
       ...metaFields(meta),
     };
   }
@@ -252,14 +406,62 @@ export class Replica<T extends object> {
     if (root && compareHLC(v, root) <= 0) return null;
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
+    // Newer writes of single fields, or of the place, don't keep the
+    // document, but count if it is created again: wherever the create came
+    // before them, they apply.
+    const doc = this.docs.get(id);
+    const place = this.places.get(id);
+    const later = [
+      ...(this.parked.get(id) ?? []),
+      ...[...(this.pathStamps.get(id) ?? [])].map(
+        ([path, pv]): ParkedPatch =>
+          hasPath(doc, path)
+            ? { path, value: getPath(doc, path), v: pv }
+            : { path, value: undefined, gone: true, v: pv }
+      ),
+      ...(place?.v ? [{ path: '', value: undefined, v: place.v, place }] : []),
+    ].filter((p) => compareHLC(p.v, v) > 0);
     this.docs.delete(id);
     this.composed.delete(id);
     this.rootStamps.delete(id);
     this.pathStamps.delete(id);
+    this.places.delete(id);
     this.overlays.delete(id);
     this.parked.delete(id);
+    for (const p of later) this.park(id, p);
     this.tombs.set(id, { v, at: Date.now() });
     return { op: 'remove', id, v, ...metaFields(meta) };
+  }
+
+  /** Apply one write of whatever kind. */
+  apply(
+    op: DocOp,
+    id: string,
+    w: { path?: string; data: unknown; place?: Place },
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    if (op === 'upsert') return this.upsert(id, w.data as T, v, meta, w.place);
+    if (op === 'move') return w.place ? this.move(id, w.place, v, meta) : null;
+    if (op === 'remove') return this.remove(id, v, meta);
+    if (op === 'fields')
+      return this.fields(id, w.data as FieldWrite[], v, meta);
+    return w.path
+      ? this.patch(id, w.path, w.data, v, meta)
+      : this.mergePatch(id, w.data, v, meta);
+  }
+
+  /** Forget the write stamped `v` where it waits for `id` to be created
+   *  again (see `remove`): it was refused. */
+  unpark(id: string, v: HLC): void {
+    const left = this.parked.get(id)?.filter((p) => compareHLC(p.v, v) !== 0);
+    if (left?.length) this.parked.set(id, left);
+    else this.parked.delete(id);
+  }
+
+  /** Forget the writes that wait for document `id`. */
+  unparkAll(id: string): void {
+    this.parked.delete(id);
   }
 
   /** Forget `id` entirely — document, stamps, overlays, parked patches and
@@ -273,6 +475,7 @@ export class Replica<T extends object> {
     this.composed.delete(id);
     this.rootStamps.delete(id);
     this.pathStamps.delete(id);
+    this.places.delete(id);
     this.overlays.delete(id);
     this.parked.delete(id);
     this.tombs.delete(id);
@@ -299,6 +502,8 @@ export class Replica<T extends object> {
   forgetStamps(id: string): void {
     this.rootStamps.delete(id);
     this.pathStamps.delete(id);
+    const at = this.places.get(id);
+    if (at) this.places.set(id, { parent: at.parent, order: at.order });
   }
 
   // --- ephemeral writes --------------------------------------------------------
@@ -339,16 +544,19 @@ export class Replica<T extends object> {
       doc: this.docs.get(id),
       root: this.rootStamps.get(id),
       paths: new Map(this.pathStamps.get(id) ?? []),
+      place: this.places.get(id),
       tomb: tomb ? { ...tomb } : undefined,
     };
   }
 
-  /** The newest stamp anywhere on the doc (root, paths, tombstone) — the
+  /** The newest stamp anywhere on the doc (root, paths, place, tombstone) — the
    *  recency gate: revert only if our write is still the last one. */
   newestStamp(id: string): HLC | undefined {
     let best = this.rootStamps.get(id);
     for (const s of this.pathStamps.get(id)?.values() ?? [])
       if (!best || compareHLC(s, best) > 0) best = s;
+    const at = this.places.get(id)?.v;
+    if (at && (!best || compareHLC(at, best) > 0)) best = at;
     const tomb = this.tombs.get(id);
     if (tomb && (!best || compareHLC(tomb.v, best) > 0)) best = tomb.v;
     return best;
@@ -369,6 +577,8 @@ export class Replica<T extends object> {
       if (s.paths.size) this.pathStamps.set(id, new Map(s.paths));
       else this.pathStamps.delete(id);
     }
+    if (s.doc !== undefined && s.place) this.places.set(id, s.place);
+    else this.places.delete(id);
     if (s.tomb) this.tombs.set(id, { ...s.tomb });
     else this.tombs.delete(id);
     return s.doc === undefined
@@ -378,12 +588,11 @@ export class Replica<T extends object> {
           id,
           doc: this.get(id),
           v: s.root,
+          place: s.place,
           ...metaFields(meta),
           restored: true,
         };
   }
-
-  // --- snapshots / tombstones ----------------------------------------------------
 
   /** Was `id` removed (and not re-created since)? */
   isTombstoned(id: string): boolean {
@@ -414,17 +623,40 @@ export class Replica<T extends object> {
 
   // --- internals -------------------------------------------------------------------
 
-  private applyLeaf(id: string, path: string, value: unknown, v: HLC): boolean {
+  /** Take `place` if it is newer than where `id` sits (`v`: its stamp when
+   *  it carries none). */
+  private applyPlace(id: string, place: Place, v: HLC): boolean {
+    const at = place.v ?? v;
+    const cur = this.places.get(id)?.v;
+    if (cur && compareHLC(at, cur) <= 0) return false;
+    this.places.set(id, { parent: place.parent, order: place.order, v: at });
+    return true;
+  }
+
+  private applyLeaf(
+    id: string,
+    path: string,
+    value: unknown,
+    v: HLC,
+    gone?: boolean
+  ): boolean {
     const eff = this.effectiveStamp(id, path);
     if (eff && compareHLC(v, eff) <= 0) return false;
-    this.docs.set(id, setPath(this.docs.get(id) as T, path, value));
+    const doc = this.docs.get(id) as T;
+    let next = gone ? deletePath(doc, path) : setPath(doc, path, value);
     this.composed.delete(id);
     let stamps = this.pathStamps.get(id);
     if (!stamps) this.pathStamps.set(id, (stamps = new Map()));
-    // This write covers descendants with older stamps.
-    for (const [p, pv] of [...stamps])
-      if (p !== path && pathAtOrAbove(path, p) && compareHLC(pv, v) <= 0)
-        stamps.delete(p);
+    // This write covers descendants with older stamps; newer ones stand.
+    for (const [p, pv] of [...stamps]) {
+      if (p === path || !pathAtOrAbove(path, p)) continue;
+      if (compareHLC(pv, v) <= 0) stamps.delete(p);
+      else
+        next = hasPath(doc, p)
+          ? setPath(next, p, getPath(doc, p))
+          : deletePath(next, p);
+    }
+    this.docs.set(id, next);
     if (path === '') {
       this.rootStamps.set(id, v);
       stamps.clear();
@@ -454,7 +686,8 @@ export class Replica<T extends object> {
     this.parked.delete(id);
     for (const p of list) {
       if (!this.docs.has(id)) break;
-      this.applyLeaf(id, p.path, p.value, p.v);
+      if (p.place) this.applyPlace(id, p.place, p.v);
+      else this.applyLeaf(id, p.path, p.value, p.v, p.gone);
     }
   }
 }

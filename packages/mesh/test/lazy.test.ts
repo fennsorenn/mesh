@@ -30,11 +30,11 @@ function database(): Map<string, Row> {
   const row = (rtype: string, doc: Row["doc"], parent: string | null) =>
     db.set(doc.id, { rtype, doc, parent });
   row("project", { id: "p1", name: "P" }, null);
-  row("scene", { id: "s1", projectId: "p1", name: "One" }, "p1");
-  row("note", { id: "n1", sceneId: "s1", text: "a" }, "s1");
-  row("note", { id: "n2", sceneId: "s1", text: "b" }, "s1");
-  row("scene", { id: "s2", projectId: "p1", name: "Two" }, "p1");
-  row("note", { id: "n3", sceneId: "s2", text: "c" }, "s2");
+  row("scene", { id: "s1", name: "One" }, "p1");
+  row("note", { id: "n1", text: "a" }, "s1");
+  row("note", { id: "n2", text: "b" }, "s1");
+  row("scene", { id: "s2", name: "Two" }, "p1");
+  row("note", { id: "n3", text: "c" }, "s2");
   return db;
 }
 
@@ -44,7 +44,10 @@ function dbLoader(db: Map<string, Row>, peerRef: { peer?: MeshPeer }) {
   const children = (id: string) =>
     [...db.values()].filter((r) => r.parent === id);
   const put = (r: Row) =>
-    peerRef.peer!.collection(r.rtype).put(r.doc as never, { v: V });
+    peerRef.peer!.collection(r.rtype).put(r.doc as never, {
+      v: V,
+      place: placeOf(r),
+    });
   const path = (id: string): Row[] => {
     const out: Row[] = [];
     for (let r = db.get(id); r; r = r.parent ? db.get(r.parent) : undefined)
@@ -88,22 +91,19 @@ function dbLoader(db: Map<string, Row>, peerRef: { peer?: MeshPeer }) {
   return { loader, calls };
 }
 
-const projectParent = () => home("S");
 const MODELS: Record<string, ModelDecl<any>> = {
-  project: { parent: projectParent },
-  scene: {
-    lazy: true,
-    parentType: "project",
-    parent: (d: { projectId: string }) => ({
-      rtype: "project",
-      id: d.projectId,
-    }),
-  },
-  note: {
-    parentType: "scene",
-    parent: (d: { sceneId: string }) => ({ rtype: "scene", id: d.sceneId }),
-  },
+  project: {},
+  scene: { lazy: true, parents: ["project"] },
+  note: { parents: ["scene"] },
 };
+
+/** Where a stored row sits. */
+const placeOf = (r: Row) => ({
+  parent: r.parent
+    ? { rtype: r.rtype === "note" ? "scene" : "project", id: r.parent }
+    : home("S"),
+  order: "",
+});
 
 /** Records what a transport delivers. */
 function recorded(t: MeshTransport, seen: MeshMessage[]): MeshTransport {
@@ -154,7 +154,7 @@ function rig(
       if (c.op === "remove") db.delete(c.id);
       else if (c.doc) {
         const doc = c.doc as Row["doc"];
-        const p = models[rtype]!.parent?.(doc);
+        const p = c.place?.parent;
         db.set(c.id, {
           rtype,
           doc: { ...doc },
@@ -242,11 +242,14 @@ describe("writes wait for what they need", () => {
     // has only the project in memory.
     const { s, t, db, calls, settle } = rig();
     for (const id of ["p1", "s1"])
-      t.collection(db.get(id)!.rtype).put(db.get(id)!.doc as never, { v: V });
+      t.collection(db.get(id)!.rtype).put(db.get(id)!.doc as never, {
+        v: V,
+        place: placeOf(db.get(id)!),
+      });
     await settle(); // linked
     const h = t
       .collection("note")
-      .create({ id: "n9", sceneId: "s1", text: "new" });
+      .create({ id: "n9", text: "new" }, { parent: { rtype: "scene", id: "s1" } });
     expect(await h.ack).toMatchObject({ status: "acked" });
     await settle();
     expect(calls.map((c) => c.id)).toContain("s1");

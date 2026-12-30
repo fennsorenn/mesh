@@ -17,7 +17,7 @@ import {
   GrantStore,
   grantOverlapsSubscription,
 } from '../src/grants.js';
-import { home, RUCD } from './grantShapes.js';
+import { home, RUCD, placed } from './grantShapes.js';
 
 /** Tree: home A ⊃ root ⊃ kid; other sits elsewhere. */
 const parents: Record<string, string> = { root: 'A', kid: 'root' };
@@ -205,8 +205,8 @@ function pair() {
   });
   const parent = (n: Node) =>
     n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
-  const na = a.collection<Node>('node', { parent });
-  const nb = b.collection<Node>('node', { parent });
+  const na = placed<Node>(a, 'node', { parent });
+  const nb = placed<Node>(b, 'node', { parent });
   na.create({ id: 'root', label: 'Root', secret: 'r' });
   na.create({ id: 'kid', parentId: 'root', label: 'Kid', secret: 'k' });
   na.create({ id: 'other', label: 'Other', secret: 'pw' });
@@ -257,24 +257,6 @@ describe('peer: the root rule', () => {
     await b.subscribe(subNodes);
     expect((await nb.set('kid', 'label', 'K2').ack).status).toBe('rejected');
     expect(na.get('kid')?.label).toBe('Kid');
-  });
-
-  it('a document sharing the root id is readable and updatable, not deletable', async () => {
-    // Like node_stream: a document of another type keyed by its node's id,
-    // with no parent of its own; the index entry is the node's.
-    const { a, b, flush } = pair();
-    // No parent of its own: the walk starts at the node's index entry, so
-    // the mark is decided by the node's home, A.
-    const ma = a.collection<Node>('mark', {});
-    const mb = b.collection<Node>('mark', {});
-    ma.create({ id: 'root', label: 'm' });
-    a.grants.grant(atRoot(RUCD, ['node', 'mark']));
-    await b.subscribe({ types: ['node', 'mark'] });
-    expect(mb.get('root')?.label).toBe('m');
-    expect((await mb.set('root', 'label', 'm2').ack).status).toBe('acked');
-    expect((await mb.remove('root').ack).status).toBe('rejected');
-    await flush();
-    expect(ma.get('root')?.label).toBe('m2');
   });
 });
 
@@ -357,12 +339,12 @@ describe('peer: grant changes on a live subscription', () => {
     a.grants.grant(atRoot(RUCD));
     await b.subscribe(subNodes);
     const started = Date.now();
-    const outcome = await nb.update('kid', { parentId: null }).ack;
+    const outcome = await nb.move('kid', { parent: home('A') }).ack;
     expect(outcome.status).toBe('rejected');
     expect(Date.now() - started).toBeLessThan(50); // not the 60 ms timeout
     await flush();
-    expect(na.get('kid')?.parentId).toBe('root');
-    expect(nb.get('kid')?.parentId).toBe('root');
+    expect(a.tree.parentOf('kid')?.id).toBe('root');
+    expect(b.tree.parentOf('kid')?.id).toBe('root');
   });
 });
 
@@ -432,8 +414,8 @@ describe('peer: delegateGrants', () => {
         },
       ],
     });
-    s.collection('node', { parent: () => home('S') });
-    y.collection('node', { parent: () => home('S') });
+    placed(s, 'node', { parent: () => home('S') });
+    placed(y, 'node', { parent: () => home('S') });
     s.grants.grant({ grantee: 'S#x', root: home('S'), types: ['node'], rights: { read: true } });
     s.grants.grant({ grantee: 'S#y', root: home('S'), types: ['node'], rights: { read: true } });
     for (let i = 0; i < 4; i++) {
@@ -516,8 +498,8 @@ describe('peer: tombstone scoping', () => {
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
     type N = { id: string; parentId?: string | null };
-    const na = a.collection<N>('node', { parent });
-    b.collection<N>('node', { parent });
+    const na = placed<N>(a, 'node', { parent });
+    placed<N>(b, 'node', { parent });
     na.create({ id: 'mine', parentId: null });
     na.create({ id: 'mine-child', parentId: 'mine' });
     na.create({ id: 'theirs', parentId: null });
@@ -559,8 +541,8 @@ describe('peer: tombstone scoping', () => {
     type N = { id: string; parentId?: string | null };
     const atH = (n: N) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('H');
-    const na = a.collection<N>('node', { parent: atH });
-    b.collection<N>('node', { parent: atH });
+    const na = placed<N>(a, 'node', { parent: atH });
+    placed<N>(b, 'node', { parent: atH });
     const v = (t: number) => ({ t, c: 0, n: 'H' });
     na.put({ id: 'mine', parentId: null }, { v: v(1) });
     na.put({ id: 'theirs', parentId: null }, { v: v(1) });
@@ -592,8 +574,8 @@ describe('peer: tombstone scoping', () => {
     const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
     const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
     type N = { id: string; parentId?: string | null };
-    const na = a.collection<N>('node', { parent });
-    const nb = b.collection<N>('node', { parent });
+    const na = placed<N>(a, 'node', { parent });
+    const nb = placed<N>(b, 'node', { parent });
     na.create({ id: 'root', parentId: null });
     nb.put({ id: 'orphan', parentId: 'root' }, { v: { t: 1, c: 0, n: 'A' } });
     na.putTombstone('orphan', { t: 99, c: 0, n: 'A' }); // no ancestry
@@ -636,8 +618,8 @@ describe("peer: a participant's home sits under its server's home", () => {
     );
     type P = { id: string; tab: string };
     const parent = (d: P) => home(d.tab);
-    s.collection<P>('presence', { parent });
-    const cols = tabs.map((t) => t.collection<P>('presence', { parent }));
+    placed<P>(s, 'presence', { parent });
+    const cols = tabs.map((t) => placed<P>(t, 'presence', { parent }));
     s.grants.grant({
       grantee: 'S',
       root: home('S'),

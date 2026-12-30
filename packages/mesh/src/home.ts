@@ -3,9 +3,9 @@
  * root of its tree. Its id is the peer's address (`MeshPeer.id`), so the
  * "peer id" of a home is its document id.
  *
- * An application hangs its own root-level types off a home by declaring
- * `parent: (d) => ({ rtype: HOME_RTYPE, id: … })`, and may add child types of
- * its own the same way.
+ * An application's root-level documents sit under a home: it is where a
+ * document goes that names no parent, and what a type may sit under unless
+ * its `parents` say otherwise.
  *
  * The home decides: a committed write to a document is decided by the home
  * its tree ends at (`MeshPeer.homeOf` / `deciderFor`), whether this peer holds
@@ -45,8 +45,8 @@ export interface HomeDoc {
  *  and stamped, not acked, never persisted. */
 export const HOME_MODEL: ModelDecl<HomeDoc> = {
   channels: ['runtime'],
-  // A home is a tree root.
-  parent: () => null,
+  // A home is a tree root: the one type with no parent.
+  parents: [],
   // Only a peer writes its own home.
   validate: (doc, { origin }) => {
     const d = doc as HomeDoc;

@@ -15,26 +15,20 @@ import {
   isModelClass,
   model,
   modelOf,
-  parent,
   type ModelClass,
   type ModelFields,
 } from '../src/model.js';
-import { atHome, home, RUCD } from './grantShapes.js';
+import { atHome, RUCD } from './grantShapes.js';
 
 @model('project')
 class Project {
   @field('uuid') id!: string;
   @field('string') name!: string;
-
-  static parent() {
-    return home('S');
-  }
 }
 
-@model('scene', { channels: ['committed', 'preview'] })
+@model('scene', { channels: ['committed', 'preview'], parents: ['project'] })
 class Scene {
   @field('uuid') id!: string;
-  @parent('project') @field('uuid') projectId!: string;
   @field('string') name!: string;
   @clockField() startEpoch?: number;
   @field('json') settings?: { fps: number };
@@ -55,13 +49,13 @@ class Scene {
 }
 
 type SceneData = ModelFields<Scene>;
+const P1 = { rtype: 'project', id: 'p1' };
 
 /** The record form of the same two types. */
 const RECORD_MODELS: Record<string, ModelDecl<any>> = {
-  project: { parent: () => home('S') },
+  project: {},
   scene: {
-    parent: (d: { projectId?: string }) =>
-      d.projectId ? { rtype: 'project', id: d.projectId } : null,
+    parents: ['project'],
     validate: (doc: any) => Scene.validate(doc, undefined as never),
     clockFields: ['startEpoch'],
     channels: ['committed', 'preview'],
@@ -91,20 +85,15 @@ describe('compiling a class', () => {
     expect(rtype).toBe('scene');
     expect(decl.clockFields).toEqual(['startEpoch']);
     expect(decl.channels).toEqual(['committed', 'preview']);
-    expect(decl.parent!({ projectId: 'p1' } as Scene)).toEqual({
-      rtype: 'project',
-      id: 'p1',
-    });
-    expect(decl.parent!({ projectId: '' } as Scene)).toBeNull();
+    expect(decl.parents).toEqual(['project']);
     expect(decl.fields).toEqual([
       { name: 'id', kind: 'uuid' },
-      { name: 'projectId', kind: 'uuid', parent: 'project' },
       { name: 'name', kind: 'string' },
       { name: 'startEpoch', kind: 'timestamp', clock: true },
       { name: 'settings', kind: 'json' },
     ]);
     expect(decl.ctor).toBe(Scene);
-    expect(modelOf(Project).decl.parent!({} as Project)).toEqual(home('S'));
+    expect(modelOf(Project).decl.parents).toBeUndefined(); // under a home
   });
 
   it('a subclass adds statics and fields without changing its base', () => {
@@ -127,20 +116,6 @@ describe('compiling a class', () => {
   it('refuses what it cannot compile', () => {
     class Plain {}
     expect(() => modelOf(Plain as ModelClass)).toThrow(/not decorated/);
-    @model('twoParents')
-    class TwoParents {
-      @parent('a') a!: string;
-      @parent('b') b!: string;
-    }
-    expect(() => modelOf(TwoParents)).toThrow(/more than one @parent/);
-    @model('both')
-    class Both {
-      @parent('a') a!: string;
-      static parent() {
-        return null;
-      }
-    }
-    expect(() => modelOf(Both)).toThrow(/both a @parent field/);
     expect(() =>
       createMeshPeer({ identity: { peerId: 'X' }, models: [Scene, Scene] })
     ).toThrow(/declared twice/);
@@ -159,7 +134,7 @@ describe.each([
     const sp = s.collection<Project>('project');
     const ss = s.collection<SceneData>('scene');
     sp.create({ id: 'p1', name: 'P' });
-    ss.create({ id: 's1', projectId: 'p1', name: 'One' });
+    ss.create({ id: 's1', name: 'One' }, { parent: P1 });
     t.collection<Project>('project');
     const ts = t.collection<SceneData>('scene');
     await t.subscribe({ types: ['project', 'scene'] });
@@ -183,7 +158,7 @@ describe('model lists per peer', () => {
     const b = createMeshPeer({ identity: { peerId: 'B' }, models: [] });
     const refused = await a
       .collection(Scene)
-      .create({ id: 'x', projectId: '', name: '' }).ack;
+      .create({ id: 'x', name: '' }, { parent: P1 }).ack;
     expect(refused.status).toBe('rejected');
     expect(a.collection(Scene).get('x')).toBeUndefined();
     // B declares nothing: its 'scene' has no check.
@@ -210,7 +185,7 @@ describe('instances', () => {
   async function seeded(instances: boolean) {
     const r = pair([Project, Scene], [Project, Scene], instances);
     r.s.collection(Project).create({ id: 'p1', name: 'P' });
-    r.s.collection(Scene).create({ id: 's1', projectId: 'p1', name: 'One' });
+    r.s.collection(Scene).create({ id: 's1', name: 'One' }, { parent: P1 });
     r.t.collection(Project);
     const ts = r.t.collection(Scene);
     await r.t.subscribe({ types: ['project', 'scene'] });
@@ -256,15 +231,14 @@ describe('instances', () => {
     const { ts, ss, flush } = await seeded(true);
     const fresh = Object.assign(new Scene(), {
       id: 's2',
-      projectId: 'p1',
       name: 'Two',
       extra: 'not a field',
     });
-    expect((await ts.create(fresh).ack).status).toBe('acked');
+    expect((await ts.create(fresh, { parent: P1 }).ack).status).toBe('acked');
     await flush();
     const stored = ss.get('s2')!;
     expect(Object.getPrototypeOf(stored)).toBe(Object.prototype);
-    expect(stored).toEqual({ id: 's2', projectId: 'p1', name: 'Two' });
+    expect(stored).toEqual({ id: 's2', name: 'Two' });
   });
 
   it('a plain peer and an instance peer hold the same document', async () => {
@@ -280,7 +254,7 @@ describe('instances', () => {
     }
     const r = pair([Project, Scene], [Project, LiveScene]);
     r.s.collection(Project).create({ id: 'p1', name: 'P' });
-    r.s.collection(Scene).create({ id: 's1', projectId: 'p1', name: 'One' });
+    r.s.collection(Scene).create({ id: 's1', name: 'One' }, { parent: P1 });
     r.t.collection(Project);
     const ts = r.t.collection(LiveScene);
     await r.t.subscribe({ types: ['project', 'scene'] });

@@ -25,7 +25,6 @@ interface Vp {
 const MODELS: Record<string, ModelDecl<any>> = {
   vp: {
     channels: ['runtime'],
-    parent: (d: Vp) => home(d.id.slice(3)),
   },
 };
 const T = 'S#t';
@@ -211,7 +210,7 @@ describe('presence on the home document', () => {
     // say it is gone: the document's own home's snapshot decides.
     const models: Record<string, ModelDecl<any>> = {
       ...MODELS,
-      vq: { channels: ['runtime'], parent: (d: Vp) => home(d.id.slice(3)) },
+      vq: { channels: ['runtime'] },
     };
     const lb = createLoopbackPair('S', T);
     let beforeSub: (() => void) | null = null;

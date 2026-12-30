@@ -123,7 +123,7 @@ class FakePC {
 const ALL = { read: true, update: true, create: true, delete: true };
 /** Every document hangs off S1's home; a grant covers all of it. */
 const S1_HOME = { rtype: 'home', id: 'S1' };
-const parent = () => S1_HOME;
+const under = { parent: S1_HOME };
 const grant = (grantee: string) => ({
   grantee,
   root: S1_HOME,
@@ -164,10 +164,10 @@ function world() {
     identity: { peerId: 'S2#b' },
     transports: [s2b.b, rtc()],
   });
-  const s1Docs = s1.collection<{ id: string; x: number }>('doc', { parent });
-  s2.collection('doc', { parent });
-  a.collection('doc', { parent });
-  const bDocs = b.collection<{ id: string; x: number }>('doc', { parent });
+  const s1Docs = s1.collection<{ id: string; x: number }>('doc');
+  s2.collection('doc');
+  a.collection('doc');
+  const bDocs = b.collection<{ id: string; x: number }>('doc');
   s1.grants.grant(grant('S1'));
   s2.grants.grant(grant('S2'));
   const share = s1.grants.grant(grant('S2'));
@@ -183,7 +183,7 @@ function world() {
 describe('WebRtcTransport', () => {
   it('tabs of servers that share link directly and serve each other', async () => {
     const t = world();
-    t.s1Docs.create({ id: 'd1', x: 1 });
+    t.s1Docs.create({ id: 'd1', x: 1 }, under);
     await t.settle();
     await t.s2.subscribe(sub);
     await t.a.subscribe(sub);

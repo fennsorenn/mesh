@@ -3,13 +3,27 @@
  * carry them opaquely. Reuses the HLC + subscription shapes from
  * ./sync.ts.
  */
+import type { Place } from './containment.js';
 import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
-export type DocOp = 'upsert' | 'patch' | 'remove';
+export type DocOp =
+  | 'upsert'
+  | 'patch'
+  | 'fields'
+  | 'move'
+  | 'remove'
+  | 'restore';
 
 /** One write. `op:'patch'` with a `path` sets that path; without a path it is
  *  a merge-patch (`data` is a partial flattened to leaves on apply, all leaves
- *  sharing one stamp). Unstamped (`v` absent) writes are ephemeral overlays. */
+ *  sharing one stamp). `op:'fields'` writes several paths (`data`: a list of
+ *  FieldWrite, paths.ts), which can also remove keys; receivers see it as a
+ *  patch. `op:'move'` changes only where the document sits (`at`,
+ *  stamped `v`). `op:'remove'` takes everything below the document too: the
+ *  home sends each subscriber a remove for every document it was served.
+ *  `op:'restore'` asks the home to bring back the subtree a remove of `id`
+ *  took (`data`: that remove's stamp, `at`: where it sat); it answers with
+ *  upserts. Unstamped (`v` absent) writes are ephemeral overlays. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;
@@ -18,6 +32,17 @@ export interface OpEnvelope {
   path?: string;
   data?: unknown;
   v?: HLC;
+  /** Where the document sits. On every whole-document upsert, so a receiver
+   *  that doesn't hold the document can place it; its stamp is `v` unless
+   *  it carries its own (a replace of a document placed earlier). Unstamped
+   *  ops carry it when their document isn't stored: a command, a stream
+   *  frame. On a move: where to. */
+  at?: Place;
+  /** On an upsert: this is the document's whole state, with the stamps of the
+   *  fields written since `v`. The receiver takes it in place of what it
+   *  holds, whatever the stamps there (a write it was passed was refused),
+   *  and puts its own unanswered writes back on top. */
+  state?: Record<string, HLC>;
   /** originating participant (loop suppression; HLC tiebreak id). */
   origin: string;
   /** channel name. */
@@ -63,6 +88,8 @@ export interface SnapshotDoc {
    *  field edit newer than the root — one a subscriber missed while offline —
    *  would lose to the subscriber's copy of the whole document. */
   paths?: Record<string, HLC>;
+  /** Where the document sits, with its stamp. */
+  at?: Place;
 }
 
 export interface SnapshotTombstone {
@@ -149,6 +176,15 @@ export interface AckMsg {
   status: 'acked' | 'corrected' | 'rejected';
   value?: unknown;
   v?: HLC;
+  /** An acked removal that took nothing: the document was written anew
+   *  since. */
+  lost?: true;
+  /** An acked restore: the documents that came back. */
+  back?: NodeRef[];
+  /** The stamps of paths newer than `v`, with a refusal. */
+  paths?: Record<string, HLC>;
+  /** Where the authority has the document of `value`. */
+  at?: Place;
   reason?: string;
   /** The document the ack is about. Lets the egress filter project `value`
    *  down to what the requester may read (a rejected writer must not learn a
@@ -263,6 +299,9 @@ export interface TxMsg {
 export interface DropMsg {
   t: 'drop';
   docs: { rtype: string; id: string }[];
+  /** Answers a refused write: only a held document goes, its tombstone
+   *  stays. */
+  refused?: true;
 }
 
 /** The first message on every new link, both ways: which mesh protocol and
@@ -280,7 +319,7 @@ export interface VersionMsg {
 
 /** Version of the wire protocol. Bump it with any change to the messages or
  *  their meaning that an older peer would misread. */
-export const MESH_PROTOCOL = 6;
+export const MESH_PROTOCOL = 7;
 
 export type MeshMessage =
   | TxMsg

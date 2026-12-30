@@ -28,7 +28,7 @@ import type { ModelDecl } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage, SubOkMsg } from '../src/wire.js';
-import { home, RUCD } from './grantShapes.js';
+import { home, placed, RUCD } from './grantShapes.js';
 import {
   linked,
   settle,
@@ -50,8 +50,8 @@ interface Doc {
 const parent = (d: Doc) =>
   d.p ? { rtype: 'note', id: d.p } : home(d.home ?? 'A');
 const MODELS: Record<string, ModelDecl<any>> = {
-  note: { parent },
-  live: { channels: ['runtime'], parent },
+  note: {},
+  live: { channels: ['runtime'] },
 };
 const TYPES = ['note', 'live'];
 const READ = { read: true };
@@ -134,7 +134,7 @@ async function topology(opts: Opts = {}) {
       ...cfg,
       ...(now ? { now } : {}),
     });
-    for (const rtype of TYPES) a.collection(rtype);
+    for (const rtype of TYPES) placed<Doc>(a, rtype, { parent });
     a.grants.grant({
       id: 'toB',
       grantee: 'B',
@@ -157,7 +157,7 @@ async function topology(opts: Opts = {}) {
     transports: opts.withC ? [cb.a] : [],
     ...cfg,
   });
-  for (const rtype of TYPES) c.collection(rtype);
+  for (const rtype of TYPES) placed<Doc>(c, rtype, { parent });
   c.grants.grant({
     grantee: 'B',
     root: home('A'),
@@ -169,7 +169,7 @@ async function topology(opts: Opts = {}) {
     transports: [bSide(ab1.b), bSide(ab2.b), cb.b, bt.a],
     ...cfg,
   });
-  for (const rtype of TYPES) b.collection(rtype);
+  for (const rtype of TYPES) placed<Doc>(b, rtype, { parent });
   // B's own documents (home B), which its tab may do everything with.
   b.grants.grant({ grantee: 'B', root: home('B'), types: TYPES, rights: RUCD });
   const t = createMeshPeer({
@@ -177,7 +177,7 @@ async function topology(opts: Opts = {}) {
     transports: opts.withT ? [bt.b] : [],
     ...cfg,
   });
-  for (const rtype of TYPES) t.collection(rtype);
+  for (const rtype of TYPES) placed<Doc>(t, rtype, { parent });
   await flush();
   const subs = TYPES.map((rtype) => b.subscribe({ types: [rtype] }));
   await flush();
@@ -560,7 +560,8 @@ describe('a cached subtree (server B caches A’s space for its tab T)', () => {
         undefined,
         { id: 'extra', p: 'space', name: 'extra' },
         { t: 1, c: 0, n: 'A' },
-        { origin: 'A', channel: 'committed' }
+        { origin: 'A', channel: 'committed' },
+        { parent: space.root, order: '' }
       );
       await xx.t.subscribe({ types: ['doc'] });
       await xx.flush();
@@ -640,7 +641,7 @@ describe('a direct link (tab to tab) vouches only for the sending tab’s home',
       }
     };
     try {
-      for (const p of [s1, s2, a, b]) p.collection('note');
+      for (const p of [s1, s2, a, b]) placed<Doc>(p, 'note', { parent });
       // S1 lets S2 (and so S2's tabs) and its own tabs read and write its
       // docs; the tab homes sit below S1's home for coverage.
       s1.grants.grant({
@@ -678,7 +679,8 @@ describe('a direct link (tab to tab) vouches only for the sending tab’s home',
         undefined,
         { id: 'onlyB', home: 'S1' },
         stamp,
-        meta
+        meta,
+        { parent: home('S1'), order: '' }
       );
       bn.applyOp(
         'upsert',
@@ -686,7 +688,8 @@ describe('a direct link (tab to tab) vouches only for the sending tab’s home',
         undefined,
         { id: 'tabHome', home: 'S1#a' },
         stamp,
-        meta
+        meta,
+        { parent: home('S1#a'), order: '' }
       );
       a.addTransport(ab.a);
       b.addTransport(ab.b);
@@ -709,7 +712,7 @@ describe('mount stamps are not needed (mount again after a local delete)', () =>
   it("a tab deletes the mount; the author edits the space with older stamps; undo mounts it again and brings the author's current space back", async () => {
     const x = await linked();
     try {
-      const out = await settle(x.t.removeTree(x.mountId), x.flush);
+      const out = await settle([x.tDocs.remove(x.mountId)], x.flush);
       expect(out.map((o) => o.status)).toEqual(['acked']);
       await x.flush();
       // The mount was the share's last: its cache goes, here and at the tab,
@@ -789,7 +792,7 @@ describe('a refused write over a tombstone keeps where the tombstone sat', () =>
       expect(out[0].status).toBe('rejected');
       expect(docs.replica.isTombstoned('kid')).toBe(true);
       expect(place(peer)).toEqual(before);
-      expect(peer.parentIdOf('kid')).toBeNull();
+      expect(peer.tree.parentOf('kid')).toBeNull();
     } finally {
       x.close();
     }
@@ -808,7 +811,7 @@ describe('a refused write over a tombstone keeps where the tombstone sat', () =>
       expect(out[0].status).toBe('rejected');
       expect(docs.replica.isTombstoned('kid')).toBe(true);
       expect(place(peer)).toEqual(before);
-      expect(peer.parentIdOf('kid')).toBeNull();
+      expect(peer.tree.parentOf('kid')).toBeNull();
     } finally {
       x.close();
     }

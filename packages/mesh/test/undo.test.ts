@@ -9,7 +9,8 @@ import { describe, expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
-import { home, homeParent, RUCD } from './grantShapes.js';
+import type { MeshTransport } from '../src/transport.js';
+import { home, homeParent, RUCD, placed } from './grantShapes.js';
 
 interface Node {
   id: string;
@@ -211,11 +212,11 @@ function pair(opts?: {
     ackTimeoutMs: 60,
     undo: { policy: opts?.policy },
   });
-  const na = a.collection<Node>('node', {
+  const na = placed<Node>(a, 'node', {
     parent: homeParent('A'),
     validate: opts?.validateA,
   });
-  const nb = b.collection<Node>('node', { parent: homeParent('A') });
+  const nb = placed<Node>(b, 'node', { parent: homeParent('A') });
   a.grants.grant({
     grantee: 'B',
     root: home('A'),
@@ -458,31 +459,25 @@ describe('mesh undo/redo — the undo:false opt-out', () => {
     expect(nodes.get('n1')).toEqual({ id: 'n1', name: 'a', val: 1 });
   });
 
-  it('SHARP EDGE: an opted-out write blocks a later undo of the same doc', () => {
-    // The guarded policy (the default) skips an inverse when the doc has changed
-    // since the entry was logged — and it compares values, so it cannot tell
-    // "a collaborator changed this" from "a non-undoable write changed this".
-    // An undo:false write therefore guards the doc against its own earlier
-    // entries, exactly as a collaborator's edit would.
-    //
-    // This is the conservative direction (skip rather than clobber), and the
-    // motivating use case does not hit it: transport writes live in their own
-    // collection whose docs have no undoable writes at all. Worth knowing
-    // before putting an undo:false write on a doc users also edit.
+  it('an opted-out write blocks an undo only on the field it wrote', () => {
+    // The guard compares values, so it can't tell "a collaborator changed
+    // this" from "a non-undoable write changed this", but it looks only at
+    // the fields the action wrote.
     const { p, nodes } = solo();
     nodes.create({ id: 'n1', name: 'a' });
-    nodes.update('n1', { val: 1 }, { undo: false });
     nodes.update('n1', { name: 'b' });
-
-    expect(p.undo()).toBe(true); // reverts name → 'a'
-    expect(p.undo()).toBe(false); // create's inverse is SKIPPED: val changed
+    nodes.update('n1', { val: 1 }, { undo: false });
+    expect(p.undo()).toBe(true); // name → 'a', val stays
     expect(nodes.get('n1')).toEqual({ id: 'n1', name: 'a', val: 1 });
+    nodes.update('n1', { name: 'c' }, { undo: false });
+    expect(p.undo()).toBe(false); // the create wrote `name`, too
+    expect(nodes.get('n1')).toEqual({ id: 'n1', name: 'c', val: 1 });
   });
 
   it('under the naive policy the same undo goes through', () => {
     const { p, nodes } = solo({ policy: 'naive' });
     nodes.create({ id: 'n1', name: 'a' });
-    nodes.update('n1', { val: 1 }, { undo: false });
+    nodes.update('n1', { name: 'c' }, { undo: false });
     nodes.update('n1', { name: 'b' });
 
     expect(p.undo()).toBe(true);
@@ -521,7 +516,7 @@ describe('mesh undo/redo — the undo:false opt-out', () => {
   });
 });
 
-describe('removeTree', () => {
+describe('undo of a subtree removal', () => {
   it('removes a node and its cross-type dependents as one undoable action', async () => {
     const lb = createLoopbackPair('S', 'T');
     const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [lb.a] });
@@ -534,10 +529,10 @@ describe('removeTree', () => {
       d.parentId ? { rtype: 'node', id: d.parentId } : home('S');
     const behParent = (d: D) =>
       d.nodeId ? { rtype: 'node', id: d.nodeId } : null;
-    const sn = s.collection<D>('node', { parent: nodeParent });
-    const sb = s.collection<D>('beh', { parent: behParent });
-    const tn = t.collection<D>('node', { parent: nodeParent });
-    const tb = t.collection<D>('beh', { parent: behParent });
+    const sn = placed<D>(s, 'node', { parent: nodeParent });
+    const sb = placed<D>(s, 'beh', { parent: behParent });
+    const tn = placed<D>(t, 'node', { parent: nodeParent });
+    const tb = placed<D>(t, 'beh', { parent: behParent });
     const all = (rtype: string) => ({ types: [rtype] });
     s.grants.grant({
       grantee: 'T',
@@ -554,13 +549,7 @@ describe('removeTree', () => {
     tb.create({ id: 'b2', nodeId: 'root' });
     await lb.flush();
 
-    const outcomes = await Promise.all(t.removeTree('root').map((h) => h.ack));
-    expect(outcomes.map((o) => o.status)).toEqual([
-      'acked',
-      'acked',
-      'acked',
-      'acked',
-    ]);
+    expect((await tn.remove('root').ack).status).toBe('acked');
     await lb.flush();
     for (const id of ['root', 'child']) expect(sn.get(id)).toBeUndefined();
     for (const id of ['b1', 'b2']) expect(sb.get(id)).toBeUndefined();
@@ -574,20 +563,6 @@ describe('removeTree', () => {
     expect(sb.get('b2')?.nodeId).toBe('root');
   });
 
-  it('sweeps the dependents of a root that is already gone', () => {
-    const p = createMeshPeer({ identity: { peerId: 'P' } });
-    type D = { id: string; nodeId?: string };
-    const nodes = p.collection<D>('node');
-    const behs = p.collection<D>('beh', {
-      parent: (d) => (d.nodeId ? { rtype: 'node', id: d.nodeId } : null),
-    });
-    nodes.create({ id: 'n' });
-    behs.create({ id: 'b', nodeId: 'n' });
-    nodes.remove('n');
-    expect(behs.get('b')).toBeDefined();
-    p.removeTree('n');
-    expect(behs.get('b')).toBeUndefined();
-  });
 });
 
 describe('mesh undo/redo — recorded steps', () => {
@@ -620,5 +595,163 @@ describe('mesh undo/redo — recorded steps', () => {
     expect(nodes.get('n1')).toBeDefined();
     expect(p.redo()).toBe(true);
     expect(undone).toBe(0);
+  });
+});
+
+describe('mesh undo/redo — field by field', () => {
+  /** Two tabs of S that may do everything. */
+  async function tabs() {
+    const la = createLoopbackPair('S', 'S#a');
+    const lb = createLoopbackPair('S', 'S#b');
+    const models = { node: { parents: ['home', 'node'] } };
+    const open = (peerId: string, transports: MeshTransport[]) =>
+      createMeshPeer({ identity: { peerId }, models, transports });
+    const s = open('S', [la.a, lb.a]);
+    const a = open('S#a', [la.b]);
+    const b = open('S#b', [lb.b]);
+    const [sn, an, bn] = [s, a, b].map((p) => p.collection<Node>('node'));
+    s.grants.grant({
+      grantee: 'S',
+      root: home('S'),
+      types: ['node'],
+      rights: RUCD,
+    });
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) {
+        await la.flush();
+        await lb.flush();
+      }
+    };
+    await flush();
+    void a.subscribe({ types: ['node'] });
+    void b.subscribe({ types: ['node'] });
+    sn.create({ id: 'n1', name: 'a', pos: { x: 1, y: 1 } });
+    await flush();
+    const all = (want: object | undefined) => {
+      for (const c of [sn, an, bn]) expect(c.get('n1')).toEqual(want);
+    };
+    return { s, a, b, sn, an, bn, la, lb, flush, all };
+  }
+
+  it('undoes its own fields and leaves what others wrote beside them', async () => {
+    const t = await tabs();
+    t.an.update('n1', { name: 'mine', pos: { x: 5 } });
+    await t.flush();
+    t.bn.update('n1', { val: 9, pos: { y: 7 } });
+    await t.flush();
+    expect(t.a.undo()).toBe(true);
+    await t.flush();
+    t.all({ id: 'n1', name: 'a', val: 9, pos: { x: 1, y: 7 } });
+    expect(t.a.redo()).toBe(true);
+    await t.flush();
+    t.all({ id: 'n1', name: 'mine', val: 9, pos: { x: 5, y: 7 } });
+    t.bn.set('n1', 'pos.x', 6);
+    await t.flush();
+    expect(t.a.undo()).toBe(false); // one of its fields changed: none of it
+    await t.flush();
+    t.all({ id: 'n1', name: 'mine', val: 9, pos: { x: 6, y: 7 } });
+  });
+
+  it('takes a field it added away again, everywhere, for good', async () => {
+    const t = await tabs();
+    t.an.update('n1', { val: 1, extra: { deep: true } });
+    await t.flush();
+    t.lb.disconnect();
+    const stale = t.sn.replica.stampAt('n1', 'val')!;
+    expect(t.a.undo()).toBe(true);
+    await t.flush();
+    const plain = { id: 'n1', name: 'a', pos: { x: 1, y: 1 } };
+    expect(t.sn.get('n1')).toEqual(plain);
+    expect(Object.keys(t.sn.get('n1')!)).not.toContain('val');
+    // b missed it: the snapshot tells it the field is gone.
+    expect(t.bn.get('n1')).toHaveProperty('val', 1);
+    t.lb.connect();
+    for (let i = 0; i < 20 && 'val' in t.bn.get('n1')!; i++) {
+      await t.flush();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    t.all(plain);
+    // An older write of it that arrives late loses.
+    for (const c of [t.sn, t.bn])
+      expect(
+        c.replica.patch('n1', 'val', 2, stale, { origin: 'x', channel: 'x' })
+      ).toBeNull();
+    // A replace that is older than the removal doesn't bring it back.
+    t.sn.replica.upsert(
+      'n1',
+      { id: 'n1', name: 'r', val: 3 },
+      { ...stale, c: stale.c + 1 },
+      { origin: 'x', channel: 'x' }
+    );
+    expect(t.sn.get('n1')).not.toHaveProperty('val');
+    t.a.redo();
+    await t.flush();
+    expect(t.bn.get('n1')).toMatchObject({ val: 1, extra: { deep: true } });
+  });
+
+  it('is checked as one write: a rule across fields holds', async () => {
+    const p = createMeshPeer({
+      identity: { peerId: 'S' },
+      models: {
+        span: {
+          validate: (d) => {
+            const s = d as { id: string; from: number; to: number };
+            if (s.from >= s.to) throw new Error('disordered');
+            return s;
+          },
+        },
+      },
+    });
+    const c = p.collection<{ id: string; from: number; to: number }>('span');
+    c.create({ id: 'x', from: 1, to: 2 });
+    c.update('x', { from: 5, to: 6 });
+    p.undo();
+    expect(c.get('x')).toEqual({ id: 'x', from: 1, to: 2 });
+    p.redo();
+    expect(c.get('x')).toEqual({ id: 'x', from: 5, to: 6 });
+  });
+
+  it('several writes of one action to one document', () => {
+    const { p, nodes } = solo();
+    nodes.create({ id: 'n1', name: 'a' });
+    p.batch(() => {
+      nodes.set('n1', 'name', 'b');
+      nodes.set('n1', '', { id: 'n1', name: 'c', val: 2 });
+      nodes.set('n1', 'name', 'd');
+    });
+    expect(p.undo()).toBe(true);
+    expect(nodes.get('n1')).toEqual({ id: 'n1', name: 'a' });
+    expect(p.redo()).toBe(true);
+    expect(nodes.get('n1')).toEqual({ id: 'n1', name: 'd', val: 2 });
+  });
+
+  it('a key with a dot in it survives', () => {
+    const { p, nodes } = solo();
+    nodes.create({ id: 'n1', name: 'a', by: { 'a.b': 1, c: 1 } });
+    nodes.set('n1', 'by', { 'a.b': 2, c: 1 });
+    expect(p.undo()).toBe(true);
+    expect(nodes.get('n1')?.by).toEqual({ 'a.b': 1, c: 1 });
+  });
+
+  it('a create stays when others put documents below it', async () => {
+    const t = await tabs();
+    const under = { parent: { rtype: 'node', id: 'mine' } };
+    t.an.create({ id: 'mine', name: 'm' });
+    t.an.create({ id: 'child', name: 'c' }, under);
+    t.a.clearUndoHistory();
+    const create = async (id: string) => {
+      t.an.create({ id, name: id }, { parent: { rtype: 'node', id: 'n1' } });
+      await t.flush();
+    };
+    await create('k1');
+    expect(t.a.undo()).toBe(true); // nobody's below it
+    await create('k2');
+    t.bn.create({ id: 'theirs', name: 't' }, { parent: { rtype: 'node', id: 'k2' } });
+    await t.flush();
+    expect(t.a.undo()).toBe(false);
+    await t.flush();
+    expect(t.sn.get('k1')).toBeUndefined();
+    expect(t.sn.get('k2')).toBeDefined();
+    expect(t.sn.get('theirs')).toBeDefined();
   });
 });

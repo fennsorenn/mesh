@@ -6,13 +6,9 @@
  * strictly between its neighbours (either may be `null` for an open end), so an
  * insert/move is O(1) and never touches surrounding siblings.
  *
- * Key length: tiny for realistic scenes (tens of siblings → a few chars). It
- * grows under two degenerate patterns — repeatedly inserting into the *same* gap,
- * and very long runs of *monotonic appends* (~0.15 char/append). If that ever
- * matters, the integer-length-prefix variant (the `fractional-indexing` library's
- * approach) keeps appends O(log n); it's a non-breaking swap since the comparator
- * stays "lexicographic string sort." This fraction-only version is ~the whole
- * thing in <60 lines, no dependency.
+ * Key length: a few chars. Appends and prepends count in a fixed width, so only
+ * repeated inserts into the *same* gap grow a key (~1 char per 6 inserts); the
+ * deciding home then spreads the siblings' keys anew (peer.ts, `rebalance`).
  *
  * Total order under concurrency = `(orderKey, originId)` — two peers inserting at
  * the same gap can generate the *same* key; the caller breaks that tie with a
@@ -35,6 +31,10 @@ function midpoint(a: string | null, b: string | null): string {
   let i = 0;
   let bTop = b === null;
   for (;;) {
+    // Nothing fits between a key and the same one with trailing '0's (no key
+    // made here ends in one).
+    if (!bTop && i >= Math.max(a?.length ?? 0, b!.length))
+      throw new Error(`keyBetween: no key between '${a}' and '${b}'`);
     const ad = a !== null && i < a.length ? di(a[i]) : 0; // a padded with 0
     const bd = bTop ? BASE : b !== null && i < b.length ? di(b[i]) : 0;
     if (ad === bd) {
@@ -63,14 +63,41 @@ export function keyBetween(a: string | null, b: string | null): string {
   return midpoint(a, b);
 }
 
-/** Append after the current last key (or first key in an empty list). */
+/** Is `key` an order key as made here: base-62 digits, not ending in '0'? A
+ *  key from elsewhere could leave no room next to it. */
+export function isOrderKey(key: string): boolean {
+  return key.length <= 1000 && /^[0-9A-Za-z]*[1-9A-Za-z]$/.test(key);
+}
+
+/** Digits an append or prepend counts in (62^4 steps before a key grows). */
+const RUN = 4;
+
+/** The first RUN digits of `key`, one step up or down (skipping a trailing
+ *  '0'), or null when there is no room. */
+function step(key: string, by: 1 | -1): string | null {
+  let n = 0;
+  for (let i = 0; i < RUN; i++) n = n * BASE + (i < key.length ? di(key[i]) : 0);
+  n += by;
+  if (n % BASE === 0) n += by;
+  if (n <= 0 || n >= BASE ** RUN) return null;
+  let out = '';
+  for (let i = 0; i < RUN; i++) {
+    out = DIGITS[n % BASE] + out;
+    n = Math.floor(n / BASE);
+  }
+  return out;
+}
+
+/** Append after the current last key (or first key in an empty list). Counts
+ *  up, so a long run of appends keeps its keys short. */
 export function keyAfter(last: string | null): string {
-  return keyBetween(last, null);
+  return (last && step(last, 1)) || keyBetween(last, null);
 }
 
 /** Prepend before the current first key (or first key in an empty list). */
 export function keyBefore(first: string | null): string {
-  return keyBetween(null, first);
+  const k = first && step(first, -1);
+  return k && k < first! ? k : keyBetween(null, first);
 }
 
 /** n evenly-spread keys for seeding an initial ordered list. */
@@ -89,22 +116,4 @@ export function keysBetween(
     mid,
     ...keysBetween(mid, b, n - 1 - left),
   ];
-}
-
-/** Byte-order comparison of two order keys — the ONLY correct way to sort them.
- *  `String.prototype.localeCompare` folds case (`'V'` sorts after `'k'`), which
- *  disagrees with the alphabet above and with SQLite `BINARY`: siblings paint in
- *  the wrong order, "the last key" is not the largest, and `keyBetween` throws on
- *  neighbours it sees as disordered. */
-export function compareOrderKey(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/** Sibling order: `(orderKey, id)` ascending, both in byte order — the same
- *  total order on every peer and in SQLite (`ORDER BY order_key, id`). */
-export function compareByOrder(
-  a: { orderKey: string; id: string },
-  b: { orderKey: string; id: string }
-): number {
-  return compareOrderKey(a.orderKey, b.orderKey) || compareOrderKey(a.id, b.id);
 }

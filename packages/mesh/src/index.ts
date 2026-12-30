@@ -25,7 +25,6 @@ export type { ShareDoc } from './share.js';
 export {
   model,
   field,
-  parent,
   clockField,
   modelOf,
   isModelClass,
@@ -45,6 +44,8 @@ export type {
   ModelDecl,
   ReadDecl,
   LoadRequest,
+  PlaceOpts,
+  ReadsContext,
   RequestOutcome,
   Selector,
   StoreView,
@@ -145,17 +146,5 @@ export {
   type Subscription,
   type TemporalAnchor,
 } from './sync.js';
-export {
-  ContainmentIndex,
-  type ContainmentSchema,
-  type SchemaProvider,
-  type StructuralCheck,
-} from './containment.js';
-export {
-  compareByOrder,
-  compareOrderKey,
-  keyAfter,
-  keyBefore,
-  keyBetween,
-  keysBetween,
-} from './fracIndex.js';
+export { ContainmentIndex } from './containment.js';
+export type { Place, TreeApi } from './containment.js';

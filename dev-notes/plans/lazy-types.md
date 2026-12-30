@@ -23,8 +23,10 @@ of a whole project.
 - **[decided]** (user, 2026-12-24) Lazy loading is a per-type property, and its
   granularity is nodes and subtrees, never whole projects or units: "we might have data
   eventually thats too much to load in its entirety, even within one project".
-- **[decided]** (user, 2026-12-24) Subtree deletes stay with the application, since the
-  mesh does no persistence.
+- **[superseded]** (user, 2026-12-24) Subtree deletes stay with the application, since the
+  mesh does no persistence. Superseded by the user's decision of 2026-12-30: removing a
+  document removes its whole subtree on every peer, and undo restores it from the home
+  (see [modules/mesh.md](../modules/mesh.md#removals)).
 - **[decided]** design, user 2026-12-24 (points 1–9 under Approach).
 - Storage stays app-side: the mesh asks a model's `load` or the peer's loader, which
   hydrate through `put` / `putTombstone`, as today.
@@ -45,7 +47,8 @@ Not worked out yet. Likely `packages/mesh/src/collection.ts` (`ModelDecl.lazy`),
 
 - Migrating rpg_manager and volleyball to the new API, including rpg_manager's residency
   moving to lazy types: a separate session (vspark's switch plan, step 5).
-- Deleting unloaded subtrees from storage: the app's job (point 8).
+- Deleting unloaded subtrees from storage: the app's job (point 8, superseded; planned for
+  the storage adapters, 0.4 M9).
 
 ## Approach
 
@@ -64,7 +67,9 @@ Not worked out yet. Likely `packages/mesh/src/collection.ts` (`ModelDecl.lazy`),
 6. A home never sends a snapshot marked complete for an incomplete scope.
 7. A subtree is only unloaded when nothing holds it: subscriptions, mounts, pending
    writes. Unloading marks its parent incomplete.
-8. Subtree deletes stay with the app. Loaded parts are deleted through the mesh,
+8. *(Superseded 2026-12-30, see Constraints. The home does not load unloaded parts before
+   removing; deleting them in storage waits for the adapters, 0.4 M9.)*
+   Subtree deletes stay with the app. Loaded parts are deleted through the mesh,
    unloaded parts directly in storage. Unloaded means no holders, so no other peer has
    a copy. Mounting servers that were offline drop theirs on the complete snapshot when
    they resubscribe.
@@ -141,7 +146,8 @@ idle sweep) and hooks in `peer.ts` / `collection.ts`; tests in `test/lazy.test.t
 Where it differs from the proposed shape, or adds to it (inferred while building, not
 decided by the user):
 
-- **`parentType`.** `ModelDecl.parentType` names a type's parent type; `@parent(rtype)`
+- **`parentType`** *(replaced in 0.4 by `ModelDecl.parents`: any chain of allowed parents
+  that reaches a lazy type counts).* `ModelDecl.parentType` names a type's parent type; `@parent(rtype)`
   sets it, records set it by hand. It is how the mesh knows a type sits below a lazy one
   (point 1). A type with no `parentType` and no `lazy` counts as always in memory.
 - **Ids not in memory.** On a peer that loads and has no upstream (a server), a write or

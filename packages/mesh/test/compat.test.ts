@@ -8,7 +8,7 @@ import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import type { MeshTransport } from '../src/transport.js';
 import { MESH_PROTOCOL, type MeshMessage } from '../src/wire.js';
-import { home, homeParent } from './grantShapes.js';
+import { home, homeParent, placed } from './grantShapes.js';
 
 const ALL = { read: true, update: true, create: true, delete: true };
 const subAll = { types: ['doc'] };
@@ -54,8 +54,8 @@ async function pair(
     transports: [opts.bSends ? rewriting(lb.b, opts.bSends) : lb.b],
   });
   const parent = homeParent('A');
-  const aDocs = a.collection<{ id: string; n?: number }>('doc', { parent });
-  const bDocs = b.collection<{ id: string; n?: number }>('doc', { parent });
+  const aDocs = placed<{ id: string; n?: number }>(a, 'doc', { parent });
+  const bDocs = placed<{ id: string; n?: number }>(b, 'doc', { parent });
   a.grants.grant({
     grantee: 'B',
     root: home('A'),
@@ -70,8 +70,8 @@ async function pair(
 }
 
 describe('compatibility check (version message)', () => {
-  it('this mesh speaks protocol 6 (share documents)', () => {
-    expect(MESH_PROTOCOL).toBe(6);
+  it('this mesh speaks protocol 7 (places)', () => {
+    expect(MESH_PROTOCOL).toBe(7);
   });
 
   it('matching versions open the link', async () => {

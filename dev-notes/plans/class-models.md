@@ -3,6 +3,8 @@
 > Branch: `feature/lazy-types` · Status: built (user approved starting, 2026-12-25)
 > This plan is the seed context for a cloud worker. It is a starting point, not an
 > airtight spec — the worker is interactive and may ask to refine it.
+> Since 0.4 (M1) `@parent` and the static `parent` are gone: `@model(rtype, { parents })`
+> lists allowed parent types (see [modules/mesh.md](../modules/mesh.md#placement)).
 > Order: this plan comes first; [lazy-types.md](lazy-types.md) builds on it, and
 > [store-adapters.md](store-adapters.md) on both.
 

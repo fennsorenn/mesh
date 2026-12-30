@@ -136,17 +136,15 @@ export class Lazy implements LazyApi {
 
   // --- what is where ---------------------------------------------------------
 
-  /** Is `rtype` loaded on demand here: lazy itself, or below a lazy type
-   *  (through its declared parent type)? */
+  /** Is `rtype` loaded on demand here: lazy itself, or possibly below a lazy
+   *  type (through its declared parent types)? */
   affected(rtype: string): boolean {
     if (!this.active) return false;
-    const seen = new Set<string>();
-    for (let t: string | undefined = rtype; t && !seen.has(t);) {
-      seen.add(t);
+    const seen = new Set([rtype]);
+    for (const t of seen) {
       const m = this.host.modelOf(t);
-      if (!m) return false;
-      if (m.lazy) return true;
-      t = m.parentType;
+      if (m?.lazy) return true;
+      for (const p of m?.parents ?? []) seen.add(p);
     }
     return false;
   }
@@ -158,6 +156,21 @@ export class Lazy implements LazyApi {
 
   isComplete(id: string): boolean {
     return this.complete.has(id);
+  }
+
+  /** `id` now sits somewhere else: what was complete above it no longer is,
+   *  unless everything below `id` is in memory. */
+  moved(id: string): void {
+    if (!this.active || this.complete.has(id)) return;
+    const seen = new Set<string>();
+    for (
+      let cur = this.host.parentOf(id);
+      cur && !seen.has(cur);
+      cur = this.host.parentOf(cur)
+    ) {
+      seen.add(cur);
+      this.complete.delete(cur);
+    }
   }
 
   isLoading(id: string): boolean {
@@ -280,16 +293,19 @@ export class Lazy implements LazyApi {
    *  throws, so a write is never decided on partial data. */
   guard(store: StoreView): StoreView {
     if (!this.active) return store;
+    const loaded = <V>(rtype: string, id: string, v: V): V => {
+      if (v === undefined && this.affected(rtype) && !this.known(rtype, id))
+        throw new LazyRefusal(
+          "incomplete",
+          `the check read ${rtype}/${id}, which is not loaded; declare it in reads`,
+        );
+      return v;
+    };
     return {
-      get: <D>(rtype: string, id: string) => {
-        const v = store.get<D>(rtype, id);
-        if (v === undefined && this.affected(rtype) && !this.known(rtype, id))
-          throw new LazyRefusal(
-            "incomplete",
-            `the check read ${rtype}/${id}, which is not loaded; declare it in reads`,
-          );
-        return v;
-      },
+      get: <D>(rtype: string, id: string) =>
+        loaded(rtype, id, store.get<D>(rtype, id)),
+      parentOf: (rtype: string, id: string) =>
+        loaded(rtype, id, store.parentOf(rtype, id)),
       descendants: (rootId: string, rtype?: string) => {
         if (!this.complete.has(rootId))
           throw new LazyRefusal(

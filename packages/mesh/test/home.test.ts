@@ -41,7 +41,7 @@ describe('home documents', () => {
         .map((h) => h.id)
     ).toEqual(['S#t1']);
     // A root of the tree.
-    expect(server.parentIdOf('S')).toBeNull();
+    expect(server.tree.parentOf('S')).toBeNull();
   });
 
   it('carries the identity’s display name', () => {
@@ -64,37 +64,30 @@ describe('home documents', () => {
   it('a document of an app type can hang off the home', () => {
     const p = createMeshPeer({
       identity: { peerId: 'S' },
-      models: {
-        thing: { parent: () => ({ rtype: HOME_RTYPE, id: 'S' }) },
-      },
+      models: { thing: {} },
     });
     p.collection<{ id: string }>('thing').create({ id: 'x' });
-    expect(p.parentIdOf('x')).toBe('S');
-    expect(p.isDescendant('x', p.homeId)).toBe(true);
+    expect(p.tree.parentOf('x')?.id).toBe('S');
+    expect(p.tree.isDescendant('x', p.homeId)).toBe(true);
   });
 
   it('a dependent swept after its parent is removed still names the home in its ancestry', () => {
     const p = createMeshPeer({
       identity: { peerId: 'S' },
       models: {
-        thing: { parent: () => ({ rtype: HOME_RTYPE, id: 'S' }) },
-        part: {
-          parent: (d: { thing: string }) => ({ rtype: 'thing', id: d.thing }),
-        },
+        thing: {},
+        part: { parents: ['thing'] },
       },
     });
     const things = p.collection<{ id: string }>('thing');
-    const parts = p.collection<{ id: string; thing: string }>('part');
+    const parts = p.collection<{ id: string }>('part');
     things.create({ id: 'x' });
-    parts.create({ id: 'y', thing: 'x' });
+    parts.create({ id: 'y' }, { parent: { rtype: 'thing', id: 'x' } });
     const seen: string[][] = [];
     parts.onCommitted((c) => {
       if (c.op === 'remove') seen.push(c.ancestors ?? []);
     });
-    // The parent goes first; its dependents are swept afterwards (as the
-    // backend's persistence tap does).
     things.remove('x');
-    p.removeTree('x');
     expect(parts.get('y')).toBeUndefined();
     expect(seen).toEqual([['x', 'S']]);
   });
