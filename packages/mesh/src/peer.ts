@@ -2432,23 +2432,49 @@ export class MeshPeer implements PeerCore {
   }
 
   /** The home took our removal of `id`. What it had moved out from below
-   *  before that (we heard, but hid it) is still there: show it. */
+   *  before that (we heard, but hid it) is still there: show it. Or, where
+   *  another unanswered removal hides what it is below now, leave it to that
+   *  one's answer. */
   private showSpared(id: string, carried: readonly SetEntry[]): SetEntry[] {
     const byId = new Map(carried.map((e) => [e.id, e]));
-    const spared = (e: SetEntry): boolean => {
+    const nowBelow = (e: SetEntry): NodeRef | null | undefined => {
       let place = e.pre.place;
       for (const u of e.under ?? []) {
         const v = u.at?.v ?? u.v;
         if (u.at && v && (!place?.v || compareHLC(v, place.v) > 0))
           place = { ...u.at, v };
       }
-      const p = place?.parent;
-      if (!p || p.id === id) return false;
-      const up = byId.get(p.id);
-      if (up) return up !== e && spared(up);
-      return p.rtype === HOME_RTYPE || this.index.has(p.id);
+      return place?.parent;
     };
-    return this.revertCarried(carried.filter((e) => e.id !== id && spared(e)));
+    /** What outside of the removed subtree `e` is in, or below, now. */
+    const outside = (e: SetEntry, seen = new Set<string>()): NodeRef | null => {
+      const p = nowBelow(e);
+      if (!p || p.id === id || seen.has(e.id)) return null;
+      const up = byId.get(p.id);
+      return up ? outside(up, seen.add(e.id)) : p;
+    };
+    const show: SetEntry[] = [];
+    const leave = new Map<{ carried?: SetEntry[] }, SetEntry[]>();
+    for (const e of carried) {
+      const p = e.id !== id && outside(e);
+      if (!p) continue;
+      if (p.rtype === HOME_RTYPE || this.index.has(p.id)) {
+        show.push(e);
+        continue;
+      }
+      const other = [
+        ...this.pendingAcks.values(),
+        ...this.forwardedAcks.values(),
+      ].find(
+        (w) =>
+          w.carried?.some((c) => c.id === p.id) ||
+          ('write' in w && w.write.op === 'remove' && w.id === p.id)
+      );
+      if (other) leave.set(other, [...(leave.get(other) ?? []), e]);
+    }
+    // Children first, like the rest.
+    for (const [w, es] of leave) w.carried = [...es, ...(w.carried ?? [])];
+    return this.revertCarried(show);
   }
 
   /** Our write was refused, or never answered: put back the document and
