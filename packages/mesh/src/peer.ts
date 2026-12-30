@@ -2010,8 +2010,9 @@ export class MeshPeer implements PeerCore {
 
   /** `id` goes (the home says so, or a write of ours is taken back) below a
    *  document that an unanswered move of ours, or one we passed on, has below
-   *  `id`: the home will refuse that move. It makes way at once: in a loop, no grant covers either document, and what the home
-   *  sends about them would be refused here. */
+   *  `id`: the home will refuse that move. It makes way at once: in a loop, no
+   *  grant covers either document, and what the home sends about them would be
+   *  refused here. */
   private yieldMoves(id: string, parent: NodeRef | null | undefined): void {
     const loop = (): Set<string> | undefined => {
       const seen = new Set<string>();
@@ -2235,7 +2236,7 @@ export class MeshPeer implements PeerCore {
   }
 
   /** `id` and what sits below it, as a restore needs it: the persisted
-   *  documents (runtime values come back from their writer). */
+   *  documents (other values come back when their writer sets them). */
   private removedDocs(col: AnyCollection, id: string): RemovedDoc[] {
     return [{ col, id }, ...this.below(id)].flatMap(({ col: c, id: d }) => {
       const doc = c.replica.raw(d);
@@ -5765,10 +5766,10 @@ export class MeshPeer implements PeerCore {
   // Kept whatever a snapshot or a drop says (isKept): this peer's own home,
   // its pending writes (an ack awaited, here or for a writer we forwarded
   // for). A snapshot also keeps what changed here since its subscription
-  // went out (OutSub.touched). Runtime documents a server writes about
+  // went out (OutSub.touched). Documents a server writes about
   // another home's documents live in its own tree (mesh-home-tree.md,
   // phase 6), so a home's complete snapshot governs everything under that
-  // home, runtime documents included.
+  // home, whatever their channel.
 
   /** The parts of the snapshot this peer has it answer for: a home's whole
    *  tree only from that home itself, a cached subtree from whoever caches

@@ -19,7 +19,9 @@ ORM, or an app wires its ORM into the loader class with little code.
   the declaration the storage side uses. Field decorators carry storage hints so
   per-type tables can be generated later (see class-models.md).
 - **[decided]** (user, 2026-12-24) The mesh does no persistence of its own; subtree
-  deletes stay with the app (lazy-types.md, point 8). A storage adapter is an optional
+  deletes stay with the app (lazy-types.md, point 8; that part is superseded, user,
+  2026-12-30: the mesh removes whole subtrees, and the adapter keeps unloaded parts as a
+  soft delete so undo can restore them). A storage adapter is an optional
   helper the app chooses, not something the mesh core does.
 - **[observed]** Consumers today: rpg_manager uses Drizzle on Postgres with one generic
   `entity` table (id, campaign, parent, kind, JSON data, stamps, tombstone fields) and

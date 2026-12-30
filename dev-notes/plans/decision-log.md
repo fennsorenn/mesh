@@ -97,6 +97,7 @@ Decided by the user:
 - **Lazy loading is per type, at node/subtree granularity** — replaces residency; see
   [lazy-types.md](lazy-types.md).
 - **Subtree deletes stay with the app** — the mesh does no persistence.
+  *(Superseded 2026-12-30, see [below](#2026-12-30--the-mesh-manages-the-tree-04-m1).)*
 - **Redial backoff cap is a setting** (`maxRedialMs`, default 60 s) — vspark caps it at
   10 s.
 
@@ -140,3 +141,18 @@ Plans: [class-models.md](class-models.md), [lazy-types.md](lazy-types.md),
 The concrete shapes in the three plans (standard decorators, explicit model lists,
 `undefined` vs `null` hand-over, load scopes, incomplete-by-default, the
 `DocumentStore` interface) are proposals awaiting review.
+
+## 2026-12-30 — The mesh manages the tree (0.4, M1)
+
+Plan: vspark's `dev-notes/plans/mesh-0.4-implementation.md` (branch
+`feature/mesh-review-2`). Built on `feature/mesh-0.4-tree`, in review. Decided by
+the user:
+
+- **Removing a document removes its whole subtree on every peer; undo restores it
+  from the home** — supersedes "Subtree deletes stay with the app" (2026-12-24).
+- **The parent and sibling order are mesh-managed**, outside the app's fields; models
+  list allowed parent types as plain data.
+- **A create without a parent goes under the writing peer's own home** (a tab's own, on
+  a tab).
+- **Ids are unique across types** — a clash is refused.
+- **The undo guard compares per field.**

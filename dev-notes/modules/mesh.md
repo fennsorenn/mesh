@@ -8,6 +8,12 @@ the writer's tree, the version check, and vspark's blob transfer. Tests:
 `packages/mesh/test/` (core), `packages/mesh-transports/test/` (WS pair, WebRTC
 with a fake `RTCPeerConnection`, binary pacing).
 
+**WIP (0.4, phase M1):** the mesh manages the tree. Built on
+`feature/mesh-0.4-tree`, in review, not merged into `dev`; this document
+describes that branch. See [Placement](#placement) and [Moving and removing
+subtrees](#moving-and-removing-subtrees) and [How peers agree
+again](#how-peers-agree-again-after-refused-and-racing-writes).
+
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
 whitelist grants checked per document at one egress point, and an ack lifecycle
@@ -15,8 +21,7 @@ driven by the peer that decides each document. No durability in the package:
 durable peers hydrate from their own storage (`put` / `putTombstone`) and persist
 through `onCommitted` taps.
 
-Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings). Planned:
-per-type lazy loading ([plans/lazy-types.md](../plans/lazy-types.md)).
+Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings).
 
 This document is the generic part of vspark's `dev-notes/modules/mesh.md`. Where
 a section says "phase N", it means a phase of vspark's
@@ -225,9 +230,8 @@ unretained traffic only.
   `GrantOffer` / `Subscription` and their matchers (`grantAllows`,
   `granteeCandidates`, `grantNarrows`, `subscriptionMatches`, `shareIdFor`),
   clock-offset helpers, `randomUUID`. `ContainmentIndex` (`containment.ts`).
-  Fractional order keys (`fracIndex.ts`: `keyBetween`, `keyAfter`,
-  `keyBefore`, `keysBetween`, `compareOrderKey`, `compareByOrder`). In vspark
-  these lived in `@vspark/shared/sync`; the package carries them itself,
+  Fractional order keys (`fracIndex.ts`) are internal: the mesh writes them
+  (see [Placement](#placement)). In vspark these lived in `@vspark/shared/sync`; the package carries them itself,
   without vspark's legacy envelope bus.
 - Transport SPI (`transport.ts`), wire protocol (`wire.ts`, `MESH_PROTOCOL`),
   loopback transport for tests (`loopback.ts`), path helpers (`paths.ts`),
@@ -302,11 +306,12 @@ acks (who it is: [Authority](#authority)):
 - `rejected` — it refused; the current value is included in the nack so no
   refetch round-trip is needed.
 
-**Recency-gated revert on ack timeout.** Deciding peer unreachable mid-flight: a
-write is reverted *only if the current value still carries the write's HLC
-stamp* — a read-only check that's safe under concurrent writes. Revert is
-*local-only* (no compensating broadcast); reconciliation from the deciding peer
-is the real repair. A timed-out write is kept for 10 ack timeouts: a late ack
+**Revert on ack timeout, by stamp.** Deciding peer unreachable mid-flight: the
+write is taken back like a refused one. Exactly what still carries its HLC
+stamp goes; what was written since stands (see [How peers agree
+again](#how-peers-agree-again-after-refused-and-racing-writes)). A tab reverts
+only itself; a server also restates the document to its subscribers.
+Reconciliation from the deciding peer is the real repair. A timed-out write is kept for 10 ack timeouts: a late ack
 re-applies it under its original stamp, and a late correction or rejection
 converges on the decider's document (vspark 18dffb28). Brief divergence among
 other peers during an outage is accepted.
@@ -323,10 +328,9 @@ document sits.
 
 - **Finding the home** (`MeshPeer.homeOf(rtype, id)`). The peer walks the
   containment index up from the document. The walk ends at a `home` document,
-  or at a parent this peer doesn't hold but whose declared rtype is `home`. For
-  that second case the peer keeps the rtype each document names for its parent
-  (`parentTypes`, next to the index). An example: a tab's top-level documents
-  name its server's home, which the tab doesn't hold. The walk finds no home at
+  or at a parent this peer doesn't hold but whose rtype is `home` (a place
+  names its parent's type). An example: a tab's documents placed under its
+  server's home, which the tab doesn't hold. The walk finds no home at
   a root that isn't a home, at a parent the peer doesn't hold that isn't a
   home, at a document the index lacks, or on a cycle. It does not take the hop
   from a participant to its server that grant coverage takes (`outerParent`,
@@ -344,7 +348,7 @@ document sits.
   logged once (*inferred*, phase 5). Whether this peer may make the write at
   all is still the grant check (`grantorOfWrite`): a write to a read-only cache
   is `denied`.
-- **No home found** (many test collections hang off nothing), and
+- **No home found** (an ancestor this peer doesn't hold), and
   `canWrite()` without an id: a participant's server, else this peer.
 
 In the two-server case (A authors scene S in its project P, B mounts S, T is
@@ -366,7 +370,11 @@ passes it on and carries the decider's ack back to the writer (`forwardAck`).
 When a refused write came through such a forwarder, the deciding peer restates
 the current document, or its removal, under a fresh stamp to every subscriber
 (`issueCanonical`), so the forwarder and its tabs converge too. A correction
-reaches the forwarder with the ack and goes on to its subscribers.
+reaches the forwarder with the ack and goes on to its subscribers. A server's
+**own** write that another home refuses, corrects or never answers is taken
+back at that server's tabs as well (`restate`: a `DropMsg` where a write was
+taken back, since their copy carries the newer stamp, then the document as it
+stands). Before 0.4 only the server itself reverted.
 
 While no hop reaches the decider:
 
@@ -422,18 +430,72 @@ belongs to (in vspark: a project).
   participant's upstream server (`directLinks`, `announceLinks`, `nextHop`,
   `LinksMsg`) says server or upstream.
 
-**Child types.** An app hangs a type off a home by declaring
-`parent: (d) => ({ rtype: 'home', id: <peer id> })`, and can add its own child
-types the same way (see the [README](../../README.md) quick start). The mesh
-reads the parent's `id` for containment and its rtype to recognise a home it
-doesn't hold (see [Authority](#authority)). A document may name a parent this
-peer doesn't hold; the index allows a dangling parent. Design point 4
-(**decided**, user, for vspark): commands sit in the tree of the peer that
-receives them. vspark's table of where each of its models hangs is in its own
-mesh doc.
+### Placement
 
-A type with no parent sits outside every tree; who decides it falls back as
-under [Authority](#authority) ("no home found").
+**Decided** (user, 2026-12-30): where a document sits is mesh-managed, not an
+app field. Tests: `packages/mesh/test/tree.test.ts`.
+
+- **`Place`** (`containment.ts`) is `{ parent: NodeRef | null, order, v }`: the
+  parent, a fractional order key among all children of that parent whatever
+  their type, and a stamp of its own. It is one LWW unit: of two concurrent
+  moves the later wins whole, and a field write never undoes a move. The
+  replica keeps it beside the document (`Replica.placeOf`).
+- **On the wire** it travels as `at` on every whole-document upsert, on moves
+  and restores, in snapshot documents and in acks that carry a value. An
+  unstored document (command, stream frame) carries an unstamped one with no
+  order key. A stored upsert without `at` is refused `no-place`; a snapshot
+  document without it is skipped with an error.
+- **Declaration.** `ModelDecl.parents` lists the types a document may sit
+  under, as plain data (default `['home']`; `[]` for `home` itself).
+  `ordered: false` turns sibling order off; a type with no retained channel
+  never has one.
+- **Writing.** `create(doc, { parent, before, after })` and
+  `move(id, { parent, before, after })`. A sibling implies its parent; with no
+  sibling the document goes last. **Default parent (decided**, user,
+  2026-12-30): the writing peer's own home, so on a tab the tab's short-lived
+  home. Name a parent for anything the server should decide or keep. A create
+  of an id already held replaces the document and moves it only if a place is
+  given. Without one the write carries the place the writer knew, with that
+  place's stamp, and the home keeps its own instead.
+- **Reading.** `peer.tree`: `parentOf`, `children(id, rtype?)`, `subtree`,
+  `ancestors`, `isDescendant`; ids in, `{ rtype, id }` out. The root of a
+  shared subtree sits under its `share` document here. Checks read
+  `ctx.parent` and `ctx.store.parentOf(rtype, id)`.
+- **Storing.** `AppliedChange.place` reports the place on every change that
+  leaves a committed document; a durable peer stores it and hands it back with
+  `put(doc, { v, place })`. Without `place` a hydrated document goes under the
+  hydrating peer's home.
+- **Ids are unique across types.** The containment index is keyed by id alone;
+  a document whose id another type uses is refused `id-in-use`. If the home
+  sends a document whose id an unconfirmed create here uses in the same tree,
+  the local one makes way at once (`yieldId`); should the home accept it after
+  all, the ack brings it back.
+- **Order keys** stay short: appends and prepends count in a fixed width, so
+  only repeated inserts into one gap grow a key. Equal keys (concurrent
+  inserts) tie by id. When a set leaves a key longer than `MAX_ORDER_KEY` (40)
+  or equal to a neighbour's, the deciding home gives the siblings new keys
+  after the set (`rebalance`: moves off the undo stack; skipped on a loading
+  peer while the parent is incomplete).
+
+A place is refused with one of these reasons, as a `rejected` outcome; a local
+refusal is also logged with `console.error` (until the peer-wide outcome
+observer, 0.4 M7):
+
+| Reason | When |
+|---|---|
+| `id-in-use` | another type's document has the id |
+| `parent-not-allowed` | the type may not sit under that type |
+| `parent-mismatch` | the parent's id belongs to a document of another type |
+| `parent-removed` | the parent was removed |
+| `parent-unknown` | the deciding peer doesn't hold the new parent of a held document |
+| `not-a-sibling` | `before` / `after` isn't held, or sits under another parent |
+| `not-found` | a move of a document that isn't held (the home also refuses a field write to one) |
+| `cycle` | the new parent is the document or sits below it |
+| `cross-home` | a held document would leave its home's tree |
+
+The checks on the state of the tree (`parent-removed`, `parent-unknown`, `cycle`,
+`cross-home`, and `not-found` on an incoming move) are final only at the home:
+a peer that passes a write on checks ids and types, not the state of the tree.
 
 ## Shares and mounts
 
@@ -483,7 +545,7 @@ exported with `shareIdFor` and `GrantOffer`):
 
 **The local graft.** The shared root still names its author-side parent
 (principle 2), but on the holder it is placed under its share document in the
-containment index (`indexUpsert`, `placeByParent`, and again when a share
+containment index (`placement`, used by every indexing, and again when a share
 appears or goes). So:
 
 - **Who decides** a write to the cached subtree: `homeOf` / `homeKey` stop at
@@ -498,10 +560,6 @@ appears or goes). So:
 - **Two homes, one root.** The share held first places the root; another share
   of the same root is listed, not placed, and a warning is logged once
   (*inferred*).
-- **Index entries of other types.** A document with no parent that reuses
-  another type's id doesn't overwrite that type's index entry, and a
-  collection removes only index entries of its own type (`indexRemove(id,
-  rtype)`).
 
 **Mount documents.** A model declares `mountOf(doc) → { home, root } | null`
 (`ModelDecl`). A mount is a document of the mounting server's own home; one
@@ -535,27 +593,23 @@ collection.children(id)     // immediate children (from containment index)
 collection.subtree(rootId)  // descendants + flat array [root, ...children]
 ```
 
-The containment index is maintained automatically from the
-`parent?(doc) → {rtype, id} | null` function declared in the model.
+`children` and `subtree` return this collection's documents only, in sibling
+order; `peer.tree` spans types (see [Placement](#placement)).
 
 An unstored whole-document write (an unstamped `control` / `preview` op, path
-`''`) of an id the replica doesn't hold is placed in the index by the parent it
-carries (`Collection.applyOp`), so subtree subscriptions and grants match it.
+`''`) of an id the replica doesn't hold is placed in the index where its op
+says (`at`, from the `parent` option; `Collection.applyOp`), so subtree subscriptions and grants match it.
 A preview over a stored document keeps the stored document's place. The writer
 places an *addressed* unstored write (`to`) the same way before transmitting it
 (`MeshPeer` local write path), since it isn't applied locally and the egress
 filter needs its place to let it through. Test:
 `packages/mesh/test/ephemeralPlacement.test.ts`.
 
-Placement rules (`placeByParent` and `dropUnstoredPlace` in `peer.ts`):
+Rules for unstored documents (`placeUnstored` and `dropUnstoredPlace` in `peer.ts`):
 
-- **No overwrite.** The index is keyed by bare id across every type. An
-  unstored document is placed only if the index has no entry for its id, or
-  the entry already belongs to its own rtype; an entry of another type with
-  the same id (e.g. the node a stream frame is about) is left alone. The same
-  check guards the provisional placement of an incoming op and the placement
-  of a `tx`'s creates, and a refused create's rollback removes only an entry
-  that create made.
+- **Same refusals.** A place its type may not have, or an id another type
+  uses, is refused at the writer; an incoming one is dropped with an error. So
+  a stream document needs an id of its own, not the id of the node it is about.
 - **No lasting entry.** In a collection with no retained channel (command and
   stream types), the entry placed for an unstored document exists only while
   the op is routed: it is removed after `fanout` (local write), after
@@ -569,14 +623,14 @@ Placement rules (`placeByParent` and `dropUnstoredPlace` in `peer.ts`):
 ### Writes (apply local → fan out → ack lifecycle)
 
 ```ts
-collection.create(doc: T): WriteHandle       // new id, apply, broadcast
+collection.create(doc: T, { parent?, before?, after? }): WriteHandle // see Placement
+collection.move(id, { parent?, before?, after? }): WriteHandle       // with everything below it
 collection.update(id, partial: Partial<T>): WriteHandle  // path merge
 collection.set(id, path: string, value): WriteHandle     // single cell
-collection.remove(id): WriteHandle           // tombstone + broadcast
-collection.removeTree(id): WriteHandle[]     // id + its cross-type containment subtree, one undo action
+collection.remove(id): WriteHandle           // id and everything below it, one write
 ```
 
-`WriteOpts` (last argument of every write): `channel`, `undo: false` (see
+`WriteOpts` (last argument of every write; `move` takes only `undo`): `channel`, `undo: false` (see
 [Undo / redo](#undo--redo-per-peer)), and `to` — addressed delivery, see
 [Addressing and request/reply](#addressing-and-requestreply). `to` is only
 allowed on unstamped channels: a write with `to` on a stamped channel throws
@@ -588,30 +642,22 @@ All writes are subject to:
   (see [Authority](#authority)), a guarded write is rejected synchronously
   (`authority-offline`); UIs consult `canWrite()`.
 - Write-grant checks, per document: a write needs the right on the whole
-  document (see [Grants](#grants)). A move (a new parent) needs `create` at
-  the new parent, checked by the decider (see [Grants](#grants)).
+  document (see [Grants](#grants)). A move needs `update`, and under another
+  parent also `create` there, checked by the decider.
 - Ack lifecycle: the deciding peer applies, persists, and acks; timeout
-  triggers recency-gated revert. A `batch` is decided whole (see [Writes that
+  takes the write back, by stamp. A `batch` is decided whole (see [Writes that
   travel together](#writes-that-travel-together-tx)).
-
-**`removeTree(id)`** (`MeshPeer.removeTree`, also on `Collection`) walks the
-peer's containment index from `id` — across rtypes — and removes every document
-it holds, children first, inside one `batch` (one undo action). Only document
-collections take part (retained channel with `ack: 'authority'`);
-runtime-channel state is left to its author. Ids the peer no longer holds are
-skipped, which is what lets a durable peer's persistence tap call it on a doc
-that was just removed to sweep its dependents. The removes travel as one `tx`.
-See [Structural writes](#structural-writes--a-subtree-delete-must-remove-descendants-explicitly).
 
 ### Hydration (durable peers, boot)
 
 ```ts
-collection.put(doc: T, { v: HLC, paths? }): void   // apply with HLC stamp; LWW vs live replicas
+collection.put(doc: T, { v: HLC, place?, paths? }): void   // apply with HLC stamp; LWW vs live replicas
 collection.putTombstone(id, v: HLC, ancestors?: string[]): void  // mark deleted
 ```
 
 These apply without broadcasting and never trigger acks (the persistent store
-is already responsible for ordering). `paths` restores per-field stamps
+is already responsible for ordering). `place` is where the document sat, as
+`AppliedChange.place` reported it (see [Placement](#placement)). `paths` restores per-field stamps
 (`Replica.restorePathStamps`), which a durable peer needs when it stores a
 cached document with its field stamps.
 
@@ -625,12 +671,16 @@ subtree-scoped grants can still decide who may receive the tombstone (see
 ```ts
 collection.observe(selector, callback): Unsubscribe
 //   selector: id | { subtree: id } | '**' (all changes)
-//   Change<T> = { op: 'upsert' | 'patch' | 'remove', id, path?, doc?, v?, origin, channel }
+//   Change<T> = { op: 'upsert' | 'patch' | 'move' | 'remove' | 'ephemeral', id, path?, doc?, place?, v?, origin, channel }
 
 collection.onCommitted(callback): Unsubscribe
 //   sugar: only remote-origin, retained-channel changes
 //   (for durable peers' persist taps)
 ```
+
+A move reaches observers of the subtree it left and of the one it entered, once
+for the document and once for each document it carried along (`notifyCarried`).
+The taps get only the moved document's change: nothing else changed its place.
 
 A remove may carry `dropped: true` (the peer stopped holding the document, it
 was not deleted; see [Caches follow their
@@ -650,10 +700,10 @@ peer.status(): MeshStatus          // peers, incompatible, pendingAcks, subscrip
 Document types are declared once and handed to every peer:
 `createMeshPeer({ models, channels })`. A `ModelDecl`
 (`packages/mesh/src/collection.ts`) holds what every peer knows about a type:
-`parent`, `validate`, `channels`, `clockFields`, and `mountOf` (a mount
+`parents`, `ordered`, `validate`, `channels`, `clockFields`, and `mountOf` (a mount
 document names the subtree of another home it mounts; see [Shares and
 mounts](#shares-and-mounts)). Declaring them in code shared by every peer means
-the peers can't disagree on a parent or a channel list.
+the peers can't disagree on allowed parents or a channel list.
 `peer.collection(rtype, local)` opens a declared type, and `local` adds what
 only this peer contributes. A local `validate` runs after the declared one, on
 its result.
@@ -670,7 +720,7 @@ displayName? }`, `models`, `channels`, `transports`, `modelsVersion` (see
 `subscribeTimeoutMs`, `clockHandshakeTimeoutMs` (see [Clock
 fields](#clock-fields)), `now` (the wall-clock source; it drives both the
 peer-clock sampler and the HLC write stamps, so a test can give a peer a skewed
-clock), `undo { depth, policy }`, `blobStore`, `maxBlobBytes`, `hasher` (see
+clock), `undo { depth, policy, keepRemoved }`, `blobStore`, `maxBlobBytes`, `hasher` (see
 [Blobs](#blobs)), and `commitSet` (see [Sending a
 set](#sending-a-set-batch-txscope)).
 
@@ -681,7 +731,8 @@ Undo/redo is a **first-class primitive of the peer** (`MeshPeer`, in
 it for free, collaboration-safe by construction.
 
 - **Logging.** In `localWrite`, every committed (retained-channel, non-hydrate)
-  write this peer *authors* pushes a `{ rtype, id, op, before, after }` entry —
+  write this peer *authors* pushes a `{ rtype, id, op, before, after, from, to }`
+  entry (a removal also keeps `docs`, the subtree as this peer knew it) —
   `before`/`after` read from the replica (`raw(id)`, overlay-free) around the
   apply. **Preview/ephemeral writes are never logged**: the commit is the
   action boundary, so gizmo-drag coalescing is a non-issue. Writes another peer
@@ -695,19 +746,25 @@ it for free, collaboration-safe by construction.
   scrub-release) pass `undo: false`, because otherwise pressing Play makes the
   next Ctrl+Z un-pause rather than undo the user's last edit.
 
-  Sharp edge worth knowing before using it on a doc users also edit: the
-  guarded policy skips an inverse when the doc changed since the entry was
-  logged, and it compares values — so it cannot tell a collaborator's edit
-  from a non-undoable one. An `undo: false` write therefore **guards the doc
-  against its own earlier entries**, and an undo that would otherwise apply is
-  skipped. That is the conservative direction (skip rather than clobber).
-  Pinned by "SHARP EDGE: an opted-out write blocks a later undo of the same
-  doc" in `packages/mesh/test/undo.test.ts`.
-- **Replay.** `peer.undo()` re-emits the inverse as a fresh committed write
-  (`created→remove`, `removed`/`modified`→restore prior doc); `redo()`
-  re-applies the forward direction. Because the inverse is a normal write,
-  propagation, persistence, and LWW convergence all fall out of the standard
-  path — no bespoke protocol. A new committed write clears redo.
+  The guard compares values, so it cannot tell a collaborator's edit from a
+  non-undoable one: an `undo: false` write **blocks earlier entries that wrote
+  the same field**. Other fields are unaffected. Pinned by "an opted-out write
+  blocks an undo only on the field it wrote" in
+  `packages/mesh/test/undo.test.ts`.
+- **Replay, field by field.** `peer.undo()` issues
+  the inverse as fresh committed writes, so propagation, persistence and LWW
+  fall out of the standard path; a new committed write clears redo.
+  - *modified*: only the fields the action changed (`fieldWrites` in
+    `paths.ts`), as one checked `op: 'fields'` write, plus a move if it moved
+    the document. What others wrote beside them stays. A field the action added
+    is removed again: the write carries a `gone` marker, and the replica keeps
+    the removed key's stamp so an older write doesn't bring it back. The marker
+    is internal; a public way to remove a key (`REMOVE`) is planned for M3.
+  - *created*: `remove`. *removed*: `restore`, see [Moving and removing
+    subtrees](#moving-and-removing-subtrees).
+  - Positions are kept as a `Spot`: the place plus the neighbouring siblings.
+    If a rebalance gave the siblings other keys, the document goes back next to
+    the same ones.
 - **Per-peer stacks.** Undo only ever replays *this peer's* own actions.
 - **Grouping (`peer.batch`).** `batch(fn)` groups every committed write `fn`
   *issues* into one `UndoGroup`, undone and redone as a unit; a write outside a
@@ -726,8 +783,8 @@ it for free, collaboration-safe by construction.
     so a batch whose writes are all rejected leaves no action behind, and
     later confirmations append to the group already placed. Undo is
     all-or-nothing across the group and replays entries in reverse issue order
-    (children were removed before their parent, so the parent must come back
-    first).
+    (a batch that moves children out and then removes the parent needs the
+    parent back first).
 - **Recorded steps (`peer.recordUndoStep({undo, redo})`, type `UndoStep`).**
   For an action that is not a document write — e.g. a server-side file copy
   over a control command — the caller records its own step. It joins the open
@@ -736,10 +793,12 @@ it for free, collaboration-safe by construction.
   runs them in forward order. The guarded policy never checks them.
   **Decided** (user, 2026-12-17): a custom undo step in mesh rather than
   tab-authored asset docs. Tests: "recorded steps" in `undo.test.ts`.
-- **Concurrency policy** (`MeshPeerConfig.undo.policy`): `guarded` (default)
-  skips an inverse when the doc's current committed value diverged from what
-  this peer left it at (a collaborator edited it since); `naive` is
-  last-writer-wins.
+- **Concurrency policy** (`MeshPeerConfig.undo.policy`; comparing per field is
+  **decided**, user, 2026-12-30): `guarded` (default)
+  skips an action when a field it wrote no longer holds the value the action
+  left, when somebody else moved a document it moved, or, for a create, when
+  others put persisted documents below it (undoing would take them along).
+  `naive` always applies.
 - **API:** `undo()`, `redo()`, `canUndo()`, `canRedo()`, `undoStatus()`,
   `clearUndoHistory()`, `onUndoChange(cb)`, `recordUndoStep(step)`. Test
   matrix in `packages/mesh/test/undo.test.ts`.
@@ -765,7 +824,7 @@ const mesh = createMeshPeer({ identity, models, transports });
 const nodes = mesh.collection<Node>('node', {
   validate?: (doc: unknown, ctx: ValidateContext<Node>) => Node,  // runs after the declared one
 });
-// ModelDecl: { parent?, validate?, channels? (default ['committed', 'preview']), clockFields?, mountOf? }
+// ModelDecl: { parents?, ordered?, validate?, channels? (default ['committed', 'preview']), clockFields?, mountOf? }
 ```
 
 Four channels are built in (`BUILTIN_CHANNELS` in
@@ -907,9 +966,9 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 
 - **Wire.** `VersionMsg { t: 'version', protocol: number, models: string }`.
   `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
-  `6`: phases 1 to 5 bumped it; phase 4 replaced `EvictMsg` with `DropMsg` and
+  `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
-  `Grant.offer`); `models` is `MeshPeerConfig.modelsVersion` (string or
+  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields` and `restore`); `models` is `MeshPeerConfig.modelsVersion` (string or
   number, compared as a string, default `'0'`). The app passes its own models
   version, declared next to its models.
 - **Link setup.** On a new link each side first sends its version message on
@@ -927,8 +986,9 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 - **Bumping the models version.** Bump it whenever a change to the
   declarations (a type, a parent, a channel, a document shape another peer
   relies on) would be misread by a peer on the previous version. A hash of the
-  declarations was not used because it can't cover parent functions (design
-  point 3). Bump `MESH_PROTOCOL` (`wire.ts`) for a change in the mesh itself
+  declarations was not used because it couldn't cover parent functions (design
+  point 3); with `parents` plain data that reason is gone, and 0.4 M2 plans the
+  hash. Bump `MESH_PROTOCOL` (`wire.ts`) for a change in the mesh itself
   (a wire message, a built-in type such as `home`, how ops are indexed or
   routed), not for an app type.
 
@@ -1111,7 +1171,9 @@ every document it holds is in `docs`. `root: null` means the whole tree of
 `home`. `SubOkMsg.tombstones` lists only documents outside every complete
 scope: inside one, a document's absence says enough. `DropMsg { t: 'drop',
 docs: {rtype, id}[] }` tells a subscriber that the sender stopped holding those
-documents (they are not deleted). It replaced `EvictMsg`.
+documents (they are not deleted). It replaced `EvictMsg`. With `refused: true`
+it answers a write instead (see [How peers agree
+again](#how-peers-agree-again-after-refused-and-racing-writes)).
 
 **Sender side** (`completeScopes`). Every peer lists its own home
 (`{ home: this.id, root: null }`). On a server that scope also covers its
@@ -1161,7 +1223,7 @@ tree](#runtime-patches-in-the-writers-tree)), so the first rule keeps it.
 Under the home of one of the server's own tabs the tab decides, and the
 server's cache of its home takes the tab's snapshot as it is.
 
-A write that places a document provisionally (`placeByParent`: a create not
+A write that places a document provisionally (`placeUnstored`: a create not
 applied yet, an unstored command) leaves a removed document's recorded place
 (`tombChains`, `tombHomes`) alone; applying the write clears it. Otherwise a
 write that loses to a tombstone (a hydrate `put` older than the delete record)
@@ -1194,7 +1256,9 @@ Undo history is left alone.
 subscription leg to. Each listed document that a leg to that peer selects is
 forgotten, and relayed on by the same path, unless this peer keeps it (own
 home, pending write) or an active leg to the document's home itself still
-serves it. A document already gone still has its tombstone cleared.
+serves it. So is one that no subscription here covers any more: it moved out of
+what the source serves. A document already gone still has its tombstone cleared,
+except by a drop marked `refused`.
 
 **Unsubscribe** (`forgetUncovered`). When an interest ends, what it selected
 is forgotten unless this peer keeps it or another interest selects it and a
@@ -1231,12 +1295,11 @@ at render time (principle 2: diverging views are local copies or local patch
 documents). The writer decides and keeps them; the author restarting does not
 touch them.
 
-The mesh itself is unchanged by this (no wire change, `MESH_PROTOCOL` 6): it is
+The mesh itself is unchanged by this (no wire change): it is
 a modelling pattern, and the home rule does the rest. How vspark builds it
 (*inferred*, the spec's choices, refinable):
 
-- **Parent.** A patch hangs off the writer's home document: it carries the
-  writer's peer id in a field, and its model's parent checks that field first.
+- **Parent.** A patch sits under the writer's home document (the default parent).
   Not the mount document (one share can be mounted several times) and not the
   share document (its children resolve to the author's home in `homeKey`).
 - **Target by field.** Mounted content keeps the author's ids, so a patch names
@@ -1266,11 +1329,13 @@ gives way to its snapshot").
 
 `validate(doc, ctx)` always receives the **whole document a committed write
 would leave behind**, whatever shape the write had: a create, a whole-document
-upsert, a merge-patch or a single-path `set`. The peer composes the patch onto
+upsert, a merge-patch, a single-path `set`, an undo's field writes or a move
+(fields unchanged, `ctx.parent` the new parent). Removals are not checked;
+the documents a restore brings back are, at the home. The peer composes the patch onto
 its current copy first (`MeshPeer.composeCandidate`), so a check can't be
 bypassed by editing one field. It runs on every peer, for local writes (fail
 fast), incoming ops and snapshot documents. Previews aren't checked. The
-context (`ValidateContext`: `origin`, `prev`, `decides`, `store`,
+context (`ValidateContext`: `origin`, `prev`, `parent`, `decides`, `store`,
 `afterCommit`) is described under [Validate in a
 set](#validate-in-a-set-store-decides-aftercommit).
 
@@ -1434,8 +1499,8 @@ of a read grant we hold on the document, or one of its own participants
 (`isSourceFor`). Anything else must pass the origin's grants on the whole
 document: a remove needs `delete`; an upsert of an unknown id needs `create`;
 any other write (an upsert of an existing document, a patch, a merge-patch)
-needs `update`. A new document is placed provisionally by the parent it
-declares before admission, which is what makes `create` cover "children of the
+needs `update`; a restore needs `create`. A new document is placed
+provisionally where its op puts it before admission, which is what makes `create` cover "children of the
 root and below". A write that gives a document a new parent also needs
 `create` at the new parent, as for a new child, so a grantee can't move a
 document out of its root, nor the root itself (vspark 18dffb28). A refused
@@ -1707,13 +1772,13 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 
 - **Wire.** `TxMsg { t: 'tx', ops: OpEnvelope[] }`. Each op keeps its own
   `ack`, so every write still has its own `WriteHandle` and outcome; app code
-  calls `batch` / `removeTree` as before. A tx's guarded writes have one home,
+  calls `batch` as before. A tx's guarded writes have one home,
   which decides the set whole and gives every op the same verdict.
 - **No capability gate.** Every linked peer is sent `tx` messages; a link is
   only used once both sides run the same protocol and models version (see
   [Compatibility check](#compatibility-check-version-message)).
 - **What a set is** (`OpenSet` in `peer.ts`). A set is what one `batch` issues
-  (also `removeTree`, an undo or a redo), one incoming `tx`, or a single
+  (also an undo or a redo), one incoming `tx`, or a single
   committed write, which is a set of one. Only guarded writes take part in the
   decision: a retained channel with `ack: 'authority'`, and not hydration.
   *Inferred:* runtime-channel writes, hydration and unstamped ops (previews,
@@ -1766,8 +1831,8 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   the error is rethrown.
 - **Writes issued while a set commits.**
   - Writes a tap issues while a set this peer decides is committing join that
-    set (e.g. a persistence tap's `removeTree` of a removed document's
-    dependents). They are rolled back with the set and settle with it.
+    set, as do the removals below a removed document and the creates of a
+    restore, whatever their channel. They are rolled back with the set and settle with it.
   - On a peer that doesn't decide the set, a tap's writes are sets of their
     own (*inferred*).
   - Writes from an `afterCommit` callback are a set of their own: the set that
@@ -1781,12 +1846,14 @@ takes the same path as a set of one (`handleOp` → `applySet`). Then:
 
 1. *Who decides.* This is worked out before anything is applied, because a
    remove's place in the index is gone afterwards. Creates are placed in the
-   containment index by the parent they declare, so who decides them and the
+   containment index where their `at` puts them, so who decides them and the
    subtree grants can see where they sit. The guarded ops must share one
    decider, else the whole set is refused (`cross-home`). *Inferred:* the
    guarded ops here are the ones that carry an ack.
 2. *Check.* For every op in order, the peer runs:
    - admission (grants, `admitOp`);
+   - the place (see [Placement](#placement)), against the tree as the set's
+     earlier ops leave it;
    - clock fields;
    - `validate` on the document the **earlier ops of the set** leave behind.
      A field edit of a document the same set creates is checked on the
@@ -1806,7 +1873,10 @@ takes the same path as a set of one (`handleOp` → `applySet`). Then:
      is restored in reverse order and the whole set is refused with that
      reason.
    - On success every op is acked (`acked` / `corrected`) and the set is
-     relayed.
+     relayed in the order it was applied. What the home wrote along with it (the
+     documents a removal took, a place it set right) goes out between the ops
+     it belongs to (`txHold`, each item's `queued` mark), so a document moved
+     out before its parent was removed doesn't seem to go with it.
 
 A refusal at any step (a denied op, a `validate` or tap throw, `cross-home`,
 `authority-offline`) nacks every op of the set with one reason. Where a
@@ -1817,10 +1887,11 @@ and observers have been notified.
 
 ### Validate in a set: store, decides, afterCommit
 
-`ValidateContext` (`collection.ts`) is `{ origin, prev, decides, store,
-afterCommit }`.
+`ValidateContext` (`collection.ts`) is `{ origin, prev, parent, decides, store,
+afterCommit }`. `parent` is where the write leaves the document.
 
-- **`store`** (`StoreView { get(rtype, id), descendants(rootId, rtype?) }`) is
+- **`store`** (`StoreView { get(rtype, id), parentOf(rtype, id), descendants(rootId,
+  rtype?) }`) is
   the store as the write finds it. A check that looks up another document reads
   it here, for example whether a child's parent exists.
   - On a local write it is the replica. The earlier writes of a local set are
@@ -1836,8 +1907,7 @@ afterCommit }`.
 
   Nothing of an incoming set is stored while it is checked. So a check that
   read only the replica (or the host's database) would refuse a set that
-  creates a parent and its children together, the way the undo of a subtree
-  delete does.
+  creates a parent and its children together.
 - **`decides`** is true where this peer decides the write. Checks that only the
   home makes test it. Corrections every peer applies don't. Snapshot documents
   are validated with `decides: false` (*inferred*).
@@ -1869,8 +1939,10 @@ points at it (see [Shares and mounts](#shares-and-mounts)).
 - A correction is the deciding peer's own, newer write. A correction in the
   middle of a set wins over the later ops of the set on the same document — as
   it does when the ops arrive one by one.
-- A `tx` refused by a peer that doesn't decide it (a check fails there) is
-  dropped whole there.
+- A `tx` that awaits a verdict and fails a check at a peer that doesn't decide
+  it is dropped whole there. One without any ack is news of what was decided
+  elsewhere: if it can't be taken whole, it is applied op by op, so one bad op
+  doesn't cost the rest.
 - On a refusal a forwarder may already have applied the creates of the set.
   The deciding peer places every create of a refused set in the containment
   index (not only those checked before the failing op), so the restated
@@ -1899,39 +1971,132 @@ reconnects while that cache's author is offline (or after the server stopped
 caching it), gets no complete scope for those documents from its server and
 keeps its copy until a later snapshot or drop covers it.
 
-## Structural writes — a subtree delete must remove descendants explicitly
+## Moving and removing subtrees
 
-**Decided** (user, 2026-12-24): subtree deletes stay with the application,
-since the mesh does no persistence. The mesh offers `removeTree`; what to
-delete, and how storage deletes unloaded parts, is the app's call (see also
-[plans/lazy-types.md](../plans/lazy-types.md), point 8).
+Code: the "removing and restoring subtrees" and "moves" blocks of `peer.ts`;
+tests `packages/mesh/test/tree.test.ts`.
 
-Deleting a document that has children is **not** one write.
-`col.removeTree(id)` (see [Collection
-API](#writes-apply-local--fan-out--ack-lifecycle)) removes every document in
-the cross-type containment subtree, each before its own parent, as one undo
-action:
+### Moves
 
-```ts
-const outcomes = await Promise.all(col.removeTree(id).map((h) => h.ack));
+`op: 'move'` changes only the place. The home of the tree decides it, it can be
+undone, and a refusal takes back only the place (to where the home says the
+document is), whatever was written to the fields since. It carries the subtree along, and with it what grants and
+subscriptions cover (`beginMove`, `serveMoved`). Subscribers served the
+document before and after get the move. Those that lose the subtree get a
+`DropMsg` for it; those that gain it get the documents whole, with their
+stamps. The mover forgets what no subscription of its own covers any more once
+the home has acked (`forgetLeft`).
+
+### Removals
+
+**Decided** (user, 2026-12-30): removing a document removes its whole subtree on
+every peer, and undo restores it from the home. This supersedes the decision of
+2026-12-24 that subtree deletes stay with the app; `removeTree` is gone.
+
+- **One write.** `remove(id)` is one op and one undo step. It takes everything
+  below, of every type and channel. Only `delete` on `id` itself is needed.
+- **The home expands it** (`takeBelow`), children first, including what the
+  remover can't see, inside the same set: each document gets its own tombstone
+  and its own tap call, so a persistence tap needs no sweep of its own. A tap
+  that throws refuses all of it.
+- **The writer and servers on the way** take what they hold at once
+  (`applyCarried`) and put it back if the home refuses or never answers
+  (`revertCarried`), except where something newer was written. News that
+  arrives for these documents meanwhile is kept, see [How peers agree
+  again](#how-peers-agree-again-after-refused-and-racing-writes).
+- **It stops at `share` documents:** another home's content is only cached
+  below them.
+- **Late writes.** A create or move under a removed document is refused
+  `parent-removed`. A create or field write older than the document's own
+  removal is refused `removed`, any other field write to a document the home
+  doesn't have `not-found`. To keep children, move them out first in the same
+  batch.
+- **A removal can lose.** If the document was written again since, the removal
+  takes nothing: it is acked with `lost`, logs no undo step, and the remover
+  gets the document as it stands.
+- **Undo** sends `op: 'restore'`. The home keeps the persisted documents of the
+  last `undo.keepRemoved` (default 1000) subtrees whose removal it decided, in
+  memory, and brings them back as it had them, documents the remover never saw
+  included. The remover shows its own copy until the answer. Documents that
+  exist again by then stay as they are; the ack lists what really came back
+  (`back`), and the remover hides the rest again. Documents on unacked channels
+  (`runtime`) stay gone until their writer sets them again. Refused
+  `not-restorable` when the home no longer has the subtree, `exists` when the
+  root is back, or for its place (e.g. `parent-removed`). A restore needs
+  `create`.
+
+**Not built until M9 (storage adapters):** the home expands a removal over what
+it holds in memory only. It does not load unloaded parts of a lazy subtree
+first, so their rows stay in storage; the adapter is to soft-delete them. Kept
+subtrees don't survive a restart of the home, so an older removal can't be
+undone after one.
+
+### How peers agree again after refused and racing writes
+
+A writer shows its write before the home has decided it, and others' news
+arrives in between. The rule behind all of the following: once every message
+has arrived, each peer holds what the home holds. Code: `withoutWrite`,
+`remove` and `unpark` in `replica.ts`; the rest in `peer.ts`.
+
+**At the writer** (and at a server that passed the write on):
+
+- **Taking a write back** (`revertPending`, `revertCarried` → `takeOut` →
+  `withoutWrite`) removes exactly what carries the write's stamp: the whole
+  document, single fields, the place or the removal. Newer writes on top stand.
+  Each waiting write remembers the state it goes back to (`pre`), so `takeOut`
+  takes the refused write out of those too. A new kind of waiting write needs
+  its `pre` in the list there.
+- **A refusal carries the home's document** with all its stamps (`value`, `v`,
+  `paths`, `at`). If no other write of ours to it is waiting, `converge`
+  replaces ours with it, whatever the stamps; otherwise it merges by stamp.
+- **A refusal with nothing to show** is followed by a `drop` with
+  `refused: true` (`tellIfGone`), the same whether the document is gone or the
+  writer may not read it. The writer forgets the document, but keeps a
+  tombstone, and any document another write of its own still waits on.
+- **Unanswered moves make way** (`yieldMoves`, `yieldMovesInto`) when the
+  home's news, or a write taken back, would close a loop with them, or when
+  they sit below a document whose create was refused. No grant covers a
+  document in a loop or below nothing, so the home's news about it would be
+  refused here. They are marked `yielded` and applied again if the home accepts
+  them.
+- **News under an unanswered removal** (`noteUnder`) is kept with each hidden
+  document (`under`) and applied if the document comes back: the removal is
+  refused, or `lost`. If the home had moved a document out before the removal,
+  `showSpared` shows it once the removal is acked, or hands it to another
+  waiting removal that hides its new parent.
+
+**At the home:**
+
+- **Created again over a removal:** the home sends out the place under a new
+  stamp (`placeAnew`), since peers may know different ones. Field and place
+  writes newer than a removal are parked in the replica (`Replica.remove`) and
+  count if the document is created again; `tellParked` then sends the whole
+  document to everyone who holds it, as nobody else has those writes.
+- **Writes without an ack** (channels such as `runtime`) have no verdict, so
+  their writer can't tell that one was dropped. `answerUnacked` sends the
+  `refused` drop for a create or move of a document the home doesn't have. It
+  sends the whole document back only where the writer may have let go of it: it
+  or something above it recently came back from a removal, or had a move that
+  didn't hold (`shake`, `shaken`, remembered for two ack timeouts). When a
+  document goes, the peers it goes at also forget what sat below it on such
+  channels (`unackedBelow`).
+
+**Tests.** "peers agree again" in `tree.test.ts` holds named cases.
+`packages/mesh/test/treeFuzz.test.ts` makes seeded random edits
+(creates, moves, removals, field writes, batches, undo, redo) on a server and
+three tabs over links that deliver late; in every third seed the home's tap
+refuses some writes. At the end all four must hold the same documents, places
+and sibling order. Run it after any change here, with more seeds than the
+default 40:
+
+```
+TREE_FUZZ_SEEDS=2000 pnpm exec vitest run treeFuzz                       # many
+TREE_FUZZ_FROM=<seed> TREE_FUZZ_SEEDS=1 TREE_FUZZ_TRACE=1 pnpm exec vitest run treeFuzz  # one, with its steps
 ```
 
-A durable server can follow the same rule: calling `peer.removeTree(c.id)` from
-its persistence tap on every committed remove, before deleting the row, sweeps
-dependents through their collections (each with a tombstone), whichever peer
-made the delete. A tab's subtree delete reaches its server as one `tx`.
-
-Leaving the children to an SQL foreign-key cascade **looks** correct — the rows
-do disappear — but only the root gets a `col.remove`, so only the root gets a
-tombstone and only the root gets an undo entry. Undo would then restore a
-parent whose children are gone from the database for good, and gone from every
-other peer's replica with no tombstone to explain it. The same holds for the
-"delete but keep children" variant: reparent the children, then remove the
-doc, all in one batch so the reparents don't unwind separately.
-
-Ordering matters in both directions: depth-first preorder puts a parent ahead
-of its descendants, so *reversing* it gives the bottom-up removal order, and
-undo — which replays a group in reverse — restores parents first.
+`TREE_FUZZ_STEPS` (default 90) sets the edits per seed. Not covered: a second
+server (so forwarded writes, `forwardedAcks`), disconnects and ack timeouts,
+rooted subscriptions.
 
 ## Data shapes
 
@@ -1940,13 +2105,14 @@ undo — which replays a group in reverse — restores parents first.
 ```ts
 const models = {
   node: {
-    parent: (d) => (d.parentId ? { rtype: 'node', id: d.parentId } : { rtype: 'home', id: 'srv' }),
+    parents: ['home', 'node'],
     channels: ['committed', 'preview'],
   },
 };
 const nodes = mesh.collection<Node>('node'); // declared once in `models`
 
-nodes.create({ id, name });
+nodes.create({ id, name }, { parent: { rtype: 'home', id: 'srv' } });
+nodes.move(id, { after: otherId });
 nodes.update(id, { name: 'new' });
 nodes.remove(id);
 nodes.observe('**', (change) => console.log(change));
@@ -1973,13 +2139,11 @@ the changes.
   [Compatibility check](#compatibility-check-version-message)).
 - A collection a client opens but never subscribes to stays empty: the panel
   renders nothing, not an error.
-- A type with no parent sits outside every tree: no grant rooted at a home
-  covers it (*inferred* from the root rule), and who decides it falls back
-  (see [Authority](#authority)).
-  Declare a `parent` for every type — the entity it describes, else the
-  document its content belongs to, else the home of the peer it belongs to.
+- A tab's create that names no parent goes under the tab's own home: it works,
+  and is gone when the tab disconnects. Leave `home` out of `parents` for a
+  type that must sit under something else, so such a create is refused.
 
-**Bump the models version** when adding a type, or changing a parent, channel
+**Bump the models version** when adding a type, or changing allowed parents, a channel
 or document shape another peer relies on.
 
 **Gate it** with a test asserting the collection exists after init, a
@@ -1989,23 +2153,21 @@ intended. Those three catch every wiring break above; behaviour tests do not.
 ### Two forms: a record or a class
 
 A type is declared either as a `ModelDecl` record
-(`models: { note: { parent, validate, … } }`) or as a class with standard
+(`models: { note: { parents, validate, … } }`) or as a class with standard
 decorators (`src/model.ts`; plan: [class-models.md](../plans/class-models.md)),
 passed as a list (`models: [Note, Scene]`). The decorators only attach
 metadata (`Symbol.metadata`, shimmed by `model.ts` where the runtime lacks it);
 `modelOf(cls)` compiles a class to the same `ModelDecl`, so both forms behave
 the same and can't be mixed in one `models` value (a list or a record).
 
-- `@model(rtype, { lazy?, channels? })` on the class; `@field(kind)` on each
+- `@model(rtype, { lazy?, channels?, parents?, ordered? })` on the class; `@field(kind)` on each
   stored field, with a storage hint (`'string' | 'number' | 'boolean' |
   'uuid' | 'json' | 'timestamp'`) kept in `ModelDecl.fields` for storage
-  adapters; `@parent(rtype)` on the field holding the parent id (empty: the
-  document is a root), or a static `parent(doc)` when the parent depends on
-  the document; `@clockField()` for `clockFields`.
+  adapters; `@clockField()` for `clockFields`.
 - Statics `validate`, `reads`, `mountOf`, `load` become the matching
   `ModelDecl` entries. They receive the document's fields
   (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` drive lazy
-  loading (below); `@parent(rtype)` also sets `parentType`.
+  loading (below).
 - A subclass inherits the declaration and adds statics or fields without
   changing its base: shared code declares `Scene`, a backend lists
   `SceneStore extends Scene` with `load`. `peer.collection(Scene)` opens the
@@ -2029,15 +2191,12 @@ the same and can't be mixed in one `models` value (a list or a record).
   throws one edit away whole. Key by id and each element is its own path
   (`lanes.<laneId>.keyframes.<kfId>`). A deleted element is present as `null`
   (`set` writes a key, it cannot remove one), and a map has no order, so order
-  must come from the data or a field (a fractional index).
-- **Ids are globally unique across rtypes.** The `ContainmentIndex`
-  (`packages/mesh/src/containment.ts`) keys by id alone, so a doc must not
-  reuse its parent's id — carry the parent as a field instead.
-- **Sibling order is a fractional key** (`fracIndex.ts`: `keyBetween` etc.,
-  compared with `compareOrderKey` / `compareByOrder`), sorted `(orderKey, id)`.
-  This is a convergence property, not a UI detail: a move writes ONE field, so
-  concurrent moves commute under LWW. An integer scheme renumbers every sibling
-  per drag, which LWW merges into an order neither peer asked for.
+  must come from the data or a field.
+- **Ids are globally unique across rtypes** (`id-in-use`). A companion document
+  needs an id of its own; don't reuse its parent's.
+- **Parent and sibling order are not fields.** The mesh keeps them (see
+  [Placement](#placement)); a move writes one place, so concurrent moves
+  converge without renumbering siblings.
 
 ## Runtime state: the `runtime` channel
 
@@ -2088,8 +2247,9 @@ residency this repo had before 4f4fa8b. **Decided** design points (user,
 2026-12-24) and what was inferred while building:
 [plans/lazy-types.md](../plans/lazy-types.md).
 
-- **Units.** A non-lazy type below a lazy one (through `parentType`, set by
-  `@parent`) loads with its nearest lazy ancestor. Requests are
+- **Units.** A type counts as loaded on demand when it is lazy or when any chain
+  of its declared `parents` reaches a lazy type. A non-lazy document below a
+  lazy one loads with its nearest lazy ancestor. Requests are
   `{ rtype, id, scope: 'node' | 'subtree' }`; a model's `load` answers first,
   `undefined` hands over to the peer's loader, `null` means absent. Loaders put
   documents with `put` / `putTombstone`.
@@ -2102,17 +2262,19 @@ residency this repo had before 4f4fa8b. **Decided** design points (user,
   then the snapshot; `sub_err` `'load-failed'` if the load fails). A rootless
   one is served from memory.
 - **Checks.** On a write this peer decides, the `StoreView` given to
-  `validate` throws on a `get` of something not loaded and on `descendants`
+  `validate` throws on a `get` or `parentOf` of something not loaded and on `descendants`
   below a node that is not complete; the write is refused `'incomplete'`. A
   write whose load failed is refused `'load-failed'`.
 - **Completeness.** A node is complete after a `'subtree'` load or
   `peer.lazy.markComplete(ids)`; snapshots are marked complete only for a
-  complete subscription root (and participants' homes).
+  complete subscription root (and participants' homes). Moving an incomplete
+  subtree makes its new ancestors incomplete.
 - **Unloading.** `peer.lazy.unload(ref)` or the `unloadIdleMs` sweep drops a
   unit's whole subtree when nothing holds any of it (incoming subscriptions,
   pending writes, `peer.lazy.retain(ref)`, local observers other than `'**'`),
   without taps, tombstones or messages; its ancestors become incomplete;
-  `onUnload` fires. Subtree deletes stay with the app (point 8).
+  `onUnload` fires.
+- **Removals** don't load what they remove (see [Removals](#removals)).
 
 ## Not in the code since 4f4fa8b
 
@@ -2121,7 +2283,7 @@ These were in this repo's `dev` (c02a378) and are kept in git history there.
 
 - **Residency** (server-side on-demand loading and idle eviction of
   containment subtrees, `residency.ts`) — conflicts with the home deciding;
-  to be redesigned as per-type lazy loading
+  replaced by per-type lazy loading
   ([plans/on-demand-loading.md](../plans/on-demand-loading.md), superseded by
   [plans/lazy-types.md](../plans/lazy-types.md)).
 - **Revision history** (`history.ts`, opt-in per collection) — deferred; no
@@ -2166,7 +2328,8 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
   document types.
 - `packages/mesh/src/channels.ts` — the four built-in channels.
 - `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`, frames.
-- `packages/mesh/src/sync.ts`, `containment.ts`, `fracIndex.ts` — core model.
+- `packages/mesh/src/sync.ts`, `containment.ts` (`Place`, `TreeApi`),
+  `fracIndex.ts` — core model.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol
   (`MESH_PROTOCOL`), SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.
