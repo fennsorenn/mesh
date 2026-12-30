@@ -574,6 +574,10 @@ export class MeshPeer implements PeerCore {
   /** Removed id → the home its tree ended at when it was removed (see
    *  homeKey), beside `tombChains`. */
   private readonly tombHomes = new Map<string, string | undefined>();
+  /** Documents that came back from a removal here, or had a move without an
+   *  ack refused → when. A writer below one may have let go of what it writes
+   *  to (see answerUnacked). */
+  private readonly shaken = new Map<string, number>();
   private readonly now: () => number;
 
   /** Unstamped-op identity: this instance's epoch + a running sequence. */
@@ -2052,7 +2056,7 @@ export class MeshPeer implements PeerCore {
   indexUpsert(rtype: string, id: string, place: Place): void {
     const at = this.placement(rtype, id, place);
     this.index.set(rtype, id, at.parent, at.order);
-    this.tombChains.delete(id);
+    if (this.tombChains.delete(id)) this.shake(id);
     this.tombHomes.delete(id);
     if (rtype === SHARE_RTYPE) this.shareHeld(id);
   }
@@ -4581,6 +4585,7 @@ export class MeshPeer implements PeerCore {
     ) {
       // To count where the refused write is held, it must be newer.
       if (env.v) this.clock.observe(env.v);
+      if (!env.ack) this.shake(env.id);
       this.issueCanonical(col, env.id);
     }
   }
@@ -4609,25 +4614,47 @@ export class MeshPeer implements PeerCore {
     for (const p of this.holders(col, id)) this.sendWhole(id, p);
   }
 
-  /** A create or a move without an ack arrived from its writer: tell it how
-   *  it went. Nothing was stored if the document was removed since. If it
-   *  was, the writer gets it back once: it may have let go of it, had its
-   *  parent been removed and brought back meanwhile (else this changes
-   *  nothing there). */
+  private shake(id: string): void {
+    if (this.upstream) return;
+    const old = this.now() - (this.cfg.ackTimeoutMs ?? 4000) * 2;
+    for (const [k, at] of this.shaken) {
+      if (at > old) break;
+      this.shaken.delete(k);
+    }
+    this.shaken.delete(id); // re-insert: Map order = age
+    this.shaken.set(id, this.now());
+  }
+
+  /** A write without an ack arrived from its writer. If its document (or one
+   *  above) was removed and brought back while it was on its way, the writer
+   *  has let go of the document, and of this write with it: it gets the
+   *  document back as it is here. If there is none, it is told so. */
   private answerUnacked(
     peer: string,
-    { col, env, guarded, decider, provisional }: {
+    { col, env, guarded, decider }: {
       col: AnyCollection;
       env: OpEnvelope;
       guarded: boolean;
       decider: string;
-      provisional: boolean;
     }
   ): void {
     if (guarded || decider !== 'self' || peer !== env.origin) return;
-    if (env.path || (env.op !== 'upsert' && env.op !== 'move')) return;
-    if (!col.replica.has(env.id)) return this.tellIfGone(peer, col, env.id);
-    if ((provisional || env.op === 'move') && this.holders(col, env.id).includes(peer))
+    if (!col.replica.has(env.id)) {
+      if (env.op === 'upsert' || env.op === 'move')
+        this.tellIfGone(peer, col, env.id);
+      return;
+    }
+    // A move that lost to another: where it went may be gone at the writer.
+    if (
+      env.op === 'move' &&
+      col.replica.placeOf(env.id)?.parent?.id !== env.at?.parent?.id
+    )
+      this.shake(env.id);
+    const old = this.now() - (this.cfg.ackTimeoutMs ?? 4000) * 2;
+    if (
+      col.ancestorChain(env.id).some((d) => (this.shaken.get(d) ?? -Infinity) > old) &&
+      this.holders(col, env.id).includes(peer)
+    )
       this.sendWhole(env.id, peer);
   }
 
@@ -5003,6 +5030,8 @@ export class MeshPeer implements PeerCore {
         const late = !staged.has(key) && tomb && compareHLC(env.v!, tomb.v) <= 0;
         if (late && it.guarded && it.decider === 'self')
           return refuse(`removed: ${env.rtype} '${env.id}'`);
+        if (next === undefined && it.guarded && it.decider === 'self')
+          return refuse(`not-found: ${env.rtype} '${env.id}'`);
         if (next !== undefined && !late) staged.set(key, next);
       }
     }
