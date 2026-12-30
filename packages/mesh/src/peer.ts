@@ -1388,6 +1388,18 @@ export class MeshPeer implements PeerCore {
   private failSet(set: OpenSet, reason: string): void {
     if (set.failed !== undefined) return;
     set.failed = reason;
+    // What the set put on other channels isn't part of it, but goes with a
+    // document it created. Who has it, asked while it is placed.
+    const looseNow = () =>
+      set.entries
+        .filter((e) => e.pre.doc === undefined)
+        .flatMap((e) => this.unackedBelow(e.id).map((d) => ({ ...d, under: e })));
+    const had = new Map(
+      looseNow().map((d) => [
+        d.id,
+        this.holders(this.collections.get(d.rtype)!, d.id),
+      ])
+    );
     const pending: PendingAck[] = [];
     for (let i = set.entries.length - 1; i >= 0; i--) {
       const e = set.entries[i];
@@ -1401,10 +1413,14 @@ export class MeshPeer implements PeerCore {
       }
       this.restoreEntry(e);
     }
-    // What the set put on other channels isn't part of it, but goes with a
-    // document it created.
-    for (const { col, id } of set.entries)
-      if (!col.replica.has(id)) this.forgetDocs(this.unackedBelow(id));
+    for (const { rtype, id, under } of looseNow()) {
+      if (under.col.replica.has(under.id)) continue;
+      this.forgetDocs([{ rtype, id }]);
+      if (!this.upstream)
+        for (const p of had.get(id) ??
+          [...this.inSubs.keys()].filter((p) => this.isOwnParticipant(p)))
+          this.transmit(p, { t: 'drop', docs: [{ rtype, id }], refused: true });
+    }
     for (const p of pending.reverse())
       p.resolve({ status: 'rejected', reason, current: p.col.get(p.id) });
     for (const s of set.settles) s.resolve({ status: 'rejected', reason });
@@ -1977,13 +1993,15 @@ export class MeshPeer implements PeerCore {
       }
       return undefined;
     };
-    for (const p of [
+    const moves = [
       ...this.pendingAcks.values(),
       ...[...this.forwardedAcks.values()].flatMap((f) => f.move ?? []),
-    ].reverse()) {
-      const on = loop();
-      if (!on) return;
-      if (p.write.op !== 'move' || !on.has(p.id)) continue;
+    ].filter((p) => p.write.op === 'move' && !p.yielded);
+    // One that goes back may close another loop, with one before it.
+    for (let on = loop(); on; on = loop()) {
+      const i = moves.findLastIndex((p) => on!.has(p.id));
+      if (i < 0) return;
+      const [p] = moves.splice(i, 1);
       this.revertPending(p);
       p.yielded = true;
     }
@@ -2359,9 +2377,11 @@ export class MeshPeer implements PeerCore {
     const byId = new Map(carried.map((e) => [e.id, e]));
     const spared = (e: SetEntry): boolean => {
       let place = e.pre.place;
-      for (const { at, v = at?.v } of e.under ?? [])
-        if (at && v && (!place?.v || compareHLC(v, place.v) > 0))
-          place = { ...at, v };
+      for (const u of e.under ?? []) {
+        const v = u.at?.v ?? u.v;
+        if (u.at && v && (!place?.v || compareHLC(v, place.v) > 0))
+          place = { ...u.at, v };
+      }
       const p = place?.parent;
       if (!p || p.id === id) return false;
       const up = byId.get(p.id);
@@ -4792,6 +4812,14 @@ export class MeshPeer implements PeerCore {
         return refuse('malformed');
       if (env.op === 'upsert' || env.op === 'move' || env.op === 'restore') {
         if (!isPlace(env.at)) return refuse('no-place');
+        // Replacing a document doesn't move it. Where its writer had it may
+        // rest on a move that was refused.
+        if (env.op === 'upsert' && env.at.v && exists && it.decider === 'self')
+          env = {
+            ...env,
+            at: places.get(env.id) ?? col.replica.placeOf(env.id) ?? env.at,
+          };
+        const to = env.at!;
         // Only a write this peer decides is held to the tree as it is here:
         // another's home may know better (a parent brought back, a move).
         const moves = this.placeWins(col, env);
@@ -4800,11 +4828,11 @@ export class MeshPeer implements PeerCore {
           this.placeRefusal(
             col,
             env.id,
-            env.at,
+            to,
             it.decider === 'self' ? live : undefined
           );
         if (why) return refuse(why);
-        if (moves) places.set(env.id, env.at);
+        if (moves) places.set(env.id, to);
       }
       if (col.cfg.clockFields && env.data !== undefined)
         env = {

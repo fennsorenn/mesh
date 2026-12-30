@@ -2,7 +2,8 @@
  * Random tree edits from several peers over links that deliver late: once
  * everything has arrived, every peer holds what the home holds — documents,
  * places, sibling order — and no two peers disagree on what was refused.
- * Seeded: a failure names its seed.
+ * Seeded: a failure names its seed. To look at one, or run many:
+ *   TREE_FUZZ_FROM=<seed> TREE_FUZZ_SEEDS=1 TREE_FUZZ_TRACE=1 vitest run treeFuzz
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
