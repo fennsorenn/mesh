@@ -21,9 +21,12 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
 | Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
 | Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | planned | [plans/lazy-types.md](plans/lazy-types.md) |
+| Mesh-managed tree (0.4, M1): parent and sibling order as a document's placement outside its fields, allowed parent types as plain data, id clash errors, subtree removal, per-field undo guard | `@fennsorenn/mesh` | WIP | [modules/mesh.md](modules/mesh.md) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
 | Sibling direct links (same-server tabs), TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
+
+Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, branch `feature/mesh-review-2`.
 
 ## How it fits together
 
