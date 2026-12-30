@@ -433,6 +433,14 @@ export class Replica<T extends object> {
     return { op: 'remove', id, v, ...metaFields(meta) };
   }
 
+  /** Forget the write stamped `v` where it waits for `id` to be created
+   *  again (see `remove`): it was refused. */
+  unpark(id: string, v: HLC): void {
+    const left = this.parked.get(id)?.filter((p) => compareHLC(p.v, v) !== 0);
+    if (left?.length) this.parked.set(id, left);
+    else this.parked.delete(id);
+  }
+
   /** Forget `id` entirely — document, stamps, overlays, parked patches and
    *  tombstone — as if this replica had never held it: nothing records that
    *  it was removed, and any later upsert (of whatever stamp) brings it

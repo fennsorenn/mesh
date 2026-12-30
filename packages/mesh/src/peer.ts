@@ -2019,10 +2019,7 @@ export class MeshPeer implements PeerCore {
       }
       return undefined;
     };
-    const moves = [
-      ...this.pendingAcks.values(),
-      ...[...this.forwardedAcks.values()].flatMap((f) => f.move ?? []),
-    ].filter((p) => p.write.op === 'move' && !p.yielded);
+    const moves = this.waitingMoves();
     // One that goes back may close another loop, with one before it.
     for (let on = loop(); on; on = loop()) {
       const i = moves.findLastIndex((p) => on!.has(p.id));
@@ -2031,6 +2028,25 @@ export class MeshPeer implements PeerCore {
       this.revertPending(p);
       p.yielded = true;
     }
+  }
+
+  /** Document `id` was only ever here: its create was refused. Unanswered
+   *  moves of ours below it will be too, and make way at once: below nothing,
+   *  no grant covers the document they moved. */
+  private yieldMovesInto(id: string): void {
+    for (const p of this.waitingMoves().reverse())
+      if (p.write.place?.parent?.id === id) {
+        this.revertPending(p);
+        p.yielded = true;
+      }
+  }
+
+  /** Moves of ours, or passed on by us, that await their answer and show. */
+  private waitingMoves(): (PendingAck | ForwardedMove)[] {
+    return [
+      ...this.pendingAcks.values(),
+      ...[...this.forwardedAcks.values()].flatMap((f) => f.move ?? []),
+    ].filter((p) => p.write.op === 'move' && !p.yielded);
   }
 
   indexUpsert(rtype: string, id: string, place: Place): void {
@@ -2144,7 +2160,8 @@ export class MeshPeer implements PeerCore {
         return `cycle: ${p.rtype} '${p.id}' is below ${col.rtype} '${id}'`;
       seen.add(cur);
     }
-    if (!col.replica.has(id)) return undefined;
+    // (Placed by an earlier op of the same set counts as held.)
+    if (!col.replica.has(id) && !live.parentOf?.(id)) return undefined;
     // Only the home knows for sure what isn't in its tree.
     if (live.decides && p.rtype !== HOME_RTYPE && !this.index.has(p.id))
       return `parent-unknown: ${p.rtype} '${p.id}'`;
@@ -2381,6 +2398,7 @@ export class MeshPeer implements PeerCore {
       }
       if (e.under) o.under = [...e.under, ...(o.under ?? [])];
     }
+    e.col.replica.unpark(e.id, stamp);
     const now = e.col.replica.captureState(e.id);
     return withoutWrite(now, e.pre, stamp) ?? undefined;
   }
@@ -4591,10 +4609,11 @@ export class MeshPeer implements PeerCore {
     for (const p of this.holders(col, id)) this.sendWhole(id, p);
   }
 
-  /** A create without an ack arrived from its writer: tell it how it went.
-   *  Nothing was stored if the document was removed since. If it was, the
-   *  writer gets it back once: it may have let go of it, had its parent been
-   *  removed and brought back meanwhile (else this changes nothing there). */
+  /** A create or a move without an ack arrived from its writer: tell it how
+   *  it went. Nothing was stored if the document was removed since. If it
+   *  was, the writer gets it back once: it may have let go of it, had its
+   *  parent been removed and brought back meanwhile (else this changes
+   *  nothing there). */
   private answerUnacked(
     peer: string,
     { col, env, guarded, decider, provisional }: {
@@ -4606,9 +4625,9 @@ export class MeshPeer implements PeerCore {
     }
   ): void {
     if (guarded || decider !== 'self' || peer !== env.origin) return;
-    if (env.op !== 'upsert' || env.path) return;
+    if (env.path || (env.op !== 'upsert' && env.op !== 'move')) return;
     if (!col.replica.has(env.id)) return this.tellIfGone(peer, col, env.id);
-    if (provisional && this.holders(col, env.id).includes(peer))
+    if ((provisional || env.op === 'move') && this.holders(col, env.id).includes(peer))
       this.sendWhole(env.id, peer);
   }
 
@@ -5925,6 +5944,9 @@ export class MeshPeer implements PeerCore {
       out.push({ rtype: d.rtype, id: d.id });
     }
     if (out.length) this.forgetDocs(out, { except: from, origin: from });
+    if (msg.refused)
+      for (const d of msg.docs)
+        if (!this.index.has(d.id)) this.yieldMovesInto(d.id);
   }
 
   /** Does an active subscription leg to `peer` select (col, id)? */
@@ -6259,6 +6281,7 @@ export class MeshPeer implements PeerCore {
     this.replaceRestored(col, id, p.unplace, p.preTomb);
     col.notify(restored, preChain);
     moved?.(restored);
+    if (!col.replica.has(id)) this.yieldMovesInto(id);
     this.flushShares();
   }
 
