@@ -1535,6 +1535,32 @@ export class MeshPeer implements PeerCore {
     }
   }
 
+  /** Take out of the open tx scope what was queued after `mark`. Returns a
+   *  function that queues it again, up to a later mark (none: the rest). */
+  private txHold(
+    mark: Map<string, number> | null
+  ): (upTo?: Map<string, number> | null) => void {
+    const out = this.txOut;
+    if (!out) return () => {};
+    const held = [...out].map(([peer, ops]) => {
+      const from = mark?.get(peer) ?? 0;
+      return { peer, from, ops: ops.splice(from) };
+    });
+    for (const { peer } of held) if (!out.get(peer)!.length) out.delete(peer);
+    return (upTo) => {
+      for (const h of held) {
+        const n = upTo ? (upTo.get(h.peer) ?? 0) - h.from : h.ops.length;
+        if (n <= 0) continue;
+        const ops = h.ops.splice(0, n);
+        h.from += ops.length;
+        if (!ops.length) continue;
+        const list = out.get(h.peer);
+        if (list) list.push(...ops);
+        else out.set(h.peer, ops);
+      }
+    };
+  }
+
   /** PeerCore: run an observer notification now, or once the tx being
    *  applied is all in. */
   notifyLater(fn: () => void): void {
@@ -4541,6 +4567,23 @@ export class MeshPeer implements PeerCore {
     }
   }
 
+  /** This peer, the home, took a create of `id` over its removal, by a peer
+   *  that still held it, and so where it sat there. Another move, or a
+   *  refusal of that one, may have it elsewhere at some peer: say where it
+   *  is. */
+  private placeAnew(col: AnyCollection, id: string): void {
+    const at = col.replica.placeOf(id);
+    const v = col.replica.rootStamp(id);
+    if (!at?.v || !v || compareHLC(at.v, v) === 0) return;
+    this.localWrite(col, {
+      op: 'move',
+      id,
+      channel: col.retainedChannel!,
+      place: { parent: at.parent, order: at.order },
+      undo: false,
+    });
+  }
+
   /** This peer, the home, took a create of `id`. Field writes that came
    *  while there was no document count now, and nobody else has them. */
   private tellParked(col: AnyCollection, id: string): void {
@@ -4710,6 +4753,8 @@ export class MeshPeer implements PeerCore {
             v: env.v,
             /** It created the document. */
             fresh: false,
+            /** What the set had queued to go out when this applied. */
+            queued: null as Map<string, number> | null,
             /** A restore: what came back. */
             back: undefined as NodeRef[] | undefined,
             /** Its validate's afterCommit callbacks. */
@@ -5021,6 +5066,7 @@ export class MeshPeer implements PeerCore {
           it.v = own ? this.clock.tick() : env.v;
           const pre = col.replica.captureState(env.id);
           const preTomb = this.tombPlace(env.id);
+          it.queued = this.txMark();
           const change = col.applyOp(
             env.op,
             env.id,
@@ -5050,18 +5096,7 @@ export class MeshPeer implements PeerCore {
               console.error(`[mesh] tap failed for ${env.rtype}:${env.id}:`, e);
           }
           if (set.failed !== undefined) throw new SetRefused(set.failed);
-          // Written anew over a removal, by a peer that still held it, and
-          // so where it sat there. Another move, or a refusal of that one,
-          // may have it elsewhere at some peer: say where it is.
-          const at = change.op === 'upsert' && col.replica.placeOf(env.id);
-          if (at && at.v && pre.tomb && compareHLC(at.v, it.v!) !== 0)
-            this.localWrite(col, {
-              op: 'move',
-              id: env.id,
-              channel: col.retainedChannel!,
-              place: { parent: at.parent, order: at.order },
-              undo: false,
-            });
+          if (change.op === 'upsert' && pre.tomb) this.placeAnew(col, env.id);
           if (set.failed !== undefined) throw new SetRefused(set.failed);
         }
         if (set.failed !== undefined) throw new SetRefused(set.failed);
@@ -5076,17 +5111,20 @@ export class MeshPeer implements PeerCore {
       return [];
     }
 
+    // What this peer wrote along with the set (what a removal took, a place
+    // it set right) goes on between the ops it belongs to: a document moved
+    // out before its parent went must not seem to go with it.
+    const queue = this.txHold(set.mark);
     for (const it of items) {
       const { col, env, data, corrected, change } = it;
+      const lost =
+        env.op === 'remove' && !change && col.replica.has(env.id);
       if (it.guarded)
         this.sendTo(senderId, {
           t: 'ack',
           opId: env.ack!,
           status: corrected ? 'corrected' : 'acked',
-          lost:
-            env.op === 'remove' && !change && col.replica.has(env.id)
-              ? true
-              : undefined,
+          lost: lost || undefined,
           back: it.back,
           value: corrected ? data : undefined,
           v: corrected ? it.v : undefined,
@@ -5096,9 +5134,14 @@ export class MeshPeer implements PeerCore {
         });
       if (!change) {
         if (it.provisional) this.indexRemove(env.id);
+        // Written again since: its remover let go of all it knew of it,
+        // the place too, which may be newer than that write.
+        if (lost && this.holders(col, env.id).includes(senderId))
+          this.sendWhole(env.id, senderId);
         this.answerUnacked(senderId, it);
         continue;
       }
+      queue(it.queued ?? new Map());
       const fwd: OpEnvelope =
         it.guarded && corrected
           ? { ...env, data, v: it.v, origin: this.id, ack: undefined }
@@ -5117,6 +5160,7 @@ export class MeshPeer implements PeerCore {
       if (it.fresh) this.tellParked(col, env.id);
       this.answerUnacked(senderId, it);
     }
+    queue();
     return this.closeSet(set);
   }
 
@@ -5215,6 +5259,7 @@ export class MeshPeer implements PeerCore {
         : env.op === 'move'
           ? this.holders(col, env.id)
           : undefined;
+    const anew = !it.guarded && col.replica.isTombstoned(env.id);
     const change = col.applyOp(
       env.op,
       env.id,
@@ -5245,6 +5290,8 @@ export class MeshPeer implements PeerCore {
     // anyway. data === env.data except for validated upserts, so this is a
     // no-op for patch/remove.
     this.relay(col, { ...env, data }, senderId, preRecipients, it.decider);
+    if (anew && change.op === 'upsert' && it.decider === 'self')
+      this.placeAnew(col, env.id);
     this.answerUnacked(senderId, it);
   }
 
