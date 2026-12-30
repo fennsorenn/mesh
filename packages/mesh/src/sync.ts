@@ -253,8 +253,7 @@ export type IsDescendant = (
 ) => boolean;
 
 /** Does a single grant authorize `need` on the target document? The root
- *  match compares ids only: the containment index is keyed by bare id, so a
- *  document that reuses its node's id (node_stream) counts as "at" the root. */
+ *  match compares ids only: ids are unique across types. */
 export function grantAllows(
   g: Grant,
   t: GrantTarget,
@@ -339,11 +338,3 @@ export function subscriptionMatches(
   if (!sub.root) return true;
   return id === sub.root.id || isDescendant(rtype, id, sub.root.id);
 }
-
-// --- Typed containment hierarchy (re-exported; see ./containment) -----------
-export {
-  ContainmentIndex,
-  type ContainmentSchema,
-  type SchemaProvider,
-  type StructuralCheck,
-} from './containment.js';

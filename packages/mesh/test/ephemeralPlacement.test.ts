@@ -1,31 +1,31 @@
 /**
  * An unstored document (a control command) is placed in the containment index
- * by the parent it carries, so a subtree subscription receives it.
+ * where its op puts it, so a subtree subscription receives it.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
-import { home, treeParent } from './grantShapes.js';
+import { home } from './grantShapes.js';
 
 interface Doc {
   id: string;
-  parentId?: string;
   [k: string]: unknown;
 }
 
+const parents = ['home', 'node'];
+const MODELS = {
+  node: { parents },
+  cmd: { channels: ['control'], parents },
+};
+const FRAMES = {
+  node: { parents },
+  frame: { channels: ['preview'], parents },
+};
+const node = (id: string) => ({ rtype: 'node', id });
+
 describe('unstored documents in a subtree', () => {
   it('a control write under a subscribed subtree reaches the subscriber', async () => {
-    const models = {
-      node: {
-        parent: (d: Doc) =>
-          d.parentId ? { rtype: 'node', id: d.parentId } : null,
-      },
-      cmd: {
-        channels: ['control'],
-        parent: (d: Doc) =>
-          d.parentId ? { rtype: 'node', id: d.parentId } : null,
-      },
-    };
+    const models = MODELS;
     const a = createMeshPeer({
       identity: { peerId: 'A' },
       models,
@@ -56,33 +56,21 @@ describe('unstored documents in a subtree', () => {
     });
     for (let i = 0; i < 5; i++) await lb.flush();
     await sub;
-    aCmd.set(
-      'inside',
-      '',
-      { id: 'inside', parentId: 'root' },
-      { channel: 'control' }
+    aCmd.create(
+      { id: 'inside' },
+      { channel: 'control', parent: node('root') }
     );
-    aCmd.set('outside', '', { id: 'outside' }, { channel: 'control' });
+    aCmd.create({ id: 'outside' }, { channel: 'control' });
     for (let i = 0; i < 5; i++) await lb.flush();
     expect(seen).toEqual(['inside']);
     // Placed only while routed: a command is not kept, so neither is its
     // index entry.
-    expect(a.parentIdOf('inside')).toBeNull();
-    expect(b.parentIdOf('inside')).toBeNull();
+    expect(a.tree.parentOf('inside')).toBeNull();
+    expect(b.tree.parentOf('inside')).toBeNull();
   });
 
-  it('leaves the entry of another type’s document with the same id alone', async () => {
-    const models = {
-      node: {
-        parent: (d: Doc) =>
-          d.parentId ? { rtype: 'node', id: d.parentId } : home('A'),
-      },
-      frame: {
-        channels: ['preview'],
-        parent: (d: Doc) =>
-          d.parentId ? { rtype: 'node', id: d.parentId } : null,
-      },
-    };
+  it('refuses one whose id another type’s document uses, here and off the wire', async () => {
+    const models = FRAMES;
     const a = createMeshPeer({ identity: { peerId: 'A' }, models });
     const b = createMeshPeer({ identity: { peerId: 'B' }, models });
     const lb = createLoopbackPair('A', 'B');
@@ -90,7 +78,7 @@ describe('unstored documents in a subtree', () => {
     b.addTransport(lb.b);
     const nodes = a.collection<Doc>('node');
     nodes.create({ id: 'root' });
-    nodes.create({ id: 'child', parentId: 'root' });
+    nodes.create({ id: 'child' }, { parent: node('root') });
     nodes.create({ id: 'other' });
     b.collection<Doc>('node');
     const seen: string[] = [];
@@ -104,34 +92,33 @@ describe('unstored documents in a subtree', () => {
     const sub = b.subscribe({ types: ['cmd', 'frame', 'node'] });
     for (let i = 0; i < 5; i++) await lb.flush();
     await sub;
-    expect(b.parentIdOf('child')).toBe('root');
-    // A frame keyed by the node's id, carrying another parent.
-    a.collection<Doc>('frame').set(
-      'child',
-      '',
-      { id: 'child', parentId: 'other' },
-      { channel: 'preview' }
+    expect(b.tree.parentOf('child')?.id).toBe('root');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const frames = a.collection<Doc>('frame');
+    const own = frames.create(
+      { id: 'child' },
+      { channel: 'preview', parent: node('other') }
     );
+    expect(await own.ack).toMatchObject({
+      status: 'rejected',
+      reason: expect.stringMatching(/^id-in-use: frame 'child'.* a node/),
+    });
+    // B holds a node A doesn't: A may send the frame, B drops it.
+    b.collection<Doc>('node').create({ id: 'bs' });
+    frames.create({ id: 'bs' }, { channel: 'preview', parent: node('other') });
+    frames.create({ id: 'f1' }, { channel: 'preview', parent: node('other') });
     for (let i = 0; i < 5; i++) await lb.flush();
-    expect(seen).toEqual(['child']);
+    expect(seen).toEqual(['f1']);
+    expect(errors.mock.calls.flat().join()).toMatch(/dropped an op of A/);
+    errors.mockRestore();
     for (const p of [a, b]) {
-      expect(p.parentIdOf('child')).toBe('root');
-      expect(p.isDescendant('child', 'root')).toBe(true);
+      expect(p.tree.parentOf('child')?.id).toBe('root');
+      expect(p.tree.isDescendant('child', 'root')).toBe(true);
     }
   });
 
   it('an addressed control write under the subtree reaches only its addressee', async () => {
-    const models = {
-      node: {
-        parent: (d: Doc) =>
-          d.parentId ? { rtype: 'node', id: d.parentId } : null,
-      },
-      cmd: {
-        channels: ['control'],
-        parent: (d: Doc) =>
-          d.parentId ? { rtype: 'node', id: d.parentId } : null,
-      },
-    };
+    const models = MODELS;
     const a = createMeshPeer({
       identity: { peerId: 'A' },
       models,
@@ -173,22 +160,17 @@ describe('unstored documents in a subtree', () => {
     };
     await flush();
     await Promise.all(subs);
-    aCmd.set(
-      'for-b',
-      '',
-      { id: 'for-b', parentId: 'root' },
-      { channel: 'control', to: 'B' }
+    aCmd.create(
+      { id: 'for-b' },
+      { channel: 'control', to: 'B', parent: node('root') }
     );
     await flush();
     expect(seen).toEqual({ B: ['for-b'], C: [] });
-    expect(a.parentIdOf('for-b')).toBeNull();
+    expect(a.tree.parentOf('for-b')).toBeNull();
   });
 
   it("a control write under a home-rooted grant reaches the server's tab", async () => {
-    const models = {
-      node: { parent: treeParent('S') },
-      cmd: { channels: ['control'], parent: treeParent('S') },
-    };
+    const models = MODELS;
     const s = createMeshPeer({ identity: { peerId: 'S' }, models });
     const t = createMeshPeer({ identity: { peerId: 'S#t' }, models });
     const lb = createLoopbackPair('S', 'S#t');
@@ -209,17 +191,15 @@ describe('unstored documents in a subtree', () => {
     const sub = t.subscribe({ types: ['cmd', 'node'] });
     for (let i = 0; i < 5; i++) await lb.flush();
     await sub;
-    sCmd.set('at-home', '', { id: 'at-home' }, { channel: 'control' });
-    sCmd.set(
-      'below',
-      '',
-      { id: 'below', parentId: 'n1' },
-      { channel: 'control' }
+    sCmd.create({ id: 'at-home' }, { channel: 'control' });
+    sCmd.create(
+      { id: 'below' },
+      { channel: 'control', parent: node('n1') }
     );
     for (let i = 0; i < 5; i++) await lb.flush();
     // Placed until egress ran, so the grant's root covered both.
     expect(seen).toEqual(['at-home', 'below']);
-    expect(s.parentIdOf('at-home')).toBeNull();
-    expect(s.parentIdOf('below')).toBeNull();
+    expect(s.tree.parentOf('at-home')).toBeNull();
+    expect(s.tree.parentOf('below')).toBeNull();
   });
 });

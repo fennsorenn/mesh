@@ -7,10 +7,9 @@
  * working next to it.
  *
  * ```ts
- * @model('scene', { lazy: true })
+ * @model('scene', { lazy: true, parents: ['project'] })
  * class Scene {
  *   @field('uuid') id!: string;
- *   @parent('project') @field('uuid') projectId!: string;
  *   @field('string') name!: string;
  *   @clockField() @field('timestamp') startEpoch!: number;
  *   static validate(doc: Scene, ctx: ValidateContext<Scene>): Scene { return doc; }
@@ -23,9 +22,9 @@ import type {
   LoadRequest,
   ModelDecl,
   ReadDecl,
+  ReadsContext,
   ValidateContext,
 } from './collection.js';
-import type { DocOp } from './wire.js';
 
 // Decorator metadata (`context.metadata`) needs `Symbol.metadata`, which
 // runtimes don't all ship yet. The compiled class reads it when the class is
@@ -61,8 +60,6 @@ export type FieldKind =
 export interface FieldDecl {
   name: string;
   kind: FieldKind;
-  /** The field holds the id of the parent document, of this type. */
-  parent?: string;
   /** The field holds a wall-clock time on the writer's clock (see
    *  `ModelDecl.clockFields`). */
   clock?: boolean;
@@ -73,6 +70,11 @@ export interface ModelOptions {
   lazy?: boolean;
   /** Allowed channels (`ModelDecl.channels`). */
   channels?: string[];
+  /** The types a document of this one may sit under (`ModelDecl.parents`);
+   *  default: a home only. */
+  parents?: string[];
+  /** Keep a sibling order (`ModelDecl.ordered`). */
+  ordered?: boolean;
 }
 
 /** A document's data: the class's fields without its methods. What is
@@ -91,23 +93,21 @@ export type ModelRead<C extends ModelClass> = C extends { instances: true }
   : ModelFields<InstanceType<C>>;
 
 /** A class decorated with `@model`, and the static members it may carry.
- *  The statics see the document's fields: checks and parents run on stored
- *  data, never on instances. */
+ *  The statics see the document's fields: checks run on stored data, never
+ *  on instances. */
 export interface ModelClass<T extends object = any> {
   new (...args: any[]): T;
   prototype: T;
   /** Reads return instances of the class (overrides the peer's
    *  `instances` setting; `true` also types reads as instances). */
   instances?: boolean;
-  /** The parent, when a `@parent` field can't express it. */
-  parent?(doc: ModelFields<T>): { rtype: string; id: string } | null;
   validate?(
     doc: ModelFields<T>,
     ctx: ValidateContext<ModelFields<T>>
   ): ModelFields<T>;
   reads?(
     doc: ModelFields<T>,
-    ctx: { prev?: ModelFields<T>; op: DocOp }
+    ctx: ReadsContext<ModelFields<T>>
   ): ReadDecl[];
   mountOf?(
     doc: ModelFields<T>
@@ -176,15 +176,6 @@ export function field(kind: FieldKind) {
   };
 }
 
-/** The field holds the id of the document's parent, of type `rtype`; an empty
- *  value makes the document a root. Combine with `@field` for the kind
- *  (default `'string'`). */
-export function parent(rtype: string) {
-  return (_v: undefined, ctx: ClassFieldDecoratorContext): void => {
-    fieldEntry(need(ctx.metadata), ctx.name).parent = rtype;
-  };
-}
-
 /** The field holds a wall-clock time (ms) on the writer's clock. Combine with
  *  `@field` for the kind (default `'timestamp'`). */
 export function clockField() {
@@ -215,33 +206,21 @@ export function modelOf<T extends object>(
     ...f,
     kind: f.kind || (f.clock ? 'timestamp' : 'string'),
   }));
-  const parents = fields.filter((f) => f.parent !== undefined);
-  if (parents.length > 1)
-    throw new Error(`${meta.rtype}: more than one @parent field`);
-  if (parents.length && cls.parent)
-    throw new Error(`${meta.rtype}: both a @parent field and a static parent`);
   type F = ModelFields<T>;
   const decl: ModelDecl<any> = { fields, ctor: cls };
-  const pf = parents[0];
-  if (pf) {
-    const rtype = pf.parent!;
-    decl.parentType = rtype;
-    decl.parent = (doc: F) => {
-      const id = (doc as Record<string, unknown>)[pf.name];
-      return typeof id === 'string' && id !== '' ? { rtype, id } : null;
-    };
-  } else if (cls.parent) decl.parent = (doc: F) => cls.parent!(doc);
   if (cls.validate)
     decl.validate = (doc: unknown, ctx: ValidateContext<F>) =>
       cls.validate!(doc as F, ctx);
   if (cls.mountOf) decl.mountOf = (doc: F) => cls.mountOf!(doc);
   if (cls.reads)
-    decl.reads = (doc: F, ctx: { prev?: F; op: DocOp }) => cls.reads!(doc, ctx);
+    decl.reads = (doc: F, ctx: ReadsContext<F>) => cls.reads!(doc, ctx);
   if (cls.load) decl.load = (req) => cls.load!(req);
   const clock = fields.filter((f) => f.clock).map((f) => f.name);
   if (clock.length) decl.clockFields = clock;
   if (meta.options.channels) decl.channels = [...meta.options.channels];
   if (meta.options.lazy) decl.lazy = true;
+  if (meta.options.parents) decl.parents = [...meta.options.parents];
+  if (meta.options.ordered !== undefined) decl.ordered = meta.options.ordered;
   if (cls.instances !== undefined) decl.instances = cls.instances;
   const out = { rtype: meta.rtype, decl };
   compiled.set(cls, out);

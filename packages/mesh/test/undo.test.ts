@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
-import { home, homeParent, RUCD } from './grantShapes.js';
+import { home, homeParent, RUCD, placed } from './grantShapes.js';
 
 interface Node {
   id: string;
@@ -211,11 +211,11 @@ function pair(opts?: {
     ackTimeoutMs: 60,
     undo: { policy: opts?.policy },
   });
-  const na = a.collection<Node>('node', {
+  const na = placed<Node>(a, 'node', {
     parent: homeParent('A'),
     validate: opts?.validateA,
   });
-  const nb = b.collection<Node>('node', { parent: homeParent('A') });
+  const nb = placed<Node>(b, 'node', { parent: homeParent('A') });
   a.grants.grant({
     grantee: 'B',
     root: home('A'),
@@ -534,10 +534,10 @@ describe('removeTree', () => {
       d.parentId ? { rtype: 'node', id: d.parentId } : home('S');
     const behParent = (d: D) =>
       d.nodeId ? { rtype: 'node', id: d.nodeId } : null;
-    const sn = s.collection<D>('node', { parent: nodeParent });
-    const sb = s.collection<D>('beh', { parent: behParent });
-    const tn = t.collection<D>('node', { parent: nodeParent });
-    const tb = t.collection<D>('beh', { parent: behParent });
+    const sn = placed<D>(s, 'node', { parent: nodeParent });
+    const sb = placed<D>(s, 'beh', { parent: behParent });
+    const tn = placed<D>(t, 'node', { parent: nodeParent });
+    const tb = placed<D>(t, 'beh', { parent: behParent });
     const all = (rtype: string) => ({ types: [rtype] });
     s.grants.grant({
       grantee: 'T',
@@ -578,7 +578,7 @@ describe('removeTree', () => {
     const p = createMeshPeer({ identity: { peerId: 'P' } });
     type D = { id: string; nodeId?: string };
     const nodes = p.collection<D>('node');
-    const behs = p.collection<D>('beh', {
+    const behs = placed<D>(p, 'beh', {
       parent: (d) => (d.nodeId ? { rtype: 'node', id: d.nodeId } : null),
     });
     nodes.create({ id: 'n' });

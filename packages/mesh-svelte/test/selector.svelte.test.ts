@@ -8,7 +8,7 @@ import {
   meshSubtree,
   meshValue,
 } from '../src/index.js';
-import { observerCount, solo, tick, type Note } from './helpers.js';
+import { at, observerCount, solo, tick, type Note } from './helpers.js';
 
 /** Run `read` inside an effect root, recording every value it observes. */
 function track<R>(read: () => R) {
@@ -112,14 +112,14 @@ describe('collection-shaped bindings', () => {
   it('meshSubtree / meshChildren / meshAll track structure', () => {
     const { notes } = solo();
     notes.create({ id: 'r', title: 'root' });
-    notes.create({ id: 'c1', title: 'c1', parentId: 'r' });
+    notes.create({ id: 'c1', title: 'c1' }, at('r'));
     const sub = meshSubtree(notes, 'r');
     const kids = meshChildren(notes, 'r');
     const all = meshAll(notes);
     const ts = track(() => sub.current.map((n) => n.id));
     const tk = track(() => kids.current.map((n) => n.id));
     const ta = track(() => all.current.length);
-    notes.create({ id: 'g1', title: 'g1', parentId: 'c1' });
+    notes.create({ id: 'g1', title: 'g1' }, at('c1'));
     flushSync();
     expect(ts.seen.at(-1)).toEqual(['r', 'c1', 'g1']);
     expect(tk.seen.at(-1)).toEqual(['c1']);

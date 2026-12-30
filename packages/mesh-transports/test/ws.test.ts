@@ -24,7 +24,7 @@ interface Node {
 const SERVER_ID = 'srv-1';
 /** Every node hangs off the server's home; the server's grant covers it. */
 const HOME = { rtype: 'home', id: SERVER_ID };
-const parent = () => HOME;
+const under = { parent: HOME };
 const GOOD_TOKEN = 'enrolled-token';
 const authenticate = ({ token }: { token: string }) => token === GOOD_TOKEN;
 
@@ -65,7 +65,7 @@ beforeAll(async () => {
     identity: { peerId: SERVER_ID },
     transports: [transport],
   });
-  serverNodes = backend.collection<Node>('node', { parent });
+  serverNodes = backend.collection<Node>('node');
   serverNodes.onCommitted((c) => {
     if (c.op === 'remove') db.delete(c.id);
     else db.set(c.id, c.doc as Node);
@@ -91,7 +91,7 @@ beforeAll(async () => {
       }),
     ],
   });
-  tabNodes = tab.collection<Node>('node', { parent });
+  tabNodes = tab.collection<Node>('node');
   await waitFor(() => tab.status().peers.some((p) => p.id === SERVER_ID));
 });
 
@@ -120,7 +120,7 @@ describe('ws transport pair', () => {
 
   it('tab creates flow home and removes propagate back', async () => {
     expect(
-      (await tabNodes.create({ id: 'n2', name: 'tab-made' }).ack).status
+      (await tabNodes.create({ id: 'n2', name: 'tab-made' }, under).ack).status
     ).toBe('acked');
     expect(db.get('n2')?.name).toBe('tab-made');
 
@@ -270,7 +270,7 @@ describe('ws transport: one socket per participant', () => {
           }),
         ],
       });
-      return { peer, nodes: peer.collection<Node>('node', { parent }) };
+      return { peer, nodes: peer.collection<Node>('node') };
     };
     const older = open();
     await older.peer.subscribe(sub);

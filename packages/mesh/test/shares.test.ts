@@ -107,7 +107,7 @@ describe('share documents from grant delivery', () => {
       await x.flush();
       const id = 'share:A:A';
       expect(x.shares.get(id)).toMatchObject({ root: home('A') });
-      expect(x.s.parentIdOf('A')).toBeNull();
+      expect(x.s.tree.parentOf('A')).toBeNull();
       expect(subs(x.atA)).toEqual([]);
     } finally {
       x.close();
@@ -210,8 +210,8 @@ describe('who decides the cached space', () => {
   it('the share stops the walk: A decides the space; the share is S’s', async () => {
     const x = await linked();
     try {
-      expect(x.s.parentIdOf('space')).toBe(SHARE_ID);
-      expect(x.t.parentIdOf('space')).toBe(SHARE_ID);
+      expect(x.s.tree.parentOf('space')?.id).toBe(SHARE_ID);
+      expect(x.t.tree.parentOf('space')?.id).toBe(SHARE_ID);
       for (const id of ['space', 'leaf']) {
         expect(x.s.deciderFor(x.sDocs, id)).toBe('A');
         expect(x.t.deciderFor(x.tDocs, id)).toBe('A');

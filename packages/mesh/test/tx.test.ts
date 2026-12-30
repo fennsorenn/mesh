@@ -11,7 +11,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { WriteOutcome } from '../src/collection.js';
 import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage, OpEnvelope } from '../src/wire.js';
-import { home } from './grantShapes.js';
+import { home, placed } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -90,12 +90,12 @@ async function star() {
     transports: [recording(sb.b, atB)],
     ackTimeoutMs: 500,
   });
-  const sDocs = s.collection<Doc>('doc', {
+  const sDocs = placed<Doc>(s, 'doc', {
     parent,
     validate: rule,
   });
-  const aDocs = a.collection<Doc>('doc', { parent });
-  const bDocs = b.collection<Doc>('doc', { parent });
+  const aDocs = placed<Doc>(a, 'doc', { parent });
+  const bDocs = placed<Doc>(b, 'doc', { parent });
   s.grants.grant(everything('S'));
   const flush = async () => {
     for (let i = 0; i < 8; i++) for (const p of pairs) await p.flush();
@@ -282,7 +282,7 @@ describe('tx: a batch travels as one message', () => {
       identity: { peerId: 'S#late' },
       transports: [lb.b],
     });
-    const lateDocs = late.collection<Doc>('doc', { parent });
+    const lateDocs = placed<Doc>(late, 'doc', { parent });
     await t.flush();
     void late.subscribe(subAll);
     await t.flush();
@@ -307,7 +307,7 @@ describe('tx: checks see the earlier ops of the set (ValidateContext.store)', ()
       ackTimeoutMs: 500,
     });
     const seen: (Doc | undefined)[] = [];
-    const sDocs = s.collection<Doc>('doc', {
+    const sDocs = placed<Doc>(s, 'doc', {
       parent,
       validate: (doc, ctx) => {
         const d = doc as Doc;
@@ -318,7 +318,7 @@ describe('tx: checks see the earlier ops of the set (ValidateContext.store)', ()
         return d;
       },
     });
-    const aDocs = a.collection<Doc>('doc', { parent });
+    const aDocs = placed<Doc>(a, 'doc', { parent });
     s.grants.grant(everything('S'));
     const flush = async () => {
       for (let i = 0; i < 8; i++) await lb.flush();
@@ -354,7 +354,11 @@ describe('tx: checks see the earlier ops of the set (ValidateContext.store)', ()
       t.flush
     );
     expect(out.every((o) => o.status === 'rejected')).toBe(true);
-    expect(t.seen).toEqual([undefined]);
+    // The mesh refuses it for where it sits; the type's check never runs.
+    expect(out[1]).toMatchObject({
+      reason: expect.stringMatching(/^parent-removed/),
+    });
+    expect(t.seen).toEqual([]);
     expect(t.sDocs.get('r')).toBeDefined();
   });
 
@@ -412,12 +416,12 @@ describe('tx: three hops (a space shared one way)', () => {
     });
     // The space hangs off S1's home: S1 decides it, wherever it is written.
     const s1Parent = (d: Doc) => (d.p ? { rtype: 'doc', id: d.p } : home('S1'));
-    const s1Docs = s1.collection<Doc>('doc', {
+    const s1Docs = placed<Doc>(s1, 'doc', {
       parent: s1Parent,
       validate: rule,
     });
-    const s2Docs = s2.collection<Doc>('doc', { parent: s1Parent });
-    const tDocs = t.collection<Doc>('doc', { parent: s1Parent });
+    const s2Docs = placed<Doc>(s2, 'doc', { parent: s1Parent });
+    const tDocs = placed<Doc>(t, 'doc', { parent: s1Parent });
     s1Docs.create({ id: 'space', name: 'space' });
     s1Docs.create({ id: 'old', p: 'space', name: 'old' });
     s1.grants.grant({

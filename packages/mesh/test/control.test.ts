@@ -11,7 +11,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent } from './grantShapes.js';
+import { home, homeParent, placed } from './grantShapes.js';
 
 interface Cmd {
   id: string;
@@ -40,7 +40,7 @@ function star(
   opts: { tabRights?: Record<string, boolean>; double?: string } = {}
 ) {
   const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [] });
-  const sCol = s.collection<Cmd>('cmd', {
+  const sCol = placed<Cmd>(s, 'cmd', {
     channels: ['control'],
     parent: homeParent('S'),
   });
@@ -61,7 +61,7 @@ function star(
       identity: { peerId: id },
       transports: [opts.double === name ? doubled(lb.b) : lb.b],
     });
-    const col = peer.collection<Cmd>('cmd', {
+    const col = placed<Cmd>(peer, 'cmd', {
       channels: ['control'],
       parent: homeParent('S'),
     });

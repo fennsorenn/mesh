@@ -23,7 +23,7 @@ import {
   type OpEnvelope,
 } from '../src/wire.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent, RUCD } from './grantShapes.js';
+import { home, homeParent, RUCD, placed } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -90,10 +90,10 @@ function square() {
     identity: { peerId: 'S2#b' },
     transports: [recorded(s2b.b, atB)],
   });
-  const s1Docs = s1.collection<Doc>('doc', { parent });
-  const s2Docs = s2.collection<Doc>('doc', { parent });
-  const aDocs = a.collection<Doc>('doc', { parent });
-  const bDocs = b.collection<Doc>('doc', { parent });
+  const s1Docs = placed<Doc>(s1, 'doc', { parent });
+  const s2Docs = placed<Doc>(s2, 'doc', { parent });
+  const aDocs = placed<Doc>(a, 'doc', { parent });
+  const bDocs = placed<Doc>(b, 'doc', { parent });
   // Each server's tabs may do everything at home; S1 shares its docs with S2.
   const s2Grant = s1.grants.grant(grant('S2', 'doc'));
   s1.grants.grant(grant('S1', 'doc'));
@@ -179,7 +179,7 @@ describe('sources follow grants', () => {
     });
     t.s1.addTransport(lbZ.a);
     t.a.addTransport(az.a);
-    z.collection<Doc>('doc', { parent });
+    placed<Doc>(z, 'doc', { parent });
     await t.flush();
     const s = await z.subscribe(sub('doc'));
     await t.flush();
@@ -325,9 +325,9 @@ describe('subscriptions survive reconnects', () => {
       identity: { peerId: 'S#t' },
       transports: [lb.b],
     });
-    const sd = s.collection<Doc>('doc', { parent: homeParent('S') });
+    const sd = placed<Doc>(s, 'doc', { parent: homeParent('S') });
     s.grants.grant(grant('S', 'doc', RUCD, 'S'));
-    const td = t.collection<Doc>('doc', { parent: homeParent('S') });
+    const td = placed<Doc>(t, 'doc', { parent: homeParent('S') });
     sd.create({ id: 'd1', x: 1 });
     await t.subscribe(sub('doc'));
     expect(td.get('d1')?.x).toBe(1);

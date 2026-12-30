@@ -3,6 +3,8 @@
  * home parents for collections that would otherwise be parentless, and
  * subscriptions by type.
  */
+import type { Collection, ModelDecl } from '../src/collection.js';
+import type { MeshPeer } from '../src/peer.js';
 import type { GrantInput, NodeRef, Rights } from '../src/sync.js';
 import type { SubscriptionRequest } from '../src/wire.js';
 
@@ -29,6 +31,35 @@ export const treeParent =
   (peerId: string, rtype = 'node') =>
   (d: { parentId?: string | null }): NodeRef =>
     d.parentId ? { rtype, id: d.parentId } : home(peerId);
+
+/** The types the test trees nest (what `placed` lets a type sit under). */
+const TEST_PARENTS = ['home', 'node', 'doc', 'note', 'project', 'scene'];
+
+/** A collection whose documents go where `parent` says when they are written
+ *  whole (`create`, `set` with no path, `put`), for tests that build a tree
+ *  from a field of their documents. The mesh sees an ordinary parent; a null
+ *  one is its default, the writer's home. */
+export function placed<T extends { id: string }>(
+  peer: MeshPeer,
+  rtype: string,
+  { parent, ...decl }: ModelDecl<T> & { parent: (d: T) => NodeRef | null }
+): Collection<T> {
+  const col = peer.collection<T>(rtype, { parents: TEST_PARENTS, ...decl });
+  const { create, put, set } = {
+    create: col.create.bind(col),
+    put: col.put.bind(col),
+    set: col.set.bind(col),
+  };
+  const at = (d: T) => parent(d) ?? undefined;
+  col.create = (d, o) => create(d, { parent: at(d), ...o });
+  col.set = (id, path, v, o) =>
+    path === '' ? col.create(v as T, o) : set(id, path, v, o);
+  col.put = (d, o) => {
+    const p = at(d);
+    return put(d, { place: p && { parent: p, order: '' }, ...o });
+  };
+  return col;
+}
 
 /** A grant to `grantee` on `types` everywhere under `peerId`'s home. */
 export const atHome = (

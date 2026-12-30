@@ -12,7 +12,7 @@ import type { WriteOutcome } from '../src/collection.js';
 import { SHARE_RTYPE, type ShareDoc } from '../src/share.js';
 import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
-import { home } from './grantShapes.js';
+import { home, placed } from './grantShapes.js';
 
 export interface Doc {
   id: string;
@@ -104,11 +104,11 @@ export async function linked(opts: { mount?: boolean; withC?: boolean } = {}) {
     transports: opts.withC ? [sc.b] : [],
     ackTimeoutMs: 500,
   });
-  const model = { parent, mountOf };
-  const aDocs = a.collection<Doc>('doc', model);
-  const sDocs = s.collection<Doc>('doc', model);
-  const tDocs = t.collection<Doc>('doc', model);
-  const cDocs = c.collection<Doc>('doc', model);
+  const model = { parent, mountOf, parents: ['home', 'doc', 'scene'] };
+  const aDocs = placed<Doc>(a, 'doc', model);
+  const sDocs = placed<Doc>(s, 'doc', model);
+  const tDocs = placed<Doc>(t, 'doc', model);
+  const cDocs = placed<Doc>(c, 'doc', model);
   aDocs.create({ id: 'space', name: 'space' });
   aDocs.create({ id: 'inner', p: 'space', name: 'inner' });
   aDocs.create({ id: 'leaf', p: 'inner', name: 'leaf' });

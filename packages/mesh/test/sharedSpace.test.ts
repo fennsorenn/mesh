@@ -15,7 +15,7 @@ import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import type { AppliedChange } from '../src/replica.js';
 import { SHARE_RTYPE } from '../src/share.js';
-import { atHome, atNode, home, RUCD } from './grantShapes.js';
+import { atHome, atNode, home, RUCD, placed } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -60,9 +60,9 @@ async function space() {
     transports: [s2b.b],
     ackTimeoutMs: 500,
   });
-  const s1Docs = s1.collection<Doc>('doc', { parent, validate: s1Rule });
-  const s2Docs = s2.collection<Doc>('doc', { parent });
-  const bDocs = b.collection<Doc>('doc', { parent });
+  const s1Docs = placed<Doc>(s1, 'doc', { parent, validate: s1Rule });
+  const s2Docs = placed<Doc>(s2, 'doc', { parent });
+  const bDocs = placed<Doc>(b, 'doc', { parent });
   const s1Saved: string[] = [];
   s1Docs.onCommitted((c: AppliedChange<Doc>) =>
     s1Saved.push(`${c.id}:${c.doc?.name}`)

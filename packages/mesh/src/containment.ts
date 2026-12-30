@@ -1,169 +1,192 @@
 /**
- * Typed containment index (permissioned-sync-mesh plan).
+ * The containment index: where every document this peer knows sits in the
+ * tree. A document's parent is mesh-managed (`Place`), a `{ rtype, id }`
+ * outside the app's fields, and may be of another type (a behavior under a
+ * scene node). Pure and transport-agnostic; the peer feeds it and asks it for
+ * tree reads, grant and subscription coverage, and who decides a write.
  *
- * A pure, transport-agnostic in-memory index over a **typed containment
- * hierarchy**: every entity declares a parent that may be a *different* type
- * (e.g. scene_node→scene_node, behaviour→scene_node, lane→track_clip). The host
- * injects a per-rtype schema (`parentField` / allowed `parentTypes` / `canBeRoot`
- * / order + scope fields); the index maintains `byId` + ordered `childrenOf` +
- * `roots` from a stream of upsert/remove ops, and exposes:
- *   - `isDescendant` — feeds the grant store's descendants axis,
- *   - `subtree` — the cross-type transitive closure (snapshots / subtree grants),
- *   - `checkStructural` — the integrity gate (parent-type / exists / acyclic) run
- *     on every inbound structural op, so a corrupt/buggy peer can't orphan a tree.
- *
- * Transport stays per-entity by id; this just *owns the index* so the grant
- * resolver, the scene tree, and snapshot gathering share one structure instead of
- * rebuilding `parentId→children` maps independently. Sibling order is a
- * fractional-index string (lexicographic), tiebroken by id.
+ * The index is keyed by id alone, across every type: a document whose id
+ * another type's document already uses is refused (`clash`). Siblings are
+ * kept sorted by their fractional order key, whatever their type, equal keys
+ * tied by id.
  */
+import type { HLC, NodeRef } from './sync.js';
 
-export interface ContainmentSchema {
-  /** Field on the entity DTO holding its parent id (e.g. 'parentId', 'nodeId').
-   *
-   *  Several fields may be given when an entity can hang off more than one kind
-   *  of owner — a track clip belongs to a scene node OR a compose layer — in
-   *  which case the first one present on the doc wins. */
-  parentField: string | string[];
-  /** rtypes a parent may be (cross-type containment). */
-  parentTypes: string[];
-  /** may this entity have a null parent (be a root)? */
-  canBeRoot: boolean;
-  /** field holding the fractional order key among siblings (optional). */
-  orderField?: string;
-  /** field that scopes roots (e.g. 'rootSceneNodeId') (optional). */
-  scopeField?: string;
+/** Where a document sits: its parent and its order key among the parent's
+ *  children. One unit with its own stamp, separate from the document's
+ *  fields, so the later of two concurrent moves wins whole and a field write
+ *  never undoes a move. */
+export interface Place {
+  /** `null` only for a `home` document, the root of its peer's tree. */
+  parent: NodeRef | null;
+  /** Fractional order key (fracIndex.ts) among all children of the parent;
+   *  '' for types that are not ordered. */
+  order: string;
+  /** The stamp of the write that placed it. */
+  v?: HLC;
 }
 
-/** Per-rtype schema lookup; `undefined` ⇒ the rtype has no containment rules. */
-export type SchemaProvider = (rtype: string) => ContainmentSchema | undefined;
-
-export interface StructuralCheck {
-  ok: boolean;
-  reason?: string;
+/** Tree reads, `peer.tree`. Ids are unique across types, so an id is enough;
+ *  what comes back names the type too. */
+export interface TreeApi {
+  /** The parent of `id`; null for a home, or a document this peer doesn't
+   *  hold. The root of a subtree another home shares with this peer sits
+   *  under its `share` document here. */
+  parentOf(id: string): NodeRef | null;
+  /** The children of `id` in sibling order; optionally of one type. */
+  children(id: string, rtype?: string): NodeRef[];
+  /** `id` and everything below it, parents before children. */
+  subtree(id: string): NodeRef[];
+  /** The ancestors of `id`, nearest first. */
+  ancestors(id: string): NodeRef[];
+  /** Is `id` below `ancestorId`? */
+  isDescendant(id: string, ancestorId: string): boolean;
 }
 
 interface IndexNode {
   rtype: string;
   id: string;
-  parentId: string | null;
+  parent: NodeRef | null;
   order: string;
-  scope: string | null;
-  data: unknown;
 }
 
-const get = (data: unknown, field?: string | string[]): unknown => {
-  if (!field) return undefined;
-  const d = data as Record<string, unknown>;
-  if (typeof field === 'string') return d[field];
-  for (const f of field) if (d[f] != null) return d[f];
-  return undefined;
-};
+/** Sibling order: key, then id (the tie of two concurrent inserts). */
+function before(a: { order: string; id: string }, b: IndexNode): boolean {
+  return a.order !== b.order ? a.order < b.order : a.id < b.id;
+}
 
-/** Sort comparator: fractional order key, then id (stable concurrent tiebreak). */
-function byOrder(a: IndexNode, b: IndexNode): number {
-  if (a.order !== b.order) return a.order < b.order ? -1 : 1;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+/** Index of the first of `list` (sorted) that is not before `n`. */
+function lowerBound(list: IndexNode[], n: { order: string; id: string }): number {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (before(list[mid], n as IndexNode)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 export class ContainmentIndex {
   private readonly nodes = new Map<string, IndexNode>();
-  /** parentId (or null for roots) → child ids */
-  private readonly children = new Map<string | null, Set<string>>();
-
+  /** parent id → its children, sorted. The parent itself need not be here. */
+  private readonly children = new Map<string, IndexNode[]>();
   /** Where a containment walk goes on from an id this index does not hold,
    *  or from a held root (null parent). Set by the host; the mesh maps a
    *  participant address to its server's address, so a participant's home
    *  counts as below its server's home. Affects coverage (isDescendant) only. */
-  outerParent?: (id: string) => string | undefined;
+  private readonly outerParent?: (id: string) => string | undefined;
 
-  constructor(
-    private readonly schema: SchemaProvider,
-    opts?: { outerParent?: (id: string) => string | undefined }
-  ) {
+  constructor(opts?: { outerParent?: (id: string) => string | undefined }) {
     this.outerParent = opts?.outerParent;
   }
 
-  /** The next id up a coverage walk from `id`: its parent, or for an unheld
-   *  id or a held root, `outerParent(id)`. */
-  private walkUp(id: string): string | null {
-    const n = this.nodes.get(id);
-    if (n && n.parentId !== null) return n.parentId;
-    return this.outerParent?.(id) ?? null;
+  /** The type of the document holding `id`, if it isn't `rtype`. */
+  clash(rtype: string, id: string): string | undefined {
+    const had = this.nodes.get(id)?.rtype;
+    return had !== undefined && had !== rtype ? had : undefined;
   }
 
-  /** Apply a create/update. Re-parents in the children map when the parent changed. */
-  upsert(rtype: string, id: string, data: unknown): void {
-    const s = this.schema(rtype);
-    const parentId = (get(data, s?.parentField) as string | null) ?? null;
-    const order = s?.orderField ? String(get(data, s.orderField) ?? '') : '';
-    const scope = (get(data, s?.scopeField) as string | null) ?? null;
-
+  /** Place (rtype, id), or move it. Throws if another type holds the id. */
+  set(rtype: string, id: string, parent: NodeRef | null, order = ''): void {
+    const other = this.clash(rtype, id);
+    if (other !== undefined) throw new Error(idInUse(rtype, id, other));
     const prev = this.nodes.get(id);
-    if (prev && prev.parentId !== parentId)
-      this.children.get(prev.parentId)?.delete(id);
-
-    this.nodes.set(id, { rtype, id, parentId, order, scope, data });
-    let set = this.children.get(parentId);
-    if (!set) this.children.set(parentId, (set = new Set()));
-    set.add(id);
+    if (prev) this.unlink(prev);
+    const node: IndexNode = { rtype, id, parent, order };
+    this.nodes.set(id, node);
+    if (!parent) return;
+    let list = this.children.get(parent.id);
+    if (!list) this.children.set(parent.id, (list = []));
+    list.splice(lowerBound(list, node), 0, node);
   }
 
   remove(id: string): void {
     const n = this.nodes.get(id);
     if (!n) return;
     this.nodes.delete(id);
-    this.children.get(n.parentId)?.delete(id);
+    this.unlink(n);
+  }
+
+  private unlink(n: IndexNode): void {
+    if (!n.parent) return;
+    const list = this.children.get(n.parent.id);
+    if (!list) return;
+    const i = lowerBound(list, n);
+    if (list[i] === n) list.splice(i, 1);
+    if (!list.length) this.children.delete(n.parent.id);
   }
 
   has(id: string): boolean {
     return this.nodes.has(id);
   }
-  byId(id: string): unknown | undefined {
-    return this.nodes.get(id)?.data;
-  }
   rtypeOf(id: string): string | undefined {
     return this.nodes.get(id)?.rtype;
   }
+  /** The parent's id; null for a root, undefined when `id` is not here. */
   parentOf(id: string): string | null | undefined {
-    return this.nodes.get(id)?.parentId;
+    const n = this.nodes.get(id);
+    return n && (n.parent?.id ?? null);
+  }
+  parentRefOf(id: string): NodeRef | null | undefined {
+    return this.nodes.get(id)?.parent;
+  }
+  orderOf(id: string): string | undefined {
+    return this.nodes.get(id)?.order;
   }
 
-  /** Direct children of `id`, ordered; optionally filtered to one rtype. */
+  /** Direct children of `id` in sibling order; optionally of one type. */
   childrenOf(id: string, type?: string): string[] {
-    return [...(this.children.get(id) ?? [])]
-      .map((cid) => this.nodes.get(cid))
-      .filter((n): n is IndexNode => !!n && (!type || n.rtype === type))
-      .sort(byOrder)
-      .map((n) => n.id);
-  }
-
-  /** Top-level entities (null parent), ordered; optionally within one scope. */
-  roots(scope?: string): string[] {
-    return [...(this.children.get(null) ?? [])]
-      .map((id) => this.nodes.get(id))
-      .filter(
-        (n): n is IndexNode => !!n && (scope === undefined || n.scope === scope)
-      )
-      .sort(byOrder)
-      .map((n) => n.id);
-  }
-
-  /** `id` + all descendants (cross-type transitive closure), in BFS order. */
-  subtree(id: string): string[] {
-    if (!this.nodes.has(id)) return [];
     const out: string[] = [];
-    const queue: string[] = [id];
-    while (queue.length) {
-      const cur = queue.shift()!;
-      out.push(cur);
-      for (const c of this.childrenOf(cur)) queue.push(c);
-    }
+    for (const n of this.children.get(id) ?? [])
+      if (!type || n.rtype === type) out.push(n.id);
     return out;
   }
 
-  /** Is `childId` at or below `ancestorId`? (rtype unused — containment is
-   *  cross-type; the arg keeps the {@link IsDescendant} signature.) */
+  /** The last child of `id`, of any type; `except` is skipped. */
+  lastChild(id: string, except?: string): string | undefined {
+    const list = this.children.get(id) ?? [];
+    for (let i = list.length - 1; i >= 0; i--)
+      if (list[i].id !== except) return list[i].id;
+    return undefined;
+  }
+
+  /** The siblings right before and after `id`; `except` is skipped. */
+  neighbours(id: string, except?: string): { prev?: string; next?: string } {
+    const n = this.nodes.get(id);
+    const list = (n?.parent && this.children.get(n.parent.id)) || [];
+    const i = n ? lowerBound(list, n) : 0;
+    if (!n || list[i] !== n) return {};
+    let p = i - 1;
+    let q = i + 1;
+    if (list[p]?.id === except) p--;
+    if (list[q]?.id === except) q++;
+    return { prev: list[p]?.id, next: list[q]?.id };
+  }
+
+  /** `id` + all descendants, across types, in BFS order. */
+  subtree(id: string): string[] {
+    if (!this.nodes.has(id)) return [];
+    const out = [id];
+    // Two optimistic moves can form a cycle until their home refuses one.
+    const seen = new Set(out);
+    for (let i = 0; i < out.length; i++)
+      for (const c of this.children.get(out[i]) ?? [])
+        if (!seen.has(c.id)) {
+          seen.add(c.id);
+          out.push(c.id);
+        }
+    return out;
+  }
+
+  /** The next id up a coverage walk from `id`: its parent, or for an unheld
+   *  id or a held root, `outerParent(id)`. */
+  private walkUp(id: string): string | null {
+    return this.nodes.get(id)?.parent?.id ?? this.outerParent?.(id) ?? null;
+  }
+
+  /** Is `childId` below `ancestorId`? (`rtype` is unused: containment spans
+   *  types; the argument keeps the `IsDescendant` signature.) */
   isDescendant = (
     _rtype: string,
     childId: string,
@@ -178,32 +201,9 @@ export class ContainmentIndex {
     }
     return false;
   };
+}
 
-  /** Integrity gate for an inbound create/reparent: parent-type allowed, parent
-   *  exists, and no cycle. Run alongside the grant (AuthZ) check; drop on !ok. */
-  checkStructural(
-    rtype: string,
-    id: string,
-    proposedParentId: string | null
-  ): StructuralCheck {
-    const s = this.schema(rtype);
-    if (!s) return { ok: true }; // no containment rules for this rtype
-    if (proposedParentId == null)
-      return s.canBeRoot
-        ? { ok: true }
-        : { ok: false, reason: `${rtype} requires a parent` };
-    const parent = this.nodes.get(proposedParentId);
-    if (!parent) return { ok: false, reason: 'parent does not exist' };
-    if (!s.parentTypes.includes(parent.rtype))
-      return {
-        ok: false,
-        reason: `parent type '${parent.rtype}' not allowed for '${rtype}'`,
-      };
-    if (
-      proposedParentId === id ||
-      this.isDescendant(rtype, proposedParentId, id)
-    )
-      return { ok: false, reason: 'would create a cycle' };
-    return { ok: true };
-  }
+/** Why a document whose id another type uses is refused. */
+export function idInUse(rtype: string, id: string, other: string): string {
+  return `id-in-use: ${rtype} '${id}' uses the id of a ${other}; ids are unique across types`;
 }

@@ -3,6 +3,7 @@
  * carry them opaquely. Reuses the HLC + subscription shapes from
  * ./sync.ts.
  */
+import type { Place } from './containment.js';
 import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
 export type DocOp = 'upsert' | 'patch' | 'remove';
@@ -18,6 +19,12 @@ export interface OpEnvelope {
   path?: string;
   data?: unknown;
   v?: HLC;
+  /** Where the document sits. On every whole-document upsert, so a receiver
+   *  that doesn't hold the document can place it; its stamp is `v` unless
+   *  it carries its own (a replace of a document placed earlier). Unstamped
+   *  ops carry it when their document isn't stored: a command, a stream
+   *  frame. */
+  at?: Place;
   /** originating participant (loop suppression; HLC tiebreak id). */
   origin: string;
   /** channel name. */
@@ -63,6 +70,8 @@ export interface SnapshotDoc {
    *  field edit newer than the root — one a subscriber missed while offline —
    *  would lose to the subscriber's copy of the whole document. */
   paths?: Record<string, HLC>;
+  /** Where the document sits, with its stamp. */
+  at?: Place;
 }
 
 export interface SnapshotTombstone {
@@ -149,6 +158,8 @@ export interface AckMsg {
   status: 'acked' | 'corrected' | 'rejected';
   value?: unknown;
   v?: HLC;
+  /** Where the authority has the document of `value`. */
+  at?: Place;
   reason?: string;
   /** The document the ack is about. Lets the egress filter project `value`
    *  down to what the requester may read (a rejected writer must not learn a
@@ -280,7 +291,7 @@ export interface VersionMsg {
 
 /** Version of the wire protocol. Bump it with any change to the messages or
  *  their meaning that an older peer would misread. */
-export const MESH_PROTOCOL = 6;
+export const MESH_PROTOCOL = 7;
 
 export type MeshMessage =
   | TxMsg

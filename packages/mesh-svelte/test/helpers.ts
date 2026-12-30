@@ -8,18 +8,16 @@ import {
 export interface Note {
   id: string;
   title: string;
-  parentId?: string | null;
   n?: number;
   [k: string]: unknown;
 }
 
-/** Notes form a tree; top-level notes hang off `home`'s home document,
- *  which makes that peer decide them. */
-export const modelsFor = (home: string): Record<string, ModelDecl<any>> => ({
-  note: {
-    parent: (d: Note) =>
-      d.parentId ? { rtype: 'note', id: d.parentId } : { rtype: 'home', id: home },
-  },
+/** Notes form a tree. */
+const MODELS: Record<string, ModelDecl<any>> = {
+  note: { parents: ['home', 'note'] },
+};
+export const at = (parentId: string) => ({
+  parent: { rtype: 'note', id: parentId },
 });
 
 const RUCD = { read: true, update: true, create: true, delete: true };
@@ -29,7 +27,7 @@ const RUCD = { read: true, update: true, create: true, delete: true };
 export function solo() {
   const peer = createMeshPeer({
     identity: { peerId: 'S' },
-    models: modelsFor('S'),
+    models: MODELS,
   });
   const notes = peer.collection<Note>('note');
   return { peer, notes };
@@ -40,12 +38,12 @@ export async function serverAndTab() {
   const link = createLoopbackPair('srv', 'srv#t');
   const srv = createMeshPeer({
     identity: { peerId: 'srv' },
-    models: modelsFor('srv'),
+    models: MODELS,
     transports: [link.a],
   });
   const tab = createMeshPeer({
     identity: { peerId: 'srv#t' },
-    models: modelsFor('srv'),
+    models: MODELS,
     transports: [link.b],
   });
   const srvNotes = srv.collection<Note>('note');

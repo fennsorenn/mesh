@@ -16,7 +16,7 @@ import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
 import { shareIdFor } from '../src/sync.js';
 import { SHARE_RTYPE } from '../src/share.js';
-import { atHome, home, RUCD } from './grantShapes.js';
+import { atHome, home, RUCD, placed } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -141,14 +141,14 @@ async function collab() {
       return d;
     };
   const open = (p: MeshPeer) => ({
-    projects: p.collection<Doc>('project', { parent: projectParent }),
-    scenes: p.collection<Doc>('scene', { parent: sceneParent }),
-    nodes: p.collection<Doc>('node', {
+    projects: placed<Doc>(p, 'project', { parent: projectParent }),
+    scenes: placed<Doc>(p, 'scene', { parent: sceneParent }),
+    nodes: placed<Doc>(p, 'node', {
       parent: nodeParent,
       validate: watch(p),
     }),
-    vps: p.collection<Doc>('vp', { parent: vpParent }),
-    ros: p.collection<Doc>('ro', { parent: roParent, channels: ['runtime'] }),
+    vps: placed<Doc>(p, 'vp', { parent: vpParent }),
+    ros: placed<Doc>(p, 'ro', { parent: roParent, channels: ['runtime'] }),
   });
   const A = open(a);
   const B = open(b);
@@ -216,7 +216,7 @@ async function collab() {
 describe('homeOf', () => {
   function solo() {
     const p = createMeshPeer({ identity: { peerId: 'P' } });
-    const docs = p.collection<Doc>('doc', {
+    const docs = placed<Doc>(p, 'doc', {
       parent: (d) =>
         d.parentId
           ? { rtype: 'doc', id: d.parentId }
@@ -239,14 +239,17 @@ describe('homeOf', () => {
     expect(p.homeOf('doc', 'under')).toBe('Q');
   });
 
-  it('is undefined for a dangling parent, a non-home root, an unknown doc and a cycle', () => {
+  it('is undefined for a dangling parent and an unknown doc; a cycle is refused', async () => {
     const { p, docs } = solo();
     docs.create({ id: 'cached', parentId: 'elsewhere' });
-    docs.create({ id: 'root' });
     docs.create({ id: 'x', parentId: 'y' });
-    docs.create({ id: 'y', parentId: 'x' });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await docs.create({ id: 'y', parentId: 'x' }).ack).toMatchObject({
+      status: 'rejected',
+      reason: expect.stringMatching(/^cycle/),
+    });
+    errors.mockRestore();
     expect(p.homeOf('doc', 'cached')).toBeUndefined();
-    expect(p.homeOf('doc', 'root')).toBeUndefined();
     expect(p.homeOf('doc', 'nope')).toBeUndefined();
     expect(p.homeOf('doc', 'x')).toBeUndefined();
   });
@@ -261,8 +264,8 @@ describe('deciderFor: the home of the tree', () => {
     // B and T hold S without its project: a cached subtree, placed under
     // B's share document for it, whose home decides it.
     const shareId = shareIdFor('A', 'S');
-    expect(x.b.parentIdOf('S')).toBe(shareId);
-    expect(x.t.parentIdOf('S')).toBe(shareId);
+    expect(x.b.tree.parentOf('S')?.id).toBe(shareId);
+    expect(x.t.tree.parentOf('S')?.id).toBe(shareId);
     expect(x.b.homeOf('node', 'N')).toBe('A');
     expect(x.b.deciderFor(x.B.nodes, 'N')).toBe('A');
     expect(x.t.deciderFor(x.T.nodes, 'N')).toBe('A');
@@ -510,8 +513,8 @@ describe('a subtree cached under grants from two issuers', () => {
       for (let i = 0; i < 12; i++) for (const p of pairs) await p.flush();
     };
     const open = (p: MeshPeer) => ({
-      scenes: p.collection<Doc>('scene', { parent: sceneParent }),
-      nodes: p.collection<Doc>('node', { parent: nodeParent }),
+      scenes: placed<Doc>(p, 'scene', { parent: sceneParent }),
+      nodes: placed<Doc>(p, 'node', { parent: nodeParent }),
     });
     const A = open(a);
     const C = open(c);
@@ -541,7 +544,7 @@ describe('a subtree cached under grants from two issuers', () => {
       const shares = b.collection(SHARE_RTYPE);
       expect(shares.get(shareIdFor('A', 'S'))).toBeTruthy();
       expect(shares.get(shareIdFor('C', 'S'))).toBeTruthy();
-      expect(b.parentIdOf('S')).toBe(shareIdFor('A', 'S'));
+      expect(b.tree.parentOf('S')?.id).toBe(shareIdFor('A', 'S'));
       expect(b.deciderFor(B.nodes, 'N')).toBe('A');
       expect(b.deciderFor(B.nodes, 'N')).toBe('A');
       const overlaps = warn.mock.calls.filter((args) =>
@@ -553,7 +556,7 @@ describe('a subtree cached under grants from two issuers', () => {
       a.grants.revoke(a.grants.list()[0].id);
       await flush();
       expect(shares.get(shareIdFor('A', 'S'))).toBeUndefined();
-      expect(b.parentIdOf('S')).toBe(shareIdFor('C', 'S'));
+      expect(b.tree.parentOf('S')?.id).toBe(shareIdFor('C', 'S'));
       expect(b.deciderFor(B.nodes, 'N')).toBe('C');
     } finally {
       warn.mockRestore();

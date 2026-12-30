@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
+import { placed } from './grantShapes.js';
 
 interface Doc {
   id: string;
@@ -23,8 +24,8 @@ function pair() {
   const lb = createLoopbackPair('A', 'S');
   const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
   const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [lb.b] });
-  const aDocs = a.collection<Doc>('doc', { parent });
-  const sDocs = s.collection<Doc>('doc', { parent });
+  const aDocs = placed<Doc>(a, 'doc', { parent });
+  const sDocs = placed<Doc>(s, 'doc', { parent });
   aDocs.create({ id: 'space' });
   aDocs.create({ id: 'inner', p: 'space' });
   const flush = async () => {

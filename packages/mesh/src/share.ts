@@ -66,7 +66,7 @@ export interface ShareDoc {
  *  binding may persist it like any other type. */
 export const SHARE_MODEL: ModelDecl<ShareDoc> = {
   channels: ['committed'],
-  parent: (d) => ({ rtype: HOME_RTYPE, id: d.holder }),
+  parents: [HOME_RTYPE],
   // Only the holder writes its shares (the mesh does, from grant delivery).
   validate: (doc, { origin }) => {
     const d = doc as ShareDoc;

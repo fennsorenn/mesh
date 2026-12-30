@@ -8,12 +8,13 @@
  *
  * Documents must carry a string `id` field — it is the replica key.
  */
-import type { HLC } from './sync.js';
+import type { HLC, NodeRef } from './sync.js';
 import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
 import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
 import type { DocOp } from './wire.js';
 import type { FieldDecl } from './model.js';
+import type { Place, TreeApi } from './containment.js';
 
 export type WriteOutcome =
   | { status: 'acked' }
@@ -50,6 +51,18 @@ export interface WriteOpts {
   to?: string;
 }
 
+/** Where a new document goes. */
+export interface PlaceOpts {
+  /** The parent document; default: the home (see `MeshPeer.homeId`), if the
+   *  type may sit there. */
+  parent?: NodeRef;
+  /** Right before this sibling. Without `before` or `after`, the document
+   *  goes after the parent's last child, whatever its type. */
+  before?: string;
+  /** Right after this sibling. */
+  after?: string;
+}
+
 /** What a validator knows about the write it is checking. */
 export interface ValidateContext<T> {
   /** The participant the write originated on (this peer's own id for local
@@ -58,6 +71,9 @@ export interface ValidateContext<T> {
   /** The committed document before this write, if this peer held one (inside
    *  a set: as the set's earlier ops leave it). */
   prev: T | undefined;
+  /** The parent the write leaves the document under (`null` for a `home`
+   *  document; undefined when this peer doesn't know the document). */
+  parent: NodeRef | null | undefined;
   /** Does this peer decide the write (it is, or stands for, the home of the
    *  document's tree; see `MeshPeer.deciderFor`)? Checks that only the home
    *  makes test it; corrections every peer applies (e.g. localizing a path)
@@ -83,21 +99,23 @@ export interface StoreView {
    *  excluded), of `rtype` when given. Inside a set: its creates included,
    *  its removes left out. */
   descendants(rootId: string, rtype?: string): string[];
+  /** The parent of a committed document; undefined if absent or removed. */
+  parentOf(rtype: string, id: string): NodeRef | null | undefined;
 }
 
 /** What every peer knows about a document type: declared once, shared by all
  *  peers that open the collection (see {@link MeshPeerConfig.models}). */
 export interface ModelDecl<T extends object = Record<string, unknown>> {
-  /** Containment feed for tree reads + descendant-scoped grants: the
-   *  document this one sits in. The mesh reads the parent's `id` for
-   *  containment (the index is keyed by id across every type) and its
-   *  `rtype` to recognise a home: who decides a write is the home of the
-   *  document's tree (`MeshPeer.deciderFor`).
-   *  `null` makes the document a root of its own. The built-in `home` type
-   *  (home.ts) is the root of each peer's tree: an app hangs its root-level
-   *  types, and child types of a home, off it with
-   *  `{ rtype: 'home', id: <peer id> }`. */
-  parent?: (doc: T) => { rtype: string; id: string } | null;
+  /** The types a document of this one may sit under. A document's parent
+   *  is mesh-managed: given at `create`, read through `peer.tree`, never an
+   *  app field. A create or move under any other type is refused. Default:
+   *  `['home']`, the built-in root type of each peer's tree (home.ts). Who
+   *  decides a write is the home the document's tree ends at. */
+  parents?: readonly string[];
+  /** Keep a sibling order (default true): every document gets an order key
+   *  among all children of its parent, whatever their type. Always off for a
+   *  type with no retained channel (commands, stream frames). */
+  ordered?: boolean;
   /** Checks — and may correct — the document a committed write would leave
    *  behind. It always receives the whole composed document, whatever shape
    *  the write had (create, whole document, or one path), on every peer: for
@@ -131,12 +149,9 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
   instances?: boolean;
   /** A load boundary on a peer that loads (see lazy.ts). */
   lazy?: boolean;
-  /** The type of this type's parent, when it is always the same: how the
-   *  mesh knows a type sits below a lazy one (set by `@parent`). */
-  parentType?: string;
   /** What a check of this type reads beyond the document, loaded before it
    *  runs on a peer that loads (lazy.ts). */
-  reads?: (doc: T, ctx: { prev?: T; op: DocOp }) => ReadDecl[];
+  reads?: (doc: T, ctx: ReadsContext<T>) => ReadDecl[];
   /** This type's own loader: `undefined` hands the request to the peer's
    *  loader, `null` means the document does not exist (lazy.ts). */
   load?: (
@@ -149,6 +164,14 @@ export interface ReadDecl {
   rtype: string;
   id: string;
   scope?: 'node' | 'subtree';
+}
+
+/** What `ModelDecl.reads` knows about the write. */
+export interface ReadsContext<T> {
+  prev?: T;
+  op: DocOp;
+  /** The parent the write leaves the document under. */
+  parent?: NodeRef | null;
 }
 
 /** What a loader is asked to bring into memory (lazy-types.md). */
@@ -170,6 +193,10 @@ export interface LocalWrite {
   path?: string;
   data?: unknown;
   channel: string;
+  /** Where to put the document (create). */
+  at?: PlaceOpts;
+  /** The exact place (hydration, undo, and what `at` resolved to). */
+  place?: Place;
   /** false = do not log an undo entry for this write (see WriteOpts.undo). */
   undo?: boolean;
   /** hydration: apply with this restored stamp; never acked; taps skip it. */
@@ -200,26 +227,17 @@ export interface PeerCore {
   /** Can a write to `decider` leave this peer right now (it is 'self', or
    *  there is a link toward it)? */
   reachable(decider: string): boolean;
-  childrenIds(id: string, rtype: string): string[];
-  subtreeIds(rootId: string): string[];
-  parentIdOf(id: string): string | null;
-  isDescendant(childId: string, ancestorId: string): boolean;
+  readonly tree: TreeApi;
   /** Is this peer the home of document (rtype, id) — its tree ends at this
    *  peer's home, or at no home this peer can find? */
   isOwnHome(rtype: string, id: string): boolean;
   /** A stamped change to (rtype, id) was applied here (see
    *  `MeshPeer` OutSub.touched). */
   noteTouched(rtype: string, id: string): void;
-  indexUpsert(
-    rtype: string,
-    id: string,
-    parent: { rtype: string; id: string } | null
-  ): void;
-  placeByParent(
-    rtype: string,
-    id: string,
-    parent: { rtype: string; id: string }
-  ): boolean;
+  indexUpsert(rtype: string, id: string, place: Place): void;
+  placeUnstored(rtype: string, id: string, place: Place): boolean;
+  /** The type whose document already uses `id`, if it isn't `rtype`. */
+  idClash(rtype: string, id: string): string | undefined;
   /** Take `id` out of the containment index — with `rtype`, only if the
    *  entry is of that type (an id another type's document holds stays). */
   indexRemove(id: string, rtype?: string): void;
@@ -307,11 +325,12 @@ export class Collection<T extends object> {
     return this.replica.ids().map((id) => this.out(this.replica.get(id)) as T);
   }
 
+  /** Direct children of `id` in this collection, in sibling order. */
   children(id: string): T[] {
     this.peer.lazyList?.(id);
-    return this.peer
-      .childrenIds(id, this.rtype)
-      .map((cid) => this.out(this.replica.get(cid)))
+    return this.peer.tree
+      .children(id, this.rtype)
+      .map((c) => this.out(this.replica.get(c.id)))
       .filter((d): d is T => d !== undefined);
   }
 
@@ -319,9 +338,9 @@ export class Collection<T extends object> {
    *  including the root itself when it belongs to this collection. */
   subtree(rootId: string): T[] {
     this.peer.lazyList?.(rootId);
-    return this.peer
-      .subtreeIds(rootId)
-      .map((sid) => this.out(this.replica.get(sid)))
+    return this.peer.tree
+      .subtree(rootId)
+      .map((d) => this.out(this.replica.get(d.id)))
       .filter((d): d is T => d !== undefined);
   }
 
@@ -354,11 +373,15 @@ export class Collection<T extends object> {
 
   // --- writes ----------------------------------------------------------------
 
-  create(doc: T, opts?: WriteOpts): WriteHandle {
+  /** Put `doc` into the tree: under `opts.parent` (default: the home), at
+   *  the given position (default: last). Creating an id that exists replaces
+   *  the document, and moves it only if `opts` says where to. */
+  create(doc: T, opts?: WriteOpts & PlaceOpts): WriteHandle {
     return this.peer.localWrite(this, {
       op: 'upsert',
       id: this.idOf(doc),
       data: this.plain(doc),
+      at: placeOpts(opts),
       channel: this.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
@@ -403,13 +426,13 @@ export class Collection<T extends object> {
   request(
     id: string,
     data: unknown,
-    opts: { to: string; channel?: string; timeoutMs?: number }
+    opts: { to: string; channel?: string; timeoutMs?: number; parent?: NodeRef }
   ): Promise<RequestOutcome> {
     const channel = opts.channel ?? 'control';
     this.requireUnstamped(channel, 'request');
     return this.peer.request(
       this,
-      { op: 'upsert', id, data, channel, to: opts.to },
+      { op: 'upsert', id, data, channel, to: opts.to, at: placeOpts(opts) },
       opts.timeoutMs ?? 5000
     );
   }
@@ -439,10 +462,15 @@ export class Collection<T extends object> {
   }
 
   /** Hydrate one doc with its restored stamp (durable peers, boot).
+   *  `place`: where it sat, as `AppliedChange.place` reported it; without
+   *  it the document goes under this peer's home.
    *  `paths`: the per-field stamps it had (`Replica.pathStampsOf`), for a
    *  host that stored them (a persisted cache); without them every field
    *  carries the root stamp. */
-  put(doc: T, opts: { v: HLC; paths?: Record<string, HLC> }): void {
+  put(
+    doc: T,
+    opts: { v: HLC; paths?: Record<string, HLC>; place?: Place }
+  ): void {
     const id = this.idOf(doc);
     this.peer.localWrite(this, {
       op: 'upsert',
@@ -450,6 +478,7 @@ export class Collection<T extends object> {
       data: this.plain(doc),
       channel: this.requireRetained('put'),
       hydrateV: opts.v,
+      place: opts.place,
     });
     if (opts.paths) this.replica.restorePathStamps(id, opts.v, opts.paths);
   }
@@ -526,19 +555,17 @@ export class Collection<T extends object> {
     path: string | undefined,
     data: unknown,
     v: HLC | undefined,
-    meta: ApplyMeta
+    meta: ApplyMeta,
+    place?: Place
   ): AppliedChange<T> | null {
     if (v === undefined) {
       // An unstored document (a command, a stream frame) is placed by the
-      // parent it carries, so subtree subscriptions and grants match it —
-      // unless another type's document holds the id (see placeByParent). A
+      // parent its op names, so subtree subscriptions and grants match it. A
       // preview over a stored document keeps the stored document's place. In
       // a collection with no retained channel the peer takes the entry out
       // again once the op has been routed.
-      if (!path && data && !this.replica.has(id)) {
-        const parent = this.cfg.parent?.(data as T);
-        if (parent) this.peer.placeByParent(this.rtype, id, parent);
-      }
+      if (place && !this.replica.has(id))
+        this.peer.placeUnstored(this.rtype, id, place);
       const change = this.replica.ephemeral(id, path ?? '', data, meta);
       // A collection with no retained channel carries commands or stream
       // frames: delivered to observers, never kept. An overlay only means
@@ -561,7 +588,9 @@ export class Collection<T extends object> {
         this.peer.indexRemove(id, this.rtype);
       }
     } else if (op === 'upsert') {
-      change = this.replica.upsert(id, data as T, v, meta);
+      // The last guard: writers are told why before it gets here.
+      if (this.peer.idClash(this.rtype, id) !== undefined) return null;
+      change = this.replica.upsert(id, data as T, v, meta, place);
     } else {
       change =
         path !== undefined && path !== ''
@@ -569,11 +598,9 @@ export class Collection<T extends object> {
           : this.replica.mergePatch(id, data, v, meta);
     }
     if (!change) return null;
-    if (op !== 'remove') {
-      const doc = this.replica.raw(id);
-      if (doc !== undefined)
-        this.peer.indexUpsert(this.rtype, id, this.cfg.parent?.(doc) ?? null);
-    }
+    // A field write leaves the document where it is.
+    if (op === 'upsert' && change.place)
+      this.peer.indexUpsert(this.rtype, id, change.place);
     if (this.cfg.mountOf)
       this.peer.noteMount(this.rtype, id, this.replica.raw(id));
     this.peer.noteTouched(this.rtype, id);
@@ -642,7 +669,10 @@ export class Collection<T extends object> {
     doc: unknown,
     origin: string,
     prev: T | undefined,
-    extras: Pick<ValidateContext<T>, 'decides' | 'store' | 'afterCommit'>
+    extras: Pick<
+      ValidateContext<T>,
+      'parent' | 'decides' | 'store' | 'afterCommit'
+    >
   ): T {
     return this.cfg.validate
       ? this.cfg.validate(doc, { origin, prev, ...extras })
@@ -672,7 +702,7 @@ export class Collection<T extends object> {
         const root = o.sel.subtree;
         const inSubtree = preChain
           ? preChain.includes(root)
-          : change.id === root || this.peer.isDescendant(change.id, root);
+          : change.id === root || this.peer.tree.isDescendant(change.id, root);
         if (inSubtree) o.cb(change);
       }
     }
@@ -683,13 +713,13 @@ export class Collection<T extends object> {
   ancestorChain(id: string): string[] {
     const chain = [id];
     const seen = new Set<string>([id]);
-    let cur: string | null = this.peer.parentIdOf(id);
+    let cur = this.peer.tree.parentOf(id)?.id;
     while (cur && !seen.has(cur)) {
       chain.push(cur);
       seen.add(cur);
-      const up = this.peer.parentIdOf(cur);
-      if (up !== null) {
-        cur = up;
+      const up = this.peer.tree.parentOf(cur);
+      if (up) {
+        cur = up.id;
         continue;
       }
       // An ancestor removed a moment ago (a removal that sweeps its
@@ -739,4 +769,11 @@ export class Collection<T extends object> {
       throw new Error(`${this.rtype}: ${what} requires a retained channel`);
     return this.retainedChannel;
   }
+}
+
+/** The placement part of a write's options, if it has one. */
+function placeOpts(o?: PlaceOpts): PlaceOpts | undefined {
+  if (!o || (!o.parent && o.before === undefined && o.after === undefined))
+    return undefined;
+  return { parent: o.parent, before: o.before, after: o.after };
 }
