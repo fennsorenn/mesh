@@ -15,13 +15,14 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Grants as (root, types, rights) with delegation chains, one egress filter | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#grants) |
 | Caches follow their subscriptions (complete snapshots, drops) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#caches-follow-their-subscriptions) |
 | Shares and mounts (built-in `share` document, `mountOf`) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#shares-and-mounts) |
-| Version check (`MESH_PROTOCOL` + app `modelsVersion`) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#compatibility-check-version-message) |
+| Version check (`MESH_PROTOCOL` + a hash of the declarations, with the app's optional `modelsVersion`; hash unreleased) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#compatibility-check-version-message) |
 | Blobs: content-addressed, streaming, ranged stores, binary frames with flow control, caller cancellation | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` (`./pacing`) | implemented | [modules/mesh.md](modules/mesh.md#blobs) |
 | Transports: WS server/client, tab↔tab WebRTC (redial backoff, `maxRedialMs`), `browserTransports` helper | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#direct-links-tabs) |
 | React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
 | Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
 | Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#lazy-loading) |
-| Class-based models (`@model`, `@field`; optional instances) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#two-forms-a-record-or-a-class) |
+| Class-based models (`@model`, `@field`; optional instances) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#model-classes) |
+| Declared types (0.4, M2): classes only, all open at creation, unknown types refused with an error; models that extend each other, abstract models | `@fennsorenn/mesh` | implemented (on `feature/mesh-0.4-models`, unreleased) | [modules/mesh.md](modules/mesh.md#models-that-extend-each-other) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
@@ -69,8 +70,8 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
 - Grants are explicit (root, types, rights) whitelists, per document, with no
   field-level grants and no re-sharing; delegation chains narrow a server's
   grant per tab (**decided**, user, 2026-12-23).
-- Peers upgrade together: a link is used only when protocol and models versions
-  match (**decided**, user, 2026-12-23).
+- Peers upgrade together: a link is used only when the protocol and a hash of
+  the declarations match (**decided**, user, 2026-12-23; the hash 2026-12-31).
 - Lazy loading is a per-type property at node/subtree granularity
   (**decided**, user, 2026-12-24; [plans/lazy-types.md](plans/lazy-types.md)).
 - The package carries its own core sync model (`sync.ts`, `containment.ts`,

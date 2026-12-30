@@ -22,7 +22,7 @@ Mirrors the `@fennsorenn/mesh-react` surface for Svelte 5 runes. Peer dependency
 | `useMeshField(col, id, path, fallback, opts)` | `meshField(...)` / `new MeshField(...)` | `{ value (get/set), editing, preview, commit, set, attrs() }` |
 | `useMeshStatus(peer)` | `meshStatus(peer)` | `{ current: MeshStatus }` |
 | `useCanWrite(peer, col)` | `meshCanWrite(peer, col)` | `{ current: boolean }` |
-| `<MeshProvider peer>` / `useMesh()` / `useCollection(rtype)` / `useMeshCanWrite(col)` | `setMeshContext(peer)` / `getMesh()` / `getCollection(rtype)` / `getCanWrite(col)` | — |
+| `<MeshProvider peer>` / `useMesh()` / `useCollection(Class)` / `useMeshCanWrite(col)` | `setMeshContext(peer)` / `getMesh()` / `getCollection(Class)` / `getCanWrite(col)` | — |
 
 ## Patterns
 
@@ -41,7 +41,7 @@ id, create the binding inside `$derived`:
 <script lang="ts">
   import { getCollection, meshDoc, meshField } from '@fennsorenn/mesh-svelte';
   let { id } = $props();
-  const notes = getCollection<Note>('note');
+  const notes = getCollection(Note);
   const doc = $derived(meshDoc(notes, id));
   const title = $derived(meshField(notes, id, 'title', ''));
 </script>
