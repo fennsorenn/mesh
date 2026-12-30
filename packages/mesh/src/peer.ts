@@ -2362,13 +2362,25 @@ export class MeshPeer implements PeerCore {
   /** `env` arrived for a document that an unanswered removal (or restore)
    *  took along here: keep it in case that is taken back. */
   private noteUnder(env: OpEnvelope): void {
-    for (const { carried } of [
+    const v = env.at?.v ?? env.v;
+    for (const w of [
       ...this.pendingAcks.values(),
       ...this.forwardedAcks.values(),
-    ])
-      for (const e of carried ?? [])
+    ]) {
+      for (const e of w.carried ?? [])
         if (e.id === env.id && e.col.rtype === env.rtype)
           (e.under ??= []).push(env);
+      // Where an unanswered move goes back to.
+      const m = 'write' in w ? w : w.move;
+      if (!m || m.write.op !== 'move' || m.id !== env.id || !env.at || !v)
+        continue;
+      const was = m.pre.place?.v;
+      if (compareHLC(v, m.stamp) < 0 && (!was || compareHLC(v, was) > 0))
+        m.pre = {
+          ...m.pre,
+          place: { parent: env.at.parent, order: env.at.order, v },
+        };
+    }
   }
 
   /** The home took our removal of `id`. What it had moved out from below
