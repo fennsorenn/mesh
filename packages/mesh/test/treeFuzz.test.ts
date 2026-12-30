@@ -107,6 +107,7 @@ async function run(seed: number) {
     const p = pick(w, 'node');
     return {
       parent: p && r(6) ? { rtype: 'node', id: p.id } : home('S'),
+      at: r(6) ? undefined : ('start' as const),
     };
   };
   const step = (p: MeshPeer, batched?: boolean): WriteHandle | undefined => {

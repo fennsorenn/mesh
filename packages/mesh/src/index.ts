@@ -147,4 +147,4 @@ export {
   type TemporalAnchor,
 } from './sync.js';
 export { ContainmentIndex } from './containment.js';
-export type { Place, TreeApi } from './containment.js';
+export type { Place, Position, TreeApi } from './containment.js';

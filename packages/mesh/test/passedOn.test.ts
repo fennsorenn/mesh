@@ -611,6 +611,14 @@ describe('found by random edits, with a link that drops', () => {
         { m: 'drop', l: 'ab' },
         make('A', 'n6', under('n2')),
       ]],
+      ['a lost removal of several levels, taken back', [], [
+        make('B', 'n1'),
+        make('B', 'n3', under('n1')),
+        make('B', 'n4', under('n3')),
+        flush('ab'),
+        edit('B', 'remove', 'n1'),
+        { m: 'drop', l: 'ab' },
+      ]],
     ],
     { ackMs: 60 }
   );

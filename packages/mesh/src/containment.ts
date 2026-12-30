@@ -24,7 +24,18 @@ export interface Place {
   order: string;
   /** The stamp of the write that placed it. */
   v?: HLC;
+  /** On a create or move on its way to its home: what `order` stands for.
+   *  The home picks the key from the siblings it has, which may be more than
+   *  the writer sees (`settlePlace`, peer.ts). Never stored. */
+  where?: Position;
 }
+
+/** A position among siblings, whatever their type. */
+export type Position =
+  | 'start'
+  | 'end'
+  | { before: string }
+  | { after: string };
 
 /** Tree reads, `peer.tree`. Ids are unique across types, so an id is enough;
  *  what comes back names the type too. */
@@ -141,6 +152,25 @@ export class ContainmentIndex {
     for (const n of this.children.get(id) ?? [])
       if (!type || n.rtype === type) out.push(n.id);
     return out;
+  }
+
+  // What picking an order key needs to know of the siblings: the first and
+  // last key under a parent, and the keys next to a given child. Never the
+  // whole list. (In memory until the storage adapters, 0.4 M9.)
+
+  /** The first child of `id` that has an order key; `except` is skipped. */
+  firstChild(id: string, except?: string): string | undefined {
+    // Keyless ones ('', of unordered types) sort first.
+    const list = this.children.get(id) ?? [];
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].order === '') lo = mid + 1;
+      else hi = mid;
+    }
+    if (list[lo]?.id === except) lo++;
+    return list[lo]?.id;
   }
 
   /** The last child of `id`, of any type; `except` is skipped. */
