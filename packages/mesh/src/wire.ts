@@ -6,12 +6,15 @@
 import type { Place } from './containment.js';
 import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
-export type DocOp = 'upsert' | 'patch' | 'move' | 'remove';
+export type DocOp = 'upsert' | 'patch' | 'move' | 'remove' | 'restore';
 
 /** One write. `op:'patch'` with a `path` sets that path; without a path it is
  *  a merge-patch (`data` is a partial flattened to leaves on apply, all leaves
  *  sharing one stamp). `op:'move'` changes only where the document sits (`at`,
- *  stamped `v`). Unstamped (`v` absent) writes are ephemeral overlays. */
+ *  stamped `v`). `op:'remove'` takes everything below the document too: the
+ *  home sends each subscriber a remove for every document it was served.
+ *  `op:'restore'` asks the home to bring back the subtree a remove of `id`
+ *  took (`at`: where it sat); it answers with upserts. Unstamped (`v` absent) writes are ephemeral overlays. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;

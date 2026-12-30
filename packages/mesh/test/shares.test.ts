@@ -192,7 +192,7 @@ describe('a share subscribes while a mount points at it', () => {
     const x = await linked();
     try {
       x.s.clearUndoHistory();
-      x.sDocs.removeTree(x.mountId);
+      x.sDocs.remove(x.mountId);
       await x.flush();
       expect(x.sDocs.get('space')).toBeUndefined();
       expect(x.s.undo()).toBe(true);

@@ -521,7 +521,7 @@ describe('mesh undo/redo — the undo:false opt-out', () => {
   });
 });
 
-describe('removeTree', () => {
+describe('undo of a subtree removal', () => {
   it('removes a node and its cross-type dependents as one undoable action', async () => {
     const lb = createLoopbackPair('S', 'T');
     const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [lb.a] });
@@ -554,13 +554,7 @@ describe('removeTree', () => {
     tb.create({ id: 'b2', nodeId: 'root' });
     await lb.flush();
 
-    const outcomes = await Promise.all(t.removeTree('root').map((h) => h.ack));
-    expect(outcomes.map((o) => o.status)).toEqual([
-      'acked',
-      'acked',
-      'acked',
-      'acked',
-    ]);
+    expect((await tn.remove('root').ack).status).toBe('acked');
     await lb.flush();
     for (const id of ['root', 'child']) expect(sn.get(id)).toBeUndefined();
     for (const id of ['b1', 'b2']) expect(sb.get(id)).toBeUndefined();
@@ -574,20 +568,6 @@ describe('removeTree', () => {
     expect(sb.get('b2')?.nodeId).toBe('root');
   });
 
-  it('sweeps the dependents of a root that is already gone', () => {
-    const p = createMeshPeer({ identity: { peerId: 'P' } });
-    type D = { id: string; nodeId?: string };
-    const nodes = p.collection<D>('node');
-    const behs = placed<D>(p, 'beh', {
-      parent: (d) => (d.nodeId ? { rtype: 'node', id: d.nodeId } : null),
-    });
-    nodes.create({ id: 'n' });
-    behs.create({ id: 'b', nodeId: 'n' });
-    nodes.remove('n');
-    expect(behs.get('b')).toBeDefined();
-    p.removeTree('n');
-    expect(behs.get('b')).toBeUndefined();
-  });
 });
 
 describe('mesh undo/redo — recorded steps', () => {

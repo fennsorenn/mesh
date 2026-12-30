@@ -87,10 +87,7 @@ describe('home documents', () => {
     parts.onCommitted((c) => {
       if (c.op === 'remove') seen.push(c.ancestors ?? []);
     });
-    // The parent goes first; its dependents are swept afterwards (as the
-    // backend's persistence tap does).
     things.remove('x');
-    p.removeTree('x');
     expect(parts.get('y')).toBeUndefined();
     expect(seen).toEqual([['x', 'S']]);
   });

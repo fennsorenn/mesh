@@ -712,7 +712,7 @@ describe('mount stamps are not needed (mount again after a local delete)', () =>
   it("a tab deletes the mount; the author edits the space with older stamps; undo mounts it again and brings the author's current space back", async () => {
     const x = await linked();
     try {
-      const out = await settle(x.t.removeTree(x.mountId), x.flush);
+      const out = await settle([x.tDocs.remove(x.mountId)], x.flush);
       expect(out.map((o) => o.status)).toEqual(['acked']);
       await x.flush();
       // The mount was the share's last: its cache goes, here and at the tab,

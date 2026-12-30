@@ -199,6 +199,12 @@ export interface LocalWrite {
   place?: Place;
   /** false = do not log an undo entry for this write (see WriteOpts.undo). */
   undo?: boolean;
+  /** restore: the subtree as this peer knew it, parents first. */
+  docs?: RemovedDoc[];
+  /** Part of a write this peer decides (what a remove takes along, what a
+   *  restore brings back): joins its set on any channel; with this stamp,
+   *  unless the document's tombstone is newer. */
+  partOf?: { v?: HLC };
   /** hydration: apply with this restored stamp; never acked; taps skip it. */
   hydrateV?: HLC;
   /** addressed delivery (see WriteOpts.to). */
@@ -209,13 +215,20 @@ export interface LocalWrite {
   re?: string;
 }
 
+/** A document of a removed subtree, as it was. */
+export interface RemovedDoc {
+  rtype: string;
+  id: string;
+  doc: unknown;
+  place: Place;
+}
+
 /** The slice of the peer a collection needs (implemented by MeshPeer). */
 export interface PeerCore {
   readonly id: string;
   readonly clock: HlcClock;
   readonly channels: ChannelRegistry;
   localWrite<T extends object>(col: Collection<T>, w: LocalWrite): WriteHandle;
-  removeTree(rootId: string, opts?: { undo?: boolean }): WriteHandle[];
   request<T extends object>(
     col: Collection<T>,
     w: LocalWrite,
@@ -436,13 +449,6 @@ export class Collection<T extends object> {
     });
   }
 
-  /** Remove `id` and everything under it in the cross-type containment tree
-   *  (child docs and the documents hanging off them), children first, as one
-   *  undo action. See {@link MeshPeer.removeTree}. */
-  removeTree(id: string, opts?: { undo?: boolean }): WriteHandle[] {
-    return this.peer.removeTree(id, opts);
-  }
-
   /** Send `data` to one participant on an unstamped channel (default
    *  `control`) and await its answer. The receiver sees the op with
    *  `change.request` set and answers with {@link reply}. */
@@ -474,6 +480,11 @@ export class Collection<T extends object> {
     });
   }
 
+  /** Remove `id` and everything below it, of whatever type and channel, on
+   *  every peer. One write, one undo step, decided by the home of the tree,
+   *  which also takes what this peer can't see; only `delete` on `id` itself
+   *  is needed. Undo brings the persisted documents back from the home;
+   *  runtime ones stay gone until their writer sets them again. */
   remove(id: string, opts?: WriteOpts): WriteHandle {
     return this.peer.localWrite(this, {
       op: 'remove',
@@ -599,8 +610,9 @@ export class Collection<T extends object> {
     }
     let change: AppliedChange<T> | null;
     let preChain: string[] | undefined;
+    const had = this.replica.has(id);
     let moved: ReturnType<PeerCore['beginMove']>;
-    if (place && op !== 'remove' && this.replica.has(id)) {
+    if (place && op !== 'remove' && had) {
       moved = this.peer.beginMove(this.rtype, id, place);
       if (moved) preChain = this.ancestorChain(id);
     }
@@ -635,7 +647,9 @@ export class Collection<T extends object> {
       this.peer.noteMount(this.rtype, id, this.replica.raw(id));
     this.peer.noteTouched(this.rtype, id);
     const applied = change;
-    this.peer.notifyLater(() => this.notify(applied, preChain));
+    // A newer stamp on a document already gone is no news to observers.
+    if (op !== 'remove' || had)
+      this.peer.notifyLater(() => this.notify(applied, preChain));
     moved?.(applied);
     return change;
   }
@@ -780,8 +794,7 @@ export class Collection<T extends object> {
         cur = up.id;
         continue;
       }
-      // An ancestor removed a moment ago (a removal that sweeps its
-      // dependents after the root: the persistence tap's `removeTree`) has
+      // An ancestor removed a moment ago (in the same set) has
       // left the index; its recorded chain carries the rest of the way up.
       for (const a of this.peer.removedChainOf(cur).slice(1)) {
         if (seen.has(a)) break;

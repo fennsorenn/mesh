@@ -235,14 +235,16 @@ describe('tx: a batch travels as one message', () => {
     const order: string[] = [];
     t.sDocs.onCommitted((c) => order.push(`${c.op}:${c.id}`));
     t.atS.length = 0;
-    const out = await settle(t.a.removeTree('r'), t.flush);
+    t.atB.length = 0;
+    const out = await settle([t.aDocs.remove('r')], t.flush);
     expect(out.every((o) => o.status === 'acked')).toBe(true);
-    expect(kinds(t.atS)).toEqual(['tx']);
+    expect(kinds(t.atS)).toEqual(['op']); // the home expands it
+    expect(kinds(t.atB)).toEqual(['tx']);
     expect(order).toEqual(['remove:g', 'remove:c', 'remove:r']);
     expect(t.bDocs.all()).toEqual([]);
   });
 
-  it('undo of a batch is one action and travels back as one tx', async () => {
+  it('undo of a removal is one action and comes back as one tx', async () => {
     const t = await star();
     await settle(
       t.a.batch(() => [
@@ -251,12 +253,12 @@ describe('tx: a batch travels as one message', () => {
       ]),
       t.flush
     );
-    await settle(t.a.removeTree('r'), t.flush);
+    await settle([t.aDocs.remove('r')], t.flush);
     t.atS.length = 0;
     t.atB.length = 0;
     expect(t.a.undo()).toBe(true);
     await t.flush();
-    expect(kinds(t.atS)).toEqual(['tx']);
+    expect(kinds(t.atS)).toEqual(['op']);
     expect(kinds(t.atB)).toEqual(['tx']);
     for (const docs of [t.sDocs, t.bDocs])
       expect(docs.children('r').map((d) => d.id)).toEqual(['c']);
