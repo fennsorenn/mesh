@@ -38,6 +38,11 @@ export interface OpEnvelope {
    *  ops carry it when their document isn't stored: a command, a stream
    *  frame. On a move: where to. */
   at?: Place;
+  /** On an upsert: this is the document's whole state, with the stamps of the
+   *  fields written since `v`. The receiver takes it in place of what it
+   *  holds, whatever the stamps there (a write it was passed was refused),
+   *  and puts its own unanswered writes back on top. */
+  state?: Record<string, HLC>;
   /** originating participant (loop suppression; HLC tiebreak id). */
   origin: string;
   /** channel name. */

@@ -433,6 +433,24 @@ export class Replica<T extends object> {
     return { op: 'remove', id, v, ...metaFields(meta) };
   }
 
+  /** Apply one write of whatever kind. */
+  apply(
+    op: DocOp,
+    id: string,
+    w: { path?: string; data: unknown; place?: Place },
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    if (op === 'upsert') return this.upsert(id, w.data as T, v, meta, w.place);
+    if (op === 'move') return w.place ? this.move(id, w.place, v, meta) : null;
+    if (op === 'remove') return this.remove(id, v, meta);
+    if (op === 'fields')
+      return this.fields(id, w.data as FieldWrite[], v, meta);
+    return w.path
+      ? this.patch(id, w.path, w.data, v, meta)
+      : this.mergePatch(id, w.data, v, meta);
+  }
+
   /** Forget the write stamped `v` where it waits for `id` to be created
    *  again (see `remove`): it was refused. */
   unpark(id: string, v: HLC): void {
