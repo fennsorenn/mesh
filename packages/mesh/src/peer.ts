@@ -3115,7 +3115,7 @@ export class MeshPeer implements PeerCore {
     id: string,
     path: string | undefined,
     data: unknown,
-    cur: unknown = col.replica.raw(id)
+    cur: unknown
   ): unknown {
     if (op === 'upsert') return data;
     if (cur === undefined || op === 'move') return cur;
@@ -3494,7 +3494,7 @@ export class MeshPeer implements PeerCore {
     const after = (): unknown =>
       op === 'remove'
         ? undefined
-        : this.composeCandidate(col, op, id, path, data);
+        : this.composeCandidate(col, op, id, path, data, col.replica.raw(id));
     const parent = () =>
       op === 'remove' ? undefined : (named ?? col.replica.placeOf(id)?.parent);
     const parentOf = () => {
