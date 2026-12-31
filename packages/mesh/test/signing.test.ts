@@ -3,7 +3,7 @@
  * whichever way it came. H is the home; S mounts what H shares and passes its
  * tabs' writes on, through a link the tests can tamper with.
  */
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { WriteOutcome } from '../src/collection.js';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer, type MeshPeerConfig } from '../src/peer.js';
@@ -358,6 +358,106 @@ describe('which key counts', () => {
     await w.flush();
     expect(await w.outcome(nodes(w.s).set('n', 'x', 1))).toBe('acked');
     expect(await w.outcome(nodes(w.a).set('n', 'x', 2))).toBe('acked');
+  });
+
+  describe('a grant that names none (decision 61)', () => {
+    const keyOf = (p: MeshPeer, id = 'toS') =>
+      (p.collection('grant').get(id) as { key?: string } | undefined)?.key;
+    /** S again, with other keys. */
+    const again = async (w: Awaited<ReturnType<typeof world>>, keys?: KeyPair) => {
+      w.links['H-S'].disconnect();
+      const s = createMeshPeer({ identity: { peerId: 'S', keys }, models });
+      onTestFinished(() => s.close());
+      w.join(w.h, s);
+      void s.subscribe({ types: ['node'] });
+      await w.flush();
+      return s;
+    };
+
+    it('takes the one shown on the first direct link, for good', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      onTestFinished(() => warn.mockRestore());
+      const w = await world();
+      expect(keyOf(w.h)).toBe(w.s.keys.public);
+      expect(w.h.canUndo()).toBe(true); // the node's create
+      expect(warn).not.toHaveBeenCalled();
+      const other = await again(w);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/S shows another key/));
+      expect(await w.outcome(nodes(other).set('n', 'x', 1))).toBe('bad-signature');
+      expect(keyOf(w.h)).toBe(w.s.keys.public);
+      // A grant it gets now takes no other key either.
+      w.h.grants.grant(atHome('H', 'S', ['node'], RUCD, { id: 'more' }));
+      expect(keyOf(w.h, 'more')).toBeUndefined();
+      expect(await w.outcome(nodes(other).set('n', 'x', 1))).toBe('bad-signature');
+      const same = await again(w, w.s.keys);
+      expect(await w.outcome(nodes(same).set('n', 'x', 1))).toBe('acked');
+      expect(keyOf(w.h, 'more')).toBe(w.s.keys.public);
+    });
+
+    it('takes none from what others pass on', async () => {
+      const w = await world();
+      const t = new Signer();
+      w.h.grants.grant(atHome('H', 'T', ['node'], RUCD, { id: 'toT' }));
+      const from = Date.now();
+      const st = (who: string) =>
+        t.state({ who, key: t.keys.public, from, until: from + 1000 });
+      w.h['onMessage']('S', { t: 'keys', keys: [st('T'), st('T#a')] });
+      w.h['onMessage']('S', {
+        t: 'version',
+        protocol: MESH_PROTOCOL,
+        models: w.h['modelsHash'],
+        key: t.keys.public,
+      });
+      const op: OpEnvelope = {
+        t: 'op',
+        rtype: 'node',
+        id: 'n',
+        ch: 'committed',
+        origin: 'T',
+        v: { t: from, c: 0, n: 'T' },
+        op: 'patch',
+        path: 'x',
+        data: 9,
+        ack: '1',
+      };
+      t.signWrites([op]);
+      w.h['onMessage']('S', op);
+      await w.flush();
+      expect(keyOf(w.h, 'toT')).toBeUndefined();
+      expect(keyOf(w.h)).toBe(w.s.keys.public);
+      expect(nodes(w.h).get('n')?.x).toBe(0);
+    });
+
+    it('issued to a server already linked, takes its key at once; issued again, keeps it', async () => {
+      const w = await world();
+      const g = atHome('H', 'S', ['node'], RUCD, { id: 'more' });
+      w.h.grants.grant(g);
+      expect(keyOf(w.h, 'more')).toBe(w.s.keys.public);
+      w.links['H-S'].disconnect();
+      w.h.grants.grant(g);
+      w.h.grants.grant({ ...g, rights: { read: true } });
+      expect(keyOf(w.h, 'more')).toBe(w.s.keys.public);
+      w.h.grants.grant({ ...g, grantee: 'T' });
+      expect(keyOf(w.h, 'more')).toBeUndefined();
+    });
+
+    it('to a tab, stays as it is: its server says which key it has', async () => {
+      const w = await world();
+      w.h.grants.grant(atHome('H', 'S#a', ['node'], RUCD, { id: 'toA' }));
+      w.join(w.h, w.a);
+      await w.flush();
+      expect(keyOf(w.h, 'toA')).toBeUndefined();
+    });
+
+    it('takes it also when it names a type the app has dropped', async () => {
+      const w = await world();
+      w.h.collection('grant').put(
+        { ...atHome('H', 'S', ['old', 'node'], RUCD, { id: 'st' }), issuer: 'H' } as never,
+        { v: { t: 1, c: 0, n: 'H' }, place: { parent: home('H'), order: '' } }
+      );
+      await again(w, w.s.keys);
+      expect(keyOf(w.h, 'st')).toBe(w.s.keys.public);
+    });
   });
 
   it('a grant names a key by its algorithm', () => {

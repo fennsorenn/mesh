@@ -102,7 +102,7 @@ export const atNode = (
 /** A subscription to `types` (whatever the source lets us read). */
 export const subTypes = (
   types: string[],
-  extra: Partial<SubscriptionRequest> = {}
+  extra: { channels?: string[] } = {}
 ): SubscriptionRequest => ({ types, ...extra });
 
 /** A subscription to `types` at and below node `root`. */
@@ -110,5 +110,5 @@ export const subAt = (
   root: string,
   types: string[],
   rtype = 'node',
-  extra: Partial<SubscriptionRequest> = {}
+  extra: { channels?: string[] } = {}
 ): SubscriptionRequest => ({ types, root: { rtype, id: root }, ...extra });

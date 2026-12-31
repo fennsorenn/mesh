@@ -94,8 +94,27 @@ export interface UnsaveRequest {
 
 /** Subscription interest + optional channel selection: which layers (and
  *  commands) to send. The documents themselves always are. */
-export type SubscriptionRequest = Subscription & {
+export type SubscriptionRequest =
+  | (Subscription & { channels?: string[]; unit?: undefined })
+  | UnitRequest;
+
+/** A subscription to the unit document `unit` is in (units.ts): its nearest
+ *  lazy ancestor-or-self and the non-lazy documents below that, down to the
+ *  next lazy ones, of whatever type. */
+export interface UnitRequest {
+  unit: NodeRef;
+  /** Other types the document may be of, for a source that has to load it. */
+  as?: readonly string[];
   channels?: string[];
+  types?: undefined;
+  root?: undefined;
+}
+
+/** What a subscription selects. `bounded`: only down to the next lazy
+ *  documents below `root`, a unit. */
+export type SubScope = Subscription & {
+  channels?: string[];
+  bounded?: true;
 };
 
 export interface SubscribeMsg {
@@ -143,6 +162,8 @@ export interface SnapshotScope {
   home: string;
   /** The root of the sender's cached subtree, or null for all of `home`. */
   root: NodeRef | null;
+  /** Complete only down to the next lazy documents below `root`. */
+  bounded?: true;
 }
 
 export interface SubOkMsg {
@@ -158,6 +179,15 @@ export interface SubOkMsg {
   complete: SnapshotScope[];
   /** authority clock at snapshot time. */
   watermark: HLC;
+  /** For a subscription to a unit: the unit's root. */
+  unit?: NodeRef;
+  /** What the unit's root sits below, nearest first, up to its home: the
+   *  subscriber may hold none of it, and has to know whose tree it is in and
+   *  which grants cover it. What no grant of its covers is left out. */
+  above?: NodeRef[];
+  /** The subscriber already gets that unit, by this subscription of its:
+   *  `docs` is empty. (This one itself: only what is `above` changed.) */
+  same?: string;
 }
 
 export interface SubErrMsg {
@@ -171,6 +201,8 @@ export interface SubErrMsg {
 export interface SubWaitMsg {
   t: 'sub_wait';
   subId: string;
+  /** What it asks for is being loaded: the answer follows. */
+  loading?: true;
 }
 
 /** How a delivered grant concerns the recipient:

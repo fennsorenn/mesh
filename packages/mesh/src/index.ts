@@ -104,6 +104,7 @@ export type {
   SnapshotScope,
   SubOkMsg,
   SubscriptionRequest,
+  UnitRequest,
   TxMsg,
   DropMsg,
   GoneMsg,
