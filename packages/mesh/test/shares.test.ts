@@ -170,6 +170,34 @@ describe('a share subscribes while a mount points at it', () => {
     }
   });
 
+  it('a stored grant that names a type the app dropped: the rest is subscribed', async () => {
+    const x = await linked({ mount: false });
+    try {
+      x.a.grants.revoke('collab');
+      x.a.collection('grant').put(
+        {
+          id: 'old',
+          issuer: 'A',
+          grantee: 'S',
+          root: { rtype: 'doc', id: 'space' },
+          types: ['gone', 'doc'],
+          rights: ALL,
+        } as never,
+        { v: { t: 1, c: 0, n: 'A' }, place: { parent: home('A'), order: '' } }
+      );
+      x.as.disconnect();
+      await x.flush();
+      x.as.connect();
+      await x.flush();
+      x.mount();
+      await x.flush();
+      expect(x.shares.get(SHARE_ID)).toMatchObject({ types: ['gone', 'doc'] });
+      expect(x.sDocs.get('leaf')).toBeTruthy();
+    } finally {
+      x.close();
+    }
+  });
+
   it('two mounts of one share: one subscription; removing one keeps the cache', async () => {
     const x = await linked({ mount: false });
     try {

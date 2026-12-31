@@ -1136,6 +1136,11 @@ issuer or from the peer's own server, which forwards it. On a server, the
 Delivered grants outlive a dropped link: a space someone shared with us stays
 theirs while they are away. The next delivery replaces them.
 
+Every type it names has to be declared: `subscribe` throws `unknown-type`
+otherwise, and one that arrives naming such a type is refused with the same
+reason (`sub_err`) and logged, not held. (A share leaves out types this app
+doesn't have: a stored grant may name some it dropped.)
+
 A subscription that reaches a source before the source's grant covers it is
 **held**, not refused: the source answers `sub_wait` and admits it (`sub_ok`
 with the snapshot) when a grant appears. When a subscriber's grants change, the

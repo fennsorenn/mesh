@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
-import { createMeshPeer } from '../src/peer.js';
+import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { ValidateContext } from '../src/collection.js';
 import {
   clockField,
@@ -291,6 +291,41 @@ describe('types nobody declared', () => {
     return { s, t, flush, errors, parent: home('S') };
   }
 
+  /** `t` subscribes; the id `s` knows that by. */
+  const subIdOf = async (s: MeshPeer, t: MeshPeer, flush: () => Promise<void>) => {
+    void t.subscribe({ types: ['project'] });
+    await flush();
+    return s['inSubs'].get(t.id)![0].subId;
+  };
+
+  it('a subscription to one throws', async () => {
+    const { t, s } = await rogue('S');
+    expect(() => t.subscribe({ types: ['project', 'odd'] })).toThrow(
+      /unknown-type: 'odd'/
+    );
+    expect(() =>
+      t.subscribe({ types: ['project'], root: { rtype: 'odd', id: 'x' } })
+    ).toThrow(/unknown-type: 'odd'/);
+    expect(t.status().subscriptions).toEqual([]);
+    expect(() => s.subscribe({ types: ['project', 'odd'] })).not.toThrow();
+  });
+
+  it.each([
+    { types: ['project', 'odd'] },
+    { types: ['project'], root: { rtype: 'odd', id: 'x' } },
+  ])('one that arrives is refused, not left waiting: %j', async (sub) => {
+    const { s, t, flush, errors } = await rogue();
+    let state = 'open';
+    t.subscribe(sub).then(() => (state = 'served'));
+    await flush();
+    expect(state).toBe('open');
+    expect(s['inSubs'].get('S#t') ?? []).toEqual([]);
+    expect(s['pendingIn'].get('S#t') ?? []).toEqual([]);
+    expect(errors.mock.calls.flat().join()).toMatch(
+      /refused a subscription from S#t: unknown-type: 'odd'/
+    );
+  });
+
   it('a write of one is refused with an error', async () => {
     const { t, flush, errors, parent } = await rogue();
     const h = t.collection('odd').create({ id: 'x' }, { parent });
@@ -332,7 +367,8 @@ describe('types nobody declared', () => {
     const { s, t, flush, errors } = await rogue('S');
     s.collection('odd').create({ id: 'x' });
     s.collection(Project).create({ id: 'p', name: 'P' });
-    void t.subscribe({ types: ['project', 'odd'] });
+    const sub = { types: ['project', 'odd'] };
+    s['sendSnapshot']('S#t', await subIdOf(s, t, flush), sub);
     await flush();
     expect(t.collection(Project).get('p')?.name).toBe('P');
     expect(errors.mock.calls.flat().join()).toMatch(

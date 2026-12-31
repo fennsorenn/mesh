@@ -1119,11 +1119,15 @@ export class MeshPeer implements PeerCore {
    *  `opts.signal` ends the interest when aborted, at once, also while it
    *  still waits for its first source (the handle only exists after that):
    *  a snapshot that arrives later is not applied. The promise then resolves
-   *  with the ended handle. */
+   *  with the ended handle.
+   *
+   *  Throws for a type nobody declared: it would wait forever. */
   subscribe(
     sub: SubscriptionRequest,
     opts?: { signal?: AbortSignal }
   ): Promise<MeshSubscription> {
+    const why = this.undeclaredIn(sub);
+    if (why) throw new Error(`subscribe: ${why}`);
     return new Promise<MeshSubscription>((resolve) => {
       const interest = this.newInterest(sub, resolve);
       const signal = opts?.signal;
@@ -1139,6 +1143,14 @@ export class MeshPeer implements PeerCore {
       this.interests.set(interest.id, interest);
       this.reconcileInterest(interest);
     });
+  }
+
+  /** Why `sub` can't be: it names a type nobody declared. */
+  private undeclaredIn(sub: SubscriptionRequest): string | undefined {
+    const bad = [...sub.types, ...(sub.root ? [sub.root.rtype] : [])].find(
+      (t) => !this.collections.has(t)
+    );
+    return bad === undefined ? undefined : `unknown-type: '${bad}'`;
   }
 
   /** An interest and its handle. Unsubscribing ends its legs and forgets
@@ -3573,24 +3585,28 @@ export class MeshPeer implements PeerCore {
           { undo: false }
         );
     }
+    // (A stored grant may name a type the app has dropped since.)
+    const types = (share?.types ?? []).filter((t) => this.collections.has(t));
     const want =
       share !== undefined &&
       share.holder === this.id &&
       share.root.rtype !== HOME_RTYPE &&
+      this.collections.has(share.root.rtype) &&
+      types.length > 0 &&
       (this.mountsByShare.get(id)?.size ?? 0) > 0;
     const had = this.shareInterests.get(id);
     const same =
       had !== undefined &&
       share !== undefined &&
       had.sub.root?.id === share.root.id &&
-      had.sub.types.length === share.types.length &&
-      had.sub.types.every((t) => share.types.includes(t));
+      had.sub.types.length === types.length &&
+      had.sub.types.every((t) => types.includes(t));
     if (want && !same) {
       // The new interest first, so ending the old one forgets nothing the
       // new one still selects.
       const interest = this.newInterest({
         root: { rtype: share.root.rtype, id: share.root.id },
-        types: [...share.types],
+        types,
       });
       interest.share = id;
       this.interests.set(interest.id, interest);
@@ -6887,6 +6903,17 @@ export class MeshPeer implements PeerCore {
     msg: SubscribeMsg,
     loaded = false
   ): void {
+    const reason = this.undeclaredIn(msg.sub);
+    if (reason) {
+      console.error(
+        `[mesh] refused a subscription from ${senderId}: ${reason}`
+      );
+      return void this.sendTo(senderId, {
+        t: 'sub_err',
+        subId: msg.subId,
+        reason,
+      });
+    }
     // A subscription rooted in our tree is served whole: its subtree is
     // loaded first, while the subscriber waits (lazy.ts).
     const root = msg.sub.root;
