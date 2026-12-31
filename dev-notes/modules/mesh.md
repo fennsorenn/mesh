@@ -237,7 +237,8 @@ documents.
   (see [Placement](#placement)). In vspark these lived in `@vspark/shared/sync`; the package carries them itself,
   without vspark's legacy envelope bus.
 - Transport SPI (`transport.ts`), wire protocol (`wire.ts`, `MESH_PROTOCOL`),
-  loopback transport for tests (`loopback.ts`), path helpers (`paths.ts`),
+  loopback transport for tests (`loopback.ts`; it delivers copies, through
+  `encode`, like a real link), path helpers (`paths.ts`),
   HLC clock (`clock.ts`).
 
 **`@fennsorenn/mesh-react`** — React hooks (`useSyncExternalStore`), all in
@@ -951,6 +952,11 @@ A type that lists none has `['committed', 'preview']`.
 - **`validated`** (default true): the model's `validate` checks its values, see
   [Validation](#validation-one-check-on-the-composed-document). Turn it off for a
   stream that can't afford it. A persisted channel can't.
+- **`signed`** (default true): its writes are signed by their writer, and the
+  document's home takes no others (see [Signed writes](#signed-writes)). Turn it
+  off only for a stream that can't afford it: its values are then only as
+  trustworthy as the servers they pass through. A persisted channel can't. Like
+  every setting it is in the declaration hash, so peers have to agree on it.
 - **`priority`** (default 0): a higher one lies on top, before the order in the
   list; equal ones keep that order.
 
@@ -1023,7 +1029,9 @@ home, a `drop` to subscribers for documents (`writersGone`, `dropGone`,
 
 The writer, and every peer on its side of the broken link, keeps them whatever a
 snapshot says (`outlives`) and sends them again once the link is back
-(`sendAgain`). So a runtime value also survives a restart of the home.
+(`sendAgain`). So a runtime value also survives a restart of the home. A server
+sends its own and its tabs' again, and signs both itself (see [Signed
+writes](#signed-writes)).
 
 A saved document can't sit below one that goes with its creator (`parent-ends`,
 see [Placement](#placement)). Without the flag, values and documents stay.
@@ -1031,7 +1039,8 @@ see [Placement](#placement)). Without the flag, values and documents stay.
 ### How layers travel
 
 - **Not decided.** Whoever may write the channel does (see [Grants](#grants));
-  the home has no say. The writer's own peer refuses a write no grant allows
+  the home has no say, but takes only what is [signed](#signed-writes), unless
+  the channel isn't. The writer's own peer refuses a write no grant allows
   (`denied`) or `validate` throws on, and every peer it reaches checks it again:
   what fails is dropped there. A reliable one is answered with what stands
   there.
@@ -1520,7 +1529,8 @@ that may read the document a `DropMsg` (`announceDrops`); a tab sends none.
 Undo history is left alone.
 
 **Receiving a drop** (`handleDrop`). Accepted only from a peer this peer has a
-subscription leg to. Each listed document that a leg to that peer selects is
+subscription leg to, and only for documents of a home it [speaks
+for](#who-speaks-for-a-home). Each listed document that a leg to that peer selects is
 forgotten, and relayed on by the same path, unless this peer keeps it (own
 home, pending write) or an active leg to the document's home itself still
 serves it. So is one that no subscription here covers any more: it moved out of
@@ -1630,7 +1640,8 @@ its own clock as data arrives, using the measured offset to the peer that
 **sent** it (`toLocalTime(senderId, t)`): ops, snapshot documents, and the
 documents carried by correction and rejection acks. Translation is per hop, so
 data on a link is always on its sender's clock, and a relay forwards it already
-translated. Local writes keep the writer's frame. A browser tab translates too:
+translated, except a signed write on its way to its home (`OpEnvelope.skew`, see
+[Signed writes](#signed-writes)). Local writes keep the writer's frame. A browser tab translates too:
 it reads `startEpoch` against its own `Date.now()`, whatever the clock of the
 machine its server runs on.
 
@@ -1824,10 +1835,12 @@ root and below". A write that gives a document a new parent also needs
 `create` at the new parent, as for a new child, so a grantee can't move a
 document out of its root, nor the root itself (vspark 18dffb28). A refused
 guarded write is nacked with `reason: 'denied'`. A write that claims to come
-from the receiving peer is refused whatever the grants. Who wrote one that wants
-an ack is proven by its [signature](#signed-writes). The others are taken at
-their word until 0.4 M8, except one that claims to be from the receiver's own
-participant and comes from elsewhere. A write that
+from the receiving peer is refused whatever the grants. At the document's home,
+who wrote it is proven by its [signature](#signed-writes). On a channel with
+`signed: false` it is taken at its word, except one that claims to be from the
+receiver's own participant and comes from elsewhere. Being a source isn't enough
+for another home's documents: see [who speaks for a home](#who-speaks-for-a-home).
+A write that
 would leave something other than an object as the document is refused
 (`malformed`). Replies to requests are
 handled before admission: they never touch the replica, and the requester
@@ -1892,11 +1905,13 @@ the tombstones a peer sends of its own home's documents.
 ### Signed writes
 
 Code: `signing.ts` (`Signer`, `KeyRing`), `// --- keys` in `peer.ts`. Tests:
-`signing.test.ts`. **Decided** (user, 2026-12-30): forwards are dumb and trust
-doesn't depend on the path, so a write proves itself who wrote it. In the code
-since M4: every write that can change what is saved, checked by its home. Planned for M8:
-signatures carried through to subscribers, what a home says (acks, refusals,
-state, snapshots) signed by it, and whether lossy values are.
+`signing.test.ts`, `signedValues.test.ts`. **Decided** (user, 2026-12-30):
+forwards are dumb and trust doesn't depend on the path, so a write proves itself
+who wrote it. Every write on its way to a document's home is signed, on every
+channel, lossy ones included, unless the channel says `signed: false`. The home
+checks it before it applies it or passes it on. Signatures end there: they aren't
+carried on to subscribers, and the home signs nothing (see [who speaks for a
+home](#who-speaks-for-a-home)).
 
 - **Keys.** Every peer has a pair (`peer.keys`), as text that names its
   algorithm: `ed25519:<base64url of the raw key>`. Given in `identity.keys`, or
@@ -1927,23 +1942,64 @@ state, snapshots) signed by it, and whether lossy values are.
   to its tabs, ahead of the tabs' writes; a tab shows its own on a direct link.
   **Decided** (supervising session, 2026-12-31).
 - **What is signed**: all fields of the op as its writer sent it, except the ack
-  id, as JSON with sorted keys. The writes one message carries have one signature,
-  repeated on each, so a set that lost, gained or reordered a write proves
-  nothing (`Signer.signWrites`). Moves and removals of unsaved documents want no
-  ack and are signed one by one: the document may have been saved at the home
-  meanwhile. The home refuses any other write to a saved document that is not
-  signed, whether it asks for an ack or not.
+  id, as JSON with sorted keys. The writes with an ack that one message carries
+  have one signature, repeated on each, so a set that lost, gained or reordered a
+  write proves nothing (`Signer.signWrites`). Each write without an ack has its
+  own, since each may be passed on alone.
+- **When.** An op is signed before it is sent to anyone (`deliver`, `signMine`).
+  `encode` keeps the text per object, so a message must not change once it was
+  sent: the home could get the text without the signature.
+- **`signed: false`.** Such values are only as trustworthy as the servers they
+  pass through: any of them can change one or make one up. It is meant for
+  streams that can't afford signing. Measured: a check takes about 0.08 ms with
+  node:crypto and about 0.33 ms in a browser with the default library. For one
+  avatar at 120 frames/s that is about 1 % of a core on a server, 4 % in a
+  browser and 17 % on a slow laptop. A signature adds 64 bytes, 88 characters as
+  text. vspark will set it on its pose and blendshape streams; its previews stay
+  signed.
+- **Moves and removals** are signed on every channel, also with `signed: false`:
+  they act on the whole document, which may have been saved at the home since. So
+  the channel a write names never decides whether something saved may change.
 - **Passing on.** A server sends a write toward its home as it came (`asSent`),
   not as it understood it: corrections are made by the home again, and clock
   fields stay on the writer's clock, with `OpEnvelope.skew` saying what to add.
-  Its other subscribers get its own version, without the signature.
+  Its other subscribers get its own version, without the signature. A write
+  without an ack that its writer didn't sign for it (it came to the server as a
+  subscriber) is not passed on: the home takes it from the writer.
+- **Sent again** (`sendAgain`): what a server sends for its tabs after a reconnect
+  is put together from several of their writes, so the server signs it. The home
+  accepts a server's key only for values of its tabs that nobody saves, not for
+  a move or removal.
 - **Refusals**: `unsigned`, `unknown-key: '<writer>'`, `bad-signature`; the whole
-  set, like for any refusal.
+  set, like for any refusal. A value without an ack is dropped, and on a reliable
+  channel its sender is told what stands.
 - **Algorithms.** `MeshPeerConfig.signatures` adds one, or replaces the built-in
   Ed25519 (`@noble/curves`; browser WebCrypto is asynchronous and missing on
   plain HTTP). A Node host should pass node:crypto's, as
   `test/nodeEd25519.ts` does: measured on 400 bytes, sign 0.03 ms and verify
-  0.09 ms instead of 0.29 and 1.2 ms.
+  0.09 ms instead of 0.29 and 1.2 ms (in Node; in Chromium the built-in one is
+  faster, see `signed: false` above).
+
+<a id="who-speaks-for-a-home"></a>
+**Who speaks for a home** (`speaksFor`, `maySay` in `peer.ts`). **Decided** (0.4
+M8; narrows how far signatures reach, not that a write proves itself whatever
+path it took): the home checks every write, and a peer takes a home's documents,
+removals, drops, acks and snapshots only from that home (for a tab's home, also
+from the tab's server), or, a tab, from its own server. State has no forwarders:
+a third server is never a relay ([principle
+8](#8-every-subscription-takes-the-most-direct-path)), and a tab's own server is
+its trust anchor already. What anyone else sends of them is ignored, also while
+the home is away, and also a write its writer signed: the home hasn't said yes to
+it. At the home itself a signed write counts whoever brings it.
+
+- **Precondition for relays (decided)**: if relays, or offline sources of a
+  home's documents, are ever added, documents signed by their home have to come
+  first. `SnapshotDoc.sig` is kept free for that (a signature that names its
+  algorithm, like every other) and ignored now, so it needs no protocol break.
+- **Direct links**: a peer takes from a writer directly that writer's own values
+  that nobody saves.
+- **Home not known**: if a document sits below a parent this peer was never told
+  of, the source is taken at its word.
 
 Blob access is not a stored grant: it is derived from the documents that
 reference the blob, at egress — see [Blobs](#blobs).
@@ -2023,9 +2079,11 @@ box.subscribe((mail) => …, { name?, keepMs = 60_000, signal? }): { state, unsu
 Sending needs `create`, subscribing `read` on the *message type*, by a grant
 rooted at or above the mailbox. The mailbox document itself is read like any
 other (type `mailbox`); who opens it by id with `home` needs no read of it.
-The home checks the sender's grant, its signature on reliable messages (see
+The home checks the sender's grant, its signature (see
 [Signed writes](#signed-writes)) and the model's `validate`, which the sender ran
-too. **Known limit**: a tab that hosts a mailbox can check the signature of
+too. The mailbox's channel decides whether a message has to be signed, on a lossy
+one too; `noAck` in the message only says that it may get lost. A sender that
+doesn't hold the mailbox document can't know its channel and always signs. **Known limit**: a tab that hosts a mailbox can check the signature of
 another server's tab only if its grant names that tab's key.
 
 ### Storage
@@ -2319,8 +2377,8 @@ The writes to documents in a `tx`, on whatever channel, are taken as a set. Its
 layers are applied after it, on the documents as it leaves them. If anything
 else is in it, all of it is handled op by op. A write to a document that arrives
 alone takes the same path as a set of one (`handleOp` → `applySet`), except a
-value for a held document on a lossy channel, which is just applied and passed
-on (`handleFrame`). Then:
+value for a held document on a lossy channel, which is just checked, applied and
+passed on (`handleFrame`). Then:
 
 1. *Who decides.* This is worked out before anything is applied, because a
    remove's place in the index is gone afterwards. Creates are placed in the
@@ -2329,7 +2387,8 @@ on (`handleFrame`). Then:
    decider, else the whole set is refused (`cross-home`); a sender makes a message
    per home, so this doesn't come from a batch. *Inferred:* the
    guarded ops here are the ones that carry an ack.
-2. *Check.* For every op in order, the peer runs:
+2. *Check.* First who wrote and who sent it (see [Signed
+   writes](#signed-writes)). Then, for every op in order, the peer runs:
    - admission (grants, `admitOp`);
    - the place (see [Placement](#placement)), against the tree as the set's
      earlier ops leave it;

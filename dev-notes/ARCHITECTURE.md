@@ -28,7 +28,8 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Subscriptions by unit (0.4, M5): what a peer without a loader reads it subscribes, held while observed or read; `subscribe({ unit })` | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#units) |
 | Mailboxes (0.4, M6): messages consumed once, `message: true` types, `peer.mailboxes`, requests, queues that survive a restart (`mailStore`); instead of the `control` channel | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#mailboxes) |
 | Writes, batches, outcomes (0.4, M7): `peer.onOutcome` and `quiet`, a batch as one set per home | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#write-outcomes-are-visible), [batches](modules/mesh.md#writes-that-travel-together-tx) |
-| Signed writes: key pairs, statements of tabs' keys, the home checks writes that want an ack (0.4, M4); signatures to subscribers and by the home planned for M8 | `@fennsorenn/mesh` | WIP | [modules/mesh.md](modules/mesh.md#signed-writes) |
+| Signed writes: key pairs, statements of tabs' keys (0.4, M4); the home checks every write unless its channel says `signed: false`, a home's documents only from that home (M8) | `@fennsorenn/mesh` | implemented (M8 part on `feature/mesh-0.4-wire`, unreleased) | [modules/mesh.md](modules/mesh.md#signed-writes) |
+| Wire (0.4, M8): signing done; ids of hidden parents, blob lifetime and wire shapes planned | `@fennsorenn/mesh` | WIP | [modules/mesh.md](modules/mesh.md#signed-writes) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
@@ -54,9 +55,10 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   one egress point (`MeshPeer.egress`). A grant from another server becomes a
   `share` document on the receiver; a mount document subscribes to it. The
   grants a peer issues are `grant` documents in its home.
-- Peers in between only pass writes on. A write that wants an ack carries its
-  writer's signature, which its home checks against the key the writer's grant
-  names, or, for a tab, the one its server vouches for.
+- Peers in between only pass writes on. A write carries its writer's signature
+  (unless its channel says `signed: false`), which its home checks against the key
+  the writer's grant names, or, for a tab, the one its server vouches for.
+  Documents are taken only from their home, or by a tab from its own server.
 - Durable peers persist through `onCommitted` taps and hydrate with `put` /
   `putTombstone` — storage is always app-side.
 - A channel is a layer of a document. The one it was created on is its base;
@@ -91,6 +93,9 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   channel, and saving promotes it; `read` and `update` rights can name channels;
   what ends with its writer goes when that link drops (**decided**, user,
   2026-12-31).
+- Signatures end at the home: state has no forwarders, so documents aren't signed.
+  Relays or offline sources would need documents signed by their home first
+  (**decided**, 0.4 M8; [details](modules/mesh.md#who-speaks-for-a-home)).
 - Lazy loading is a per-type property at node/subtree granularity
   (**decided**, user, 2026-12-24; [plans/lazy-types.md](plans/lazy-types.md)).
 - The package carries its own core sync model (`sync.ts`, `containment.ts`,

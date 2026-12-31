@@ -137,6 +137,9 @@ lamps.set('l1', 'level', 5);                         // the commit ends the prev
 - `defineChannel(name, { type, ...overrides })` makes one of your own from the
   settings of a built-in one. Without `channels` a model has `committed` and
   `preview`.
+- Writes are signed by who makes them, and checked by the home. For a stream that
+  can't afford it, a channel says `signed: false`: its values are then only as
+  trustworthy as the servers they pass through.
 - `layers(id, path)` lists what each channel has, `isLive(id, path)` tells
   whether something lies over the document, `resolve(id, path, fn)` combines them.
 - A document lives on the channel it was created on. `save(id)` saves one that
