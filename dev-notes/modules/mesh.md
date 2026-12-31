@@ -12,7 +12,13 @@ with a fake `RTCPeerConnection`, binary pacing).
 subtrees](#moving-and-removing-subtrees) and [How peers agree
 again](#how-peers-agree-again-after-refused-and-racing-writes).
 
-**0.4, phase M3 (on `feature/mesh-0.4-layers`, not on `dev` yet):** a channel is
+**0.4, phase M8 (on `feature/mesh-0.4-wire`, not on `dev` yet):** signed writes
+checked at the home, hidden parents, blob lifetime, and values as binary frames. See
+[Signed writes](#signed-writes), [Parents the subscriber isn't
+shown](#parents-the-subscriber-isnt-shown), [Blobs](#blobs) and [Wire
+shapes](#wire-shapes).
+
+**0.4, phase M3 (on `dev`):** a channel is
 a layer of a document. See [Channels and layers](#channels-and-layers).
 
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
@@ -228,6 +234,7 @@ documents.
 - Built-in document types: `home` (`home.ts`), `share` (`share.ts`) and
   `grant` (`grant.ts`).
 - Blob service (`blobs.ts`) — see [Blobs](#blobs).
+- `Shapes` (`shapes.ts`) — values as binary frames; see [Wire shapes](#wire-shapes).
 - Core sync model (`sync.ts`): `HLC` / `compareHLC`, participant ids
   (`makeClientParticipantId`, `isClientParticipant`, `participantServer`),
   dotted-path addressing (`makeKey` / `parseKey`), `Grant` / `GrantInput` /
@@ -239,7 +246,7 @@ documents.
   without vspark's legacy envelope bus.
 - Transport SPI (`transport.ts`), wire protocol (`wire.ts`, `MESH_PROTOCOL`),
   loopback transport for tests (`loopback.ts`; it delivers copies, through
-  `encode`, like a real link), path helpers (`paths.ts`),
+  `encode` or as binary frames, like a real link), path helpers (`paths.ts`),
   HLC clock (`clock.ts`).
 
 **`@fennsorenn/mesh-react`** — React hooks (`useSyncExternalStore`), all in
@@ -1046,7 +1053,8 @@ see [Placement](#placement)). Without the flag, values and documents stay.
   what fails is dropped there. A reliable one is answered with what stands
   there.
 - **Wire.** `op: 'layer'` with a list of `LayerWrite` (`{ path, value }` or `{
-  path, gone }`, optionally each with its own stamp). A snapshot document
+  path, gone }`, optionally each with its own stamp), as JSON or a [binary
+  frame](#wire-shapes). A snapshot document
   carries its base (`ch`), its creator if it isn't saved (`by`) and its
   `layers`. `GoneMsg { t: 'gone', docs, layers }` names what ended, layer values
   by their stamp, so a newer one stays.
@@ -1263,11 +1271,11 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
   `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
-  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `unsave`, `layer`
-  and `gone`); `models` is
+  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `unsave`, `layer`,
+  `gone` and `shape`); `models` is
   `declarationHash` (`model.ts`): sha256 over every declared type (name, base,
   abstract, parents, channels, `unit`, `ordered`, `lazy`, and each field's name,
-  kind and clock flag), the settings of every channel, and `modelsVersion`. The
+  kind, clock flag and `@wire` precision), the settings of every channel, and `modelsVersion`. The
   order of declaration doesn't count, except that of a type's channels, nor does a
   default spelled out.
 - **Link setup.** On a new link each side first sends its version message on
@@ -1288,8 +1296,9 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   string or number), which is part of the hash. What differs between peers on
   purpose (one peer's own checks, `instances`) is not in it.
 - **Equality is strict (decided**, user, 2026-12-31): a peer with one more field
-  doesn't talk to one without it. Treating added fields as compatible (the older
-  peer keeps and passes on what it doesn't know) is a later option, for M8.
+  doesn't talk to one without it. It stays so in 0.4 (**decided**,
+  2026-12-31, looked at again with M8). [Wire shapes](#wire-shapes) don't depend on
+  it, since they describe themselves.
 - Bump `MESH_PROTOCOL` (`wire.ts`) for a change in the mesh itself (a wire
   message, a built-in type such as `home`, how ops are indexed or routed), not
   for an app type.
@@ -1338,7 +1347,8 @@ upstream.
   `packages/mesh-transports/test/webrtc.test.ts`.
 - Two data channels per link: `mesh` (reliable, ordered) and `mesh-lossy`
   (unordered, no retransmits) for `sendLossy`, so a preview frame never waits
-  behind a lost one. Binary frames are paced (`BinaryPacer`, see
+  behind a lost one. Values sent as [binary frames](#wire-shapes) take either,
+  like their JSON would. Blob bytes go on `mesh`, paced (`BinaryPacer`, see
   [Blobs](#blobs)).
 - `iceServers` may be an array or a function, read per connection, so a new
   link always gets current (short-lived TURN) credentials; links already up
@@ -2036,6 +2046,79 @@ it. At the home itself a signed write counts whoever brings it.
 Blob access is not a stored grant: it is derived from the documents that
 reference the blob — see [Blobs](#blobs).
 
+## Wire shapes
+
+Code: `shapes.ts` (`Shapes`, `roundFloats`), `ShapeMsg` / `ShapeCol` and
+`encodeFrame` / `decodeFrame` in `wire.ts`, `transmit` / `onFrame` / `onValues` in
+`peer.ts`. Tests: `wireShapes.test.ts`, and one each in the transports'
+`ws.test.ts` and `webrtc.test.ts`. 0.4 decision 26: values that keep their keys are
+sent as binary frames, the keys once, in a `ShapeMsg`.
+
+- **Frame.** `[u32 BE header length][JSON header][bitmap][numbers][JSON list]`. The
+  header is the op's envelope without `data`, plus the number of its `shape`. The
+  bitmap says which columns are there; numbers are little-endian, 8 bytes (`n`) or
+  4 (`f`); the list holds the rest (`j`). A column that never changed (`c`) has its
+  value in the shape.
+- **Lossless.** A frame says what the JSON would, so signatures are made and
+  checked over the same values. Precision is lost only where the writer rounded
+  (`@wire`). The order of keys isn't kept, which signatures don't mind. The order
+  of the paths in a list of writes is, as they do mind that: a list in another
+  order starts a new shape (`Walk.disordered`).
+- **A shape** is the hull of what was seen of one (type, document, operation, path,
+  channel), so a key that drops out for a while changes nothing. Per document, not
+  per type (chosen in the build): a shape holds the keys and constant values of what
+  was seen, and must not show one document's to who may only read another.
+
+**When** (constants in `shapes.ts`):
+
+- From the third frame in a row that fits one shape (`SETTLED`). Each further
+  shape has to wait twice as long, up to 256 frames, so what never settles stays
+  JSON. Until the new shape is out, what fits the old one still goes by it.
+- A column not seen for 1000 frames goes with the next shape.
+- JSON: fewer than 3 columns, more than 4096, a `__proto__` key, and lists of writes
+  with removals, stamps of their own or paths that overlap.
+- Only ops sent alone are framed. `tx`, mail and snapshots are JSON.
+
+**Origin and servers:**
+
+- Only the origin of a write encodes it. It numbers its shapes, from a random start,
+  since others may still know those of its last run.
+- A server decodes a frame once, on arrival, and passes on the bytes of its values
+  unchanged (**decided**, supervising session, 2026-12-31: it holds the document, so
+  it needs every value anyway). It may write the header anew: readers get no
+  signature. What it got as JSON, or changed (clock fields), goes on as JSON.
+- The `ShapeMsg` goes reliably ahead of the first frame on each link, and again
+  after a reconnect. A lossy frame that overtakes it waits, up to 32 per link.
+- Shapes are kept per link, so one sender can't redefine another's.
+
+**`@wire({ precision, mode, keepOrder })`** on a field (`WireOptions`):
+
+- `precision: 'float32'` rounds its numbers when they are written to a channel that
+  isn't saved, at the writer too, since that is what gets signed. What is written to
+  a saved channel stays exact. Not allowed with `@clockField`. It is part of the
+  [declaration hash](#compatibility-check-version-message); the other two aren't.
+- `mode`: `'json'` never frames, `'binary'` from the first one on. In a write of
+  several fields, one field's mode counts for all of it.
+- `keepOrder`: receivers see an object's keys in the order they were written in. By
+  default it may differ.
+
+**Transports.** The encoder lives in the core (**decided**, 2026-12-31): a server needs
+the origin's shapes on every link, and transports don't know of each other. They
+only get `PeerLink.sendFrame?(frame, lossy)`, in order with `send`, or like
+`sendLossy`; it arrives at `TransportHandlers.binary`. Without it, values go as
+JSON. Unlike `sendBinary` (bytes of [blobs](#blobs)) it isn't paced. A test that taps
+a link must tap `sendFrame` / `binary` too: frames bypass `send` / `message`.
+
+**Measured** (one machine, Node):
+
+| | JSON | full precision | float32 |
+|---|---|---|---|
+| Pose of 55 bones | 5395 B | 2042 B | 1161 B |
+| 52 blendshapes | 2231 B | 677 B | 469 B |
+
+The pose's shape is 6.7 KB, once. Per pose frame its origin takes 18 us (JSON: 20),
+a server 14 us to decode it and pass it on (JSON: 39 to parse and write again).
+
 ## Mailboxes
 
 Code: `mailbox.ts`; `// --- mailboxes` in `peer.ts`. Tests: `mailbox.test.ts`,
@@ -2258,7 +2341,7 @@ with a free-space check before receiving.
 **Wire.** JSON `blob_get {rid, hash, offset, window}` / `blob_more {rid, upTo}`
 / `blob_cancel {rid}` / `blob_err {rid, reason}` plus binary frames
 `[u32 BE header length][JSON header {t:'blob_chunk', rid, i, n, size, mime}][payload]`
-(`encodeFrame` / `decodeFrame`), 32 KB chunks (`BLOB_CHUNK_BYTES`, under the
+(`encodeFrame` / `decodeFrame` in `wire.ts`), 32 KB chunks (`BLOB_CHUNK_BYTES`, under the
 WebRTC 64 KB message limit).
 
 **Flow control.** The receiver grants a window of chunks (`BLOB_WINDOW_CHUNKS`
@@ -2272,9 +2355,10 @@ once.
 loopback transport, `WsServerTransport` / `WsBackendTransport` (ws binary
 frames, `binaryType = 'arraybuffer'`) and `WebRtcTransport` (paced by
 `BinaryPacer` on `bufferedAmount`, `packages/mesh-transports/src/pacing.ts`,
-export `@fennsorenn/mesh-transports/pacing`). Binary frames are not ordered
+export `@fennsorenn/mesh-transports/pacing`). Blob frames are not ordered
 relative to JSON messages (the pacer may hold them); the blob protocol doesn't
-depend on that ordering.
+depend on that ordering. Document values go through `sendFrame` instead (see [Wire
+shapes](#wire-shapes)); both arrive at `binary`, told apart by the header's `t`.
 
 Tests: `packages/mesh/test/blobs.test.ts` (incl. streaming, flow control,
 compat, cancellation), `blobLifetime.test.ts`, `packages/mesh-transports/test/{ws,webrtc,pacing}.test.ts`.
@@ -2872,7 +2956,8 @@ it); `modelOf(cls)` compiles a class to the `ModelDecl` the mesh works with. Tes
 - `@model(rtype, { lazy?, channels?, unit?, parents?, ordered?, abstract? })` on the class; `@field(kind)` on each
   stored field, with a storage hint (`'string' | 'number' | 'boolean' |
   'uuid' | 'json' | 'timestamp'`) kept in `ModelDecl.fields` for storage
-  adapters; `@clockField()` for `clockFields`.
+  adapters; `@clockField()` for `clockFields`; `@wire({ precision?, mode?,
+  keepOrder? })` for how its values are sent (see [Wire shapes](#wire-shapes)).
 - Statics `validate`, `reads`, `mountOf`, `load` become the matching
   `ModelDecl` entries. They receive the document's fields
   (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` drive lazy
@@ -3095,11 +3180,12 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
   document types.
 - `packages/mesh/src/channels.ts` — `defineChannel`, the built-in channels,
   `LayerOrder`.
-- `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`, frames.
+- `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`.
 - `packages/mesh/src/sync.ts`, `containment.ts` (`Place`, `TreeApi`),
   `fracIndex.ts` — core model.
+- `packages/mesh/src/shapes.ts` — `Shapes`, `WireOptions`, `roundFloats`.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol
-  (`MESH_PROTOCOL`), SPI, test transport.
+  (`MESH_PROTOCOL`, `encodeFrame`), SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.
 - `packages/mesh-transports/src/` — `wsServer.ts`, `wsClient.ts`, `webrtc.ts`,
   `browser.ts` (`browserTransports`), `pacing.ts` (`BinaryPacer`).

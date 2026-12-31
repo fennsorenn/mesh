@@ -140,6 +140,16 @@ lamps.set('l1', 'level', 5);                         // the commit ends the prev
 - Writes are signed by who makes them, and checked by the home. For a stream that
   can't afford it, a channel says `signed: false`: its values are then only as
   trustworthy as the servers they pass through.
+- Values that keep their keys (a pose) are sent as binary frames, by themselves.
+  `@wire` on a field adjusts that:
+
+  ```ts
+  @wire({ precision: 'float32' }) @field('json') pose!: Pose;
+  ```
+
+  This rounds its numbers on channels that aren't saved; saved values stay exact.
+  `mode: 'json' | 'binary'` forces one or the other, `keepOrder: true` keeps the
+  order of an object's keys.
 - `layers(id, path)` lists what each channel has, `isLive(id, path)` tells
   whether something lies over the document, `resolve(id, path, fn)` combines them.
 - A document lives on the channel it was created on. `save(id)` saves one that

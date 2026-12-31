@@ -84,6 +84,8 @@ interface Node {
   segs: (string | number)[];
   /** The numbers below are rounded. */
   f32: boolean;
+  /** A path of a list of writes: which one, in their order. */
+  nth?: number;
   keys?: Map<string, Node>;
   items?: Node[];
   leaf?: Leaf;
@@ -112,6 +114,8 @@ interface Slot {
   frame: number;
   /** Frames in a row that changed nothing about `leaves`. */
   steady: number;
+  /** Paths of writes seen, for `Node.nth`. */
+  paths: number;
   issued: number;
   shape?: Shape;
   json: boolean;
@@ -265,7 +269,8 @@ export class Shapes {
       return null;
     }
     if (slot.json) return null;
-    if (w.reordered && slot.keepOrder) {
+    // (The order of a list of writes is part of what is signed.)
+    if (w.disordered || (w.reordered && slot.keepOrder)) {
       restart(slot);
       return null;
     }
@@ -286,6 +291,10 @@ export class Shapes {
     if (kept.length < slot.leaves.length) {
       prune(slot.root, slot.frame);
       slot.leaves = kept;
+    }
+    if (list) {
+      const nth = (l: Leaf) => slot.root.keys!.get(l.segs[0] as string)!.nth!;
+      slot.leaves.sort((a, b) => nth(a) - nth(b));
     }
     slot.leaves.forEach((l, i) => (l.col = l.order = i));
     slot.issued++;
@@ -315,6 +324,7 @@ const newSlot = (): Slot => ({
   leaves: [],
   frame: 0,
   steady: 0,
+  paths: 0,
   issued: 0,
   json: false,
   eager: false,
@@ -355,6 +365,8 @@ class Walk {
   /** The shape in use can hold it. */
   fits = true;
   reordered = false;
+  /** So are the paths of its writes. */
+  disordered = false;
   private last = -1;
 
   constructor(
@@ -379,6 +391,7 @@ class Walk {
     const { root } = this.slot;
     if (!Array.isArray(data) || !data.length) throw new Unfit();
     const seen = new Set<string>();
+    let last = -1;
     for (const w of data as FieldWrite[]) {
       for (const k in w) if (k !== 'path' && k !== 'value') throw new Unfit();
       if (seen.has(w.path)) throw new Unfit();
@@ -391,7 +404,10 @@ class Walk {
           if (overlap(p, w.path)) throw new Unfit(true);
         const o = this.optionsOf(w.path);
         node = this.child(root, w.path, o?.precision === 'float32');
+        node.nth = this.slot.paths++;
       }
+      if (node.nth! < last) this.disordered = true;
+      last = node.nth!;
       this.value(node, w.value, w.path ? {} : null);
     }
   }
@@ -538,6 +554,8 @@ interface Build {
   boxes: { array: boolean; up: number; key: string | number }[];
   into: number[];
   keys: (string | number)[];
+  /** The paths of a list of writes, in their order. */
+  paths: string[];
 }
 
 function readShape(msg: ShapeMsg): Shape {
@@ -606,7 +624,10 @@ function buildOf(shape: Shape): Build {
     into.push(d ? box(segs, d - 1, typeof segs[d - 1] === 'number') : -1);
     keys.push(d ? segs[d - 1] : 0);
   }
-  return { boxes, into, keys };
+  const paths = shape.list
+    ? [...new Set(shape.cols.map((c) => c[0][0] as string))]
+    : [];
+  return { boxes, into, keys, paths };
 }
 
 function readBody(
@@ -614,7 +635,7 @@ function readBody(
   bytes: Uint8Array
 ): { data: object; blobs: boolean } {
   const { cols, bits } = shape;
-  const { boxes, into, keys } = (shape.build ??= buildOf(shape));
+  const { boxes, into, keys, paths } = (shape.build ??= buildOf(shape));
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const bad = (): never => {
     throw new Error(`malformed frame of shape ${shape.n} of '${shape.of}'`);
@@ -676,8 +697,12 @@ function readBody(
   if (r !== rest.length || gaps) bad();
   let data = top[0];
   if (typeof data !== 'object' || data === null) return bad();
-  if (shape.list)
-    data = Object.entries(data).map(([path, value]) => ({ path, value }));
+  if (shape.list) {
+    const by = data as Record<string, unknown>;
+    data = paths
+      .filter((path) => Object.hasOwn(by, path))
+      .map((path) => ({ path, value: by[path] }));
+  }
   return { data: data as object, blobs };
 }
 

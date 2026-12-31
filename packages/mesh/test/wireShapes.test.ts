@@ -7,7 +7,13 @@ import { defineChannel } from '../src/channels.js';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { clockField, field, model, modelOf, wire } from '../src/model.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
-import { roundFloats, Shapes, type Frame } from '../src/shapes.js';
+import {
+  roundFloats,
+  withoutBlobs,
+  Shapes,
+  type Frame,
+} from '../src/shapes.js';
+import { canonical } from '../src/signing.js';
 import type { MeshTransport } from '../src/transport.js';
 import {
   decodeFrame,
@@ -42,6 +48,11 @@ const FIELDS = [
   },
   { name: 'text', kind: 'json' as const, wire: { mode: 'json' as const } },
   { name: 'raw', kind: 'json' as const, wire: { mode: 'binary' as const } },
+  {
+    name: 'both',
+    kind: 'json' as const,
+    wire: { precision: 'float32' as const, mode: 'binary' as const },
+  },
   { name: 'ordered', kind: 'json' as const, wire: { keepOrder: true } },
 ];
 const shapes = (id: string) => new Shapes({ id, fields: () => FIELDS });
@@ -282,6 +293,76 @@ describe('a frame says exactly what the JSON would', () => {
     expect(binary).toBeGreaterThan(1000);
   });
 
+  it('lists of writes, in any order and signed as they are', () => {
+    let seed = 11;
+    const rnd = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    let binary = 0;
+    for (let s = 0; s < 80; s++) {
+      const [a, b] = [shapes('A'), shapes('B')];
+      const paths = ['p', 'q.a', '1', '0', 'q.b'].slice(0, 2 + rnd(4));
+      let order = paths;
+      for (let i = 0; i < 80; i++) {
+        if (!rnd(12)) order = [...paths].sort(() => rnd(3) - 1);
+        const data = order
+          .filter(() => rnd(8))
+          .map((path) => ({
+            path,
+            value: rnd(5)
+              ? Object.fromEntries(
+                  ['x', 'y', 'z']
+                    .filter(() => rnd(9))
+                    .map((k) => [k, rnd(99) / 7])
+                )
+              : rnd(9),
+          }));
+        const m = op(data, {
+          op: rnd(2) ? 'layer' : 'fields',
+          path: undefined,
+        });
+        const f = a.encode('B', m);
+        if (!f) continue;
+        binary++;
+        if (f.shape) b.learn('A', f.shape);
+        const got = b.decode('A', decodeFrame(f.frame)!)!;
+        expect(canonical(got)).toBe(canonical(m));
+      }
+    }
+    expect(binary).toBeGreaterThan(300);
+  });
+
+  it('lists of writes, once the first key of one is long gone', () => {
+    const [a, b] = [shapes('A'), shapes('B')];
+    let told = 0;
+    for (let i = 0; i < 1200; i++) {
+      const data = [
+        { path: 'p', value: i < 5 ? { old: i, x: i } : { y: i, z: i } },
+        { path: 'q', value: i < 1150 ? { x: i } : { x: i, add: i } },
+      ];
+      const m = op(data, { op: 'layer', path: undefined });
+      const f = a.encode('B', m);
+      if (f?.shape) (told++, b.learn('A', f.shape));
+      if (f) expect(b.decode('A', decodeFrame(f.frame)!)).toEqual(m);
+    }
+    expect(told).toBe(3);
+  });
+
+  it('it is known whether one holds a blob reference', () => {
+    const [a, b] = [shapes('A'), shapes('B')];
+    const got = (make: (i: number) => object, path: string) =>
+      times(4, (i) => a.encode('B', op(make(i), { path })))
+        .flatMap((f) => {
+          if (f?.shape) b.learn('A', f.shape);
+          return f ? [b.decode('A', decodeFrame(f.frame)!)!.data] : [];
+        })
+        .map(withoutBlobs);
+    const ref = { $blob: 'a'.repeat(64), size: 1, mime: 'x/y' };
+    expect(got(xyz, 'pose')).toEqual([true, true]);
+    expect(got((i) => ({ ...xyz(i), ref }), 'pose.b')).toEqual([false, false]);
+    // Deeper than a shape goes.
+    const deep = times(40, (x) => x).reduce((o: object) => ({ o }), ref);
+    expect(got((i) => ({ ...xyz(i), deep }), 'pose.c')).toEqual([false, false]);
+  });
+
   it('`__proto__` as a key stays JSON', () => {
     const { run } = pair();
     expect(
@@ -336,6 +417,8 @@ describe('what a field can ask for', () => {
   });
 
   it('json: never a frame. binary: from the first one', () => {
+    // (Compared with its JSON: what wasn't rounded isn't by the frame.)
+    expect(size('both', (i) => ({ a: 0.1 + i }))).not.toContain('json');
     expect(size('text', xyz)).toEqual(times(5, () => 'json'));
     expect(size('raw', xyz)).not.toContain('json');
   });
@@ -475,10 +558,12 @@ interface Tap {
   /** What went over the link: JSON messages and frames. */
   json: MeshMessage[];
   frames: { frame: Frame; lossy: boolean }[];
+  /** Shapes and frames, by number, as they were sent. */
+  order: string[];
   /** Lossy frames and shapes wait here while it is set. */
   hold?: (() => void)[];
 }
-const taps = (): Tap => ({ json: [], frames: [] });
+const taps = (): Tap => ({ json: [], frames: [], order: [] });
 /** The transport, noting what is sent over it. */
 function tapped(inner: MeshTransport, tap: Tap): MeshTransport {
   return {
@@ -491,11 +576,13 @@ function tapped(inner: MeshTransport, tap: Tap): MeshTransport {
             ...link,
             send: (m) => {
               tap.json.push(m);
+              if (m.t === 'shape') tap.order.push(`shape ${m.n}`);
               if (m.t === 'shape' && tap.hold)
                 tap.hold.push(() => link.send(m));
               else link.send(m);
             },
             sendFrame: (f, lossy) => {
+              tap.order.push(`frame ${decodeFrame(f)!.header.shape}`);
               tap.frames.push({ frame: decodeFrame(f.slice())!, lossy });
               link.sendFrame!(f, lossy);
             },
@@ -580,6 +667,8 @@ describe('between peers', () => {
       expect(hop.frames.every((f) => f.lossy)).toBe(true);
       expect(shapesIn(hop)).toEqual(shapesIn(w.ht.yx));
       expect(shapesIn(hop).length).toBe(1);
+      const { n } = shapesIn(hop)[0];
+      expect(hop.order.slice(0, 2)).toEqual([`shape ${n}`, `frame ${n}`]);
     }
     // Not back to who wrote it.
     expect(w.ht.xy.frames).toEqual([]);
@@ -609,6 +698,24 @@ describe('between peers', () => {
     ]);
     expect(docs(w.h).get('d')!.pose).toEqual(before);
     warn.mockRestore();
+  });
+
+  it('several paths at once, written in another order', async () => {
+    const w = await world();
+    const [p, o] = [xyz(1), xyz(2)];
+    for (let i = 0; i < 16; i++) {
+      const [pose, other] = [
+        { ...p, x: i },
+        { ...o, y: i },
+      ];
+      docs(w.tb).update('d', i % 8 < 4 ? { pose, other } : { other, pose }, {
+        channel: 'preview',
+      });
+      await settle();
+      for (const x of [w.h, w.s, w.u])
+        expect(docs(x).get('d'), `${x.id} ${i}`).toEqual(docs(w.tb).get('d'));
+    }
+    expect(w.ht.yx.frames.length).toBeGreaterThan(0);
   });
 
   it('a link that comes back is told again', async () => {
