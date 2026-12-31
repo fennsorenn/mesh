@@ -6618,7 +6618,15 @@ export class MeshPeer implements PeerCore {
     const removedFrom = takes ? this.spotOf(col.rtype, w.id) : undefined;
     const removal = takes ? this.clock.tick() : undefined;
     if (takes && decider === 'self') {
-      this.takeBelow(col, w.id, removal!);
+      // An unsaved one is no part of the set, which may be refused already:
+      // nor is what goes with it.
+      const outer = this.currentSet;
+      if (!set) this.currentSet = null;
+      try {
+        this.takeBelow(col, w.id, removal!);
+      } finally {
+        this.currentSet = outer;
+      }
       if (set?.failed !== undefined)
         return done({ status: 'rejected', reason: set.failed });
     }
@@ -9074,7 +9082,7 @@ export class MeshPeer implements PeerCore {
 
     // From now on what it sends comes in order with its snapshots.
     entry.since = Infinity;
-    if (!part || part.gone.length || msg.docs.length) this.sendAgain(senderId);
+    if (!part || this.unsent.size) this.sendAgain(senderId, !!part);
     this.unsent.clear();
     this.startBeat();
     // Those we pass it on to may have compared with what we had before.
@@ -10661,7 +10669,7 @@ export class MeshPeer implements PeerCore {
 
   /** `peer` is back: send it what it lost with the link, that is on its way
    *  to its home there. */
-  private sendAgain(peer: string): void {
+  private sendAgain(peer: string, onlyUnsent = false): void {
     if (this.routes.isSibling(peer)) return;
     const to = new Set([peer]);
     const ours = (who: string) => who === this.id || this.isOwnParticipant(who);
@@ -10675,8 +10683,12 @@ export class MeshPeer implements PeerCore {
     const due: { col: AnyCollection; id: string; depth: number }[] = [];
     for (const col of this.collections.values())
       for (const id of new Set([
-        ...col.replica.ids().filter((d) => this.outlives(col, d, peer)),
-        ...col.replica.layered(),
+        ...(onlyUnsent
+          ? []
+          : [
+              ...col.replica.ids().filter((d) => this.outlives(col, d, peer)),
+              ...col.replica.layered(),
+            ]),
         ...(this.unsent.get(col)?.keys() ?? []),
       ])) {
         if (this.isLocal(col, id)) continue;
@@ -10689,7 +10701,10 @@ export class MeshPeer implements PeerCore {
       const r = col.replica;
       const c = r.creatorOf(id);
       const unsent = this.unsent.get(col)?.get(id);
-      if (c && (unsent?.has('') || this.outlives(col, id, peer))) {
+      if (
+        c &&
+        (unsent?.has('') || (!onlyUnsent && this.outlives(col, id, peer)))
+      ) {
         const doc = r.raw(id);
         send({
           ...this.snapshotEnv(col, 'upsert', id, doc, r.rootStamp(id)!, c.by),
@@ -10705,7 +10720,7 @@ export class MeshPeer implements PeerCore {
         for (const [path, e] of l) {
           if (
             !unsent?.get(ch)?.has(path) &&
-            (!props.endsWithWriter || e.via === peer || e.gone)
+            (onlyUnsent || !props.endsWithWriter || e.via === peer || e.gone)
           )
             continue;
           const list = by.get(e.v.n) ?? [];

@@ -6,7 +6,17 @@
  * so that it isn't mistaken for a script that no longer diverges.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { play, type Step, type WorldOptions } from './twoServers.js';
+import {
+  batch,
+  edit,
+  flush,
+  make,
+  play,
+  twoServers,
+  under,
+  type Step,
+  type WorldOptions,
+} from './twoServers.js';
 
 beforeAll(() => void vi.spyOn(console, 'error').mockImplementation(() => {}));
 afterAll(() => void vi.restoreAllMocks());
@@ -186,6 +196,28 @@ describe('known divergences', () => {
     expect(difference).toBeUndefined();
     // Not there by itself: it was found, and says what it was.
     expect(repaired).not.toEqual([]);
+  });
+
+  it('an unsaved document removed in a batch that is refused takes what is below it along (seed 3230)', async () => {
+    const w = await twoServers({ layers: true });
+    try {
+      const at = (id: string, channel: string) => ({ ...under(id), channel });
+      await w.step(make('A', 'n1', at('R', 'runtime')));
+      await w.step(make('A', 'n2', at('n1', 'preview')));
+      await w.step(make('A', 'n3'));
+      await w.step(flush());
+      // A saved document can't go below an unsaved one.
+      await w.step(
+        batch(edit('A', 'move', 'n3', under('n1')), edit('A', 'remove', 'n1'))
+      );
+      expect(w.writes.at(-2)!.edit.m).toBe('move');
+      expect(w.holds(w.peers.A, 'n1')).toBe(false);
+      expect(w.holds(w.peers.A, 'n2')).toBe(false);
+      expect(await w.difference()).toBeUndefined();
+      expect(w.repaired()).toEqual([]);
+    } finally {
+      w.close();
+    }
   });
 
   it.todo(

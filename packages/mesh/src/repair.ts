@@ -35,8 +35,7 @@ export interface Repaired {
   what: string[];
   /** Found when a link came back: it may only have been missed meanwhile. */
   back?: true;
-  /** Sent again and again, and still not the same: left alone from now on,
-   *  until it changes. */
+  /** Sent again and again, and still not the same: tried ever more rarely. */
   stuck?: true;
 }
 
@@ -48,15 +47,31 @@ export interface ComparisonStats {
   /** Documents sent again to a subscriber, and taken again from a source. */
   sent: number;
   taken: number;
-  /** Documents given up on (`Repaired.stuck`). */
+  /** Documents that stayed different however often they were sent
+   *  (`Repaired.stuck`). */
   stuck: number;
+  /** Is a comparison due, by what changed or was found? */
+  readonly due: boolean;
   /** The last of them, newest last. */
   last: Repaired[];
 }
 
 const KEPT = 200;
-/** So often one state of a document is sent again to who still hasn't it. */
+/** So often one state of a document is sent again to who still hasn't it,
+ *  before it waits longer each time: something may be in the way there (a
+ *  removal of its parent, not answered yet). */
 const TRIES = 3;
+/** After so many it counts as stuck. */
+const STUCK = 7;
+const LONGEST_WAIT_MS = 5 * 60_000;
+
+/** A state of a document that was sent again. */
+interface Try {
+  hash: number;
+  n: number;
+  /** Not to be compared before. */
+  until: number;
+}
 
 /** A document as one side of a comparison has it. */
 export interface Summed {
@@ -107,25 +122,17 @@ export interface RepairHost {
 }
 
 export class Repair {
-  readonly stats: ComparisonStats = {
-    compared: 0,
-    unequal: 0,
-    sent: 0,
-    taken: 0,
-    stuck: 0,
-    last: [],
-  };
+  readonly stats: ComparisonStats;
   /** id → type, and when it last changed. */
   private readonly recent = new Map<string, { rtype: string; at: number }>();
-  /** Subscriptions (theirs) → id → what we sent again, and how often. */
-  private readonly tries = new Map<
-    string,
-    Map<string, { hash: number; n: number }>
-  >();
+  /** Subscriptions (theirs) → id → what we sent again. */
+  private readonly tries = new Map<string, Map<string, Try>>();
   /** Subscriptions (theirs) that came back over a new link: all is compared,
    *  since nothing sent before is on its way any more. */
   private readonly back = new Set<string>();
-  /** Our subscriptions whose source we are to ask, and from when on. */
+  /** Subscriptions (theirs) that are to be compared again, and when. */
+  private readonly offers = new Map<string, number>();
+  /** Our subscriptions whose source we are to ask, and when. */
   private readonly asks = new Map<string, { peer: string; at: number }>();
   /** All served ones are to be compared, from then on. */
   private allAt: number | undefined;
@@ -137,7 +144,20 @@ export class Repair {
     /** How long a document has to be left alone before it is compared (ms);
      *  0: nothing is compared while a link stays up. */
     private readonly quietMs: number
-  ) {}
+  ) {
+    const due = (): boolean => this.isDue();
+    this.stats = {
+      compared: 0,
+      unequal: 0,
+      sent: 0,
+      taken: 0,
+      stuck: 0,
+      last: [],
+      get due() {
+        return due();
+      },
+    };
+  }
 
   close(): void {
     this.closed = true;
@@ -164,11 +184,21 @@ export class Repair {
   ended(sub: string): void {
     this.tries.delete(sub);
     this.back.delete(sub);
+    this.offers.delete(sub);
     this.asks.delete(sub);
   }
 
+  private isDue(): boolean {
+    return (
+      this.recent.size > 0 ||
+      this.asks.size > 0 ||
+      this.offers.size > 0 ||
+      this.allAt !== undefined
+    );
+  }
+
   private wake(): void {
-    if (this.timer || this.closed) return;
+    if (this.timer || this.closed || !this.quietMs) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.onQuiet();
@@ -188,40 +218,50 @@ export class Repair {
     if (all) this.allAt = undefined;
     const covers = (peer: string, sub: string, ours: boolean): boolean =>
       quiet.some(([id, rtype]) => this.host.covers(peer, sub, ours, rtype, id));
-    for (const [peer, sub] of this.host.served())
-      if (all || covers(peer, sub, false)) this.offer(peer, sub);
+    for (const [peer, sub] of [...this.host.served()])
+      if (
+        all ||
+        now >= (this.offers.get(sub) ?? Infinity) ||
+        covers(peer, sub, false)
+      )
+        this.offer(peer, sub);
     // Our source compares when what it sent us is quiet; we ask only if it
     // doesn't, as when it never heard of our change.
     for (const [peer, sub] of this.host.taken())
       if (!this.asks.has(sub) && covers(peer, sub, true))
         this.asks.set(sub, { peer, at: now + this.quietMs });
-    for (const [sub, { peer, at }] of this.asks) {
+    for (const [sub, { peer, at }] of [...this.asks]) {
       if (now < at) continue;
       this.asks.delete(sub);
       if (this.host.isActive(sub))
         this.host.transmit(peer, { t: 'sum_ask', subId: sub });
     }
-    if (this.recent.size || this.asks.size || this.allAt !== undefined)
-      this.wake();
+    if (this.isDue()) this.wake();
   }
 
-  /** As the source: it subscribed again, over a new link. */
+  // --- as the source --------------------------------------------------------------------
+
+  /** It subscribed again, over a new link. */
   offerBack(peer: string, sub: string): void {
     this.back.add(sub);
     this.offer(peer, sub);
   }
 
-  /** As the source: send our hash. */
+  /** Send our hash, without the documents `skip`. */
   offer(peer: string, sub: string, skip: readonly string[] = []): void {
     const given = this.host.given(peer, sub);
     if (!given) return;
-    const tries = this.tries.get(sub);
+    const now = Date.now();
     const except = new Set(
       this.back.has(sub) ? [] : [...this.recent.keys(), ...skip]
     );
+    // (What is left out for longer has its time in `offers`.)
+    const at = this.offers.get(sub);
+    if (at !== undefined && now >= at) this.offers.delete(sub);
+    const tries = this.tries.get(sub);
     for (const { id, hash } of given.docs) {
       const t = tries?.get(id);
-      if (t && t.n >= TRIES && t.hash === hash) except.add(id);
+      if (t && t.hash === hash && now < t.until) except.add(id);
     }
     this.host.transmit(peer, {
       t: 'sum',
@@ -232,48 +272,7 @@ export class Repair {
     });
   }
 
-  /** As the subscriber: the source's hash came. */
-  onSum(peer: string, msg: SumMsg): void {
-    const sub = msg.subId;
-    this.asks.delete(sub);
-    const held = this.host.held(peer, sub, msg.complete);
-    if (!held) return;
-    const except = new Set(msg.except);
-    const active = this.host.isActive(sub);
-    const docs = held.filter((d) => !except.has(d.id));
-    // A write of ours is on its way, or its answer: those later.
-    const open = active
-      ? docs.filter((d) => Number.isNaN(d.hash) || this.wroteNow(d.id))
-      : [];
-    if (open.length) {
-      this.asks.set(sub, { peer, at: Date.now() + (this.quietMs || 2000) });
-      this.wake();
-      return this.host.transmit(peer, {
-        t: 'sum_ask',
-        subId: sub,
-        except: open.map((d) => d.id),
-      });
-    }
-    this.stats.compared++;
-    if (sum(docs) === msg.hash) return this.host.equal(peer, sub, msg.complete);
-    this.stats.unequal++;
-    this.host.awaitPart(sub);
-    this.host.transmit(peer, {
-      t: 'sums',
-      subId: sub,
-      docs: Object.fromEntries(
-        docs.map((d) => [d.id, Number.isNaN(d.hash) ? '' : d.hash.toString(36)])
-      ),
-      ...(except.size ? { except: msg.except } : {}),
-    });
-  }
-
-  private wroteNow(id: string): boolean {
-    const r = this.recent.get(id);
-    return !!r && Date.now() - r.at < this.quietMs / 2;
-  }
-
-  /** As the source: what the subscriber has, since our hash isn't its. */
+  /** The subscriber says what it has, since our hash isn't its. */
   onSums(peer: string, msg: SumsMsg): void {
     const sub = msg.subId;
     const given = this.host.given(peer, sub);
@@ -289,52 +288,111 @@ export class Repair {
     for (const { id, hash } of given.docs) {
       const has = theirs.get(id);
       theirs.delete(id);
-      // A document with an unanswered write is sent whatever we have.
-      if (except.has(id) && has !== '') continue;
-      if (has === hash.toString(36)) {
-        tries.delete(id);
-        continue;
-      }
-      if (has === '' || this.again(peer, tries, id, hash, back)) send.add(id);
+      // One with an unanswered write there is sent whatever we have.
+      if (has === '') send.add(id);
+      else if (except.has(id)) continue;
+      else if (has === hash.toString(36)) tries.delete(id);
+      else if (this.again(peer, tries, id, hash, back)) send.add(id);
     }
-    const gone = [...theirs]
-      .filter(
-        ([id, has]) =>
-          has === '' ||
-          (!except.has(id) && this.again(peer, tries, id, -1, back))
+    const gone: string[] = [];
+    for (const [id, has] of theirs)
+      if (
+        has === '' ||
+        (!except.has(id) && this.again(peer, tries, id, -1, back))
       )
-      .map(([id]) => id);
-    if (!tries.size) this.tries.delete(sub);
+        gone.push(id);
+    this.lookAgain(sub, tries);
     this.host.send(peer, sub, send, gone);
   }
 
-  /** Is `id` to be sent again? */
+  /** Did it help? The next comparison says so. */
+  private lookAgain(sub: string, tries: Map<string, Try>): void {
+    if (!tries.size) return void this.tries.delete(sub);
+    if (!this.quietMs) return;
+    const now = Date.now();
+    let at = Infinity;
+    // One that went away on both sides since is of no interest.
+    for (const [id, t] of tries)
+      if (t.hash === -1 && now > t.until + LONGEST_WAIT_MS) tries.delete(id);
+      else at = Math.min(at, t.until);
+    this.offers.set(sub, Math.max(at, now + this.quietMs));
+    this.wake();
+  }
+
+  /** Is `id` to be sent again (`hash` -1: that it is gone)? */
   private again(
     peer: string,
-    tries: Map<string, { hash: number; n: number }>,
+    tries: Map<string, Try>,
     id: string,
     hash: number,
     back: boolean
   ): boolean {
+    const now = Date.now();
     const t = tries.get(id);
-    const n = t?.hash === hash ? t.n + 1 : 1;
-    if (n > TRIES) return false;
-    tries.set(id, { hash, n });
+    const same = t?.hash === hash ? t : undefined;
+    if (same && now < same.until) return false;
+    const n = (same?.n ?? 0) + 1;
+    const wait =
+      n < TRIES ? 0 : Math.min(this.quietMs * 2 ** (n - 2), LONGEST_WAIT_MS);
+    tries.set(id, { hash, n, until: now + wait });
     this.stats.sent++;
-    const stuck = n === TRIES;
-    if (stuck) this.stats.stuck++;
+    if (n === STUCK) this.stats.stuck++;
     this.note({
       peer,
       took: false,
       id,
       what: [hash < 0 ? 'extra' : 'differs'],
       ...(back ? { back: true as const } : {}),
-      ...(stuck ? { stuck: true as const } : {}),
+      ...(n >= STUCK ? { stuck: true as const } : {}),
     });
     return true;
   }
 
-  /** As the subscriber: we took the source's state of a document. */
+  // --- as the subscriber ----------------------------------------------------------------
+
+  /** The source's hash came. */
+  onSum(peer: string, msg: SumMsg): void {
+    const sub = msg.subId;
+    const held = this.host.held(peer, sub, msg.complete);
+    if (!held) return;
+    this.asks.delete(sub);
+    const except = new Set(msg.except);
+    const docs = held.filter((d) => !except.has(d.id));
+    // A write of ours is on its way, or its answer: those later.
+    const open = this.host.isActive(sub)
+      ? held.filter((d) => Number.isNaN(d.hash) || this.wroteNow(d.id))
+      : [];
+    if (open.length && this.quietMs) {
+      this.asks.set(sub, { peer, at: Date.now() + this.quietMs });
+      this.wake();
+    }
+    if (open.some((d) => !except.has(d.id)))
+      return this.host.transmit(peer, {
+        t: 'sum_ask',
+        subId: sub,
+        // (With what it left out, or we'd go on asking in turns.)
+        except: [...new Set([...except, ...open.map((d) => d.id)])],
+      });
+    this.stats.compared++;
+    if (sum(docs) === msg.hash) return this.host.equal(peer, sub, msg.complete);
+    this.stats.unequal++;
+    this.host.awaitPart(sub);
+    this.host.transmit(peer, {
+      t: 'sums',
+      subId: sub,
+      docs: Object.fromEntries(
+        docs.map((d) => [d.id, Number.isNaN(d.hash) ? '' : d.hash.toString(36)])
+      ),
+      ...(except.size ? { except: [...except] } : {}),
+    });
+  }
+
+  private wroteNow(id: string): boolean {
+    const r = this.recent.get(id);
+    return !!r && Date.now() - r.at < this.quietMs / 2;
+  }
+
+  /** We took the source's state of a document. */
   took(peer: string, id: string, what: string[], back = false): void {
     // (It had a write of ours that was waited on.)
     if (!what.length) return;
@@ -356,7 +414,7 @@ export class Repair {
       `[mesh] repair: ${r.took ? 'took' : 'sent'} '${r.id}' ` +
         `${r.took ? 'from' : 'to'} ${r.peer} again (${r.what.join(', ')})` +
         (r.back ? ' as its link came back' : '') +
-        (r.stuck ? '; it stays different, giving up' : '')
+        (r.stuck ? '; it stays different' : '')
     );
   }
 }

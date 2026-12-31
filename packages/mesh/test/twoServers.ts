@@ -208,16 +208,12 @@ export async function twoServers({
   };
   /** The peers compare what they hold until nothing is found any more. */
   const repaired = async (): Promise<void> => {
-    const found = () =>
-      Object.values(peers).reduce(
-        (n, p) => n + p.comparisons.taken + p.comparisons.sent,
-        0
-      );
-    for (let calm = 0, was = found(); calm < 4; ) {
+    const until = Date.now() + 3000;
+    for (let calm = 0; calm < 3 && Date.now() < until; ) {
       await new Promise((r) => setTimeout(r, compareAfterMs + 1));
       await flushAll();
-      calm = found() === was ? calm + 1 : 0;
-      was = found();
+      const due = Object.values(peers).some((p) => p.comparisons.due);
+      calm = due ? 0 : calm + 1;
     }
   };
   /** Once all is settled: how a peer differs from the home, if one does. */
