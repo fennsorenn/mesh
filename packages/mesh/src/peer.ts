@@ -387,8 +387,6 @@ interface OpenSet {
   undos: UndoEntry[];
   /** `afterCommit` callbacks: run once the set is in, dropped if refused. */
   after: (() => void)[];
-  /** How much of `txOut` was there when the set opened (see txMark). */
-  mark: Map<string, number> | null;
   /** The envelopes of the set's own writes: what a refusal takes back out
    *  of `txOut` (the runtime and hydrate writes queued beside them stay). */
   envs: Set<OpEnvelope>;
@@ -400,6 +398,8 @@ interface OpenSet {
  *  for each home, each decided whole by itself. */
 interface OpenBatch {
   parts: OpenSet[];
+  /** How much of `txOut` was there when it opened (see txMark). */
+  mark: Map<string, number> | null;
   /** Why all of it was refused: a write that belongs to no home we know. */
   failed?: string;
 }
@@ -812,8 +812,7 @@ export class MeshPeer implements PeerCore {
   private heldNotes: (() => void)[] | null = null;
   /** The set being written or committed on this peer (see OpenSet). */
   private currentSet: OpenSet | null = null;
-  /** The sets of the open tx scope, if a batch in it has several: each goes out
-   *  as a message of its own. */
+  /** The sets of the open tx scope: each goes out as a message of its own. */
   private txParts: OpenSet[] = [];
   /** Batches whose function has returned a promise that isn't settled. */
   private readonly unfinished = new Set<object>();
@@ -1721,14 +1720,11 @@ export class MeshPeer implements PeerCore {
       settles: [],
       undos: [],
       after,
-      mark: this.txMark(),
       envs: new Set(),
       replayed: new Set(),
     };
     batch.parts.push(part);
-    if (batch.parts.length > 1)
-      for (const p of batch.parts)
-        if (!this.txParts.includes(p)) this.txParts.push(p);
+    this.txParts.push(part);
     return part;
   }
 
@@ -1751,21 +1747,31 @@ export class MeshPeer implements PeerCore {
           id: this.id,
         };
     }
-    const lost =
-      !this.index.has(ref.id) &&
-      this.homeOf(ref.rtype, ref.id) === undefined &&
-      this.knownHome(ref.rtype, ref.id) === undefined;
+    const known = this.partHome(ref.rtype, ref.id);
+    const lost = known === undefined && !this.index.has(ref.id);
     // Below, or to, what a refused set had created.
     const failed = batch.parts.find((p) => p.failed !== undefined)?.failed;
     if (lost && failed !== undefined) return { refused: failed };
-    const at = this.collections.get(ref.rtype) ?? col;
-    const home = this.deciderFor(at, ref.id);
+    return {
+      part: this.partOfHome(batch, known ?? this.deciderFor(col)),
+      lost,
+    };
+  }
+
+  /** The home of a document as a set's `decider`; of one just removed, the
+   *  home it had. */
+  private partHome(rtype: string, id: string): string | undefined {
+    const home = this.homeOf(rtype, id) ?? this.knownHome(rtype, id);
+    return home === this.id ? 'self' : home;
+  }
+
+  private partOfHome(batch: OpenBatch, home: string): OpenSet {
     const part =
       batch.parts.find((p) => p.decider === home) ??
       batch.parts.find((p) => p.decider === undefined) ??
       this.openPart(batch);
     part.decider = home;
-    return { part, lost };
+    return part;
   }
 
   /** Refuse all sets of a batch. */
@@ -1788,7 +1794,7 @@ export class MeshPeer implements PeerCore {
     let after: (() => void)[] = [];
     try {
       return this.txScope(() => {
-        const batch: OpenBatch = { parts: [] };
+        const batch: OpenBatch = { parts: [], mark: this.txMark() };
         const outer = this.currentSet;
         this.currentSet = this.openPart(batch);
         let result: T | undefined;
@@ -1898,7 +1904,7 @@ export class MeshPeer implements PeerCore {
     set.entries = [];
     set.settles = [];
     set.after = [];
-    this.txTruncate(set.mark, set.envs);
+    this.txTruncate(set.batch.mark, set.envs);
     set.envs.clear();
   }
 
@@ -1996,19 +2002,23 @@ export class MeshPeer implements PeerCore {
   }
 
   /** `ops` as the messages they make: one for each set among `parts`. What is in
-   *  none goes along with the set of its own home, else with the one before. */
+   *  none goes along with the set of its own home; what belongs to another
+   *  home goes apart, since a home that refuses a message takes nothing of it. */
   private byPart(ops: OpEnvelope[], parts: readonly OpenSet[]): OpEnvelope[][] {
+    if (ops.length < 2) return [ops];
     const own = ops.map((op) => parts.find((p) => p.envs.has(op)));
     const here = [...new Set(own)].filter((p) => p !== undefined);
-    if (here.length < 2) return [ops];
-    const out = new Map<OpenSet, OpEnvelope[]>(here.map((p) => [p, []]));
-    let last = here[0];
+    if (!here.length) return [ops];
+    const out = new Map<OpenSet | undefined, OpEnvelope[]>();
     ops.forEach((op, i) => {
-      const col = this.collections.get(op.rtype);
-      const home = own[i] || !col ? undefined : this.deciderFor(col, op.id);
-      const to = own[i] ?? here.find((p) => p.decider === home) ?? last;
-      if (own[i]) last = to;
-      out.get(to)!.push(op);
+      let to = own[i];
+      if (!to) {
+        const home = this.partHome(op.rtype, op.id);
+        to = here.find((p) => p.decider === home);
+      }
+      const list = out.get(to);
+      if (list) list.push(op);
+      else out.set(to, [op]);
     });
     return [...out.values()];
   }
@@ -5815,10 +5825,13 @@ export class MeshPeer implements PeerCore {
     meta: { origin: string; channel: string; hydrate: boolean }
   ): WriteHandle {
     const outer = this.currentSet;
-    if (!outer || w.partOf || !ch.persisted || w.hydrateV)
+    if (!outer || w.hydrateV || (!ch.persisted && !w.partOf))
       return this.writeInSet(col, ch, w, meta);
     const { batch } = outer;
-    const to = this.partFor(batch, col, w);
+    // (What a write takes along is part of one this peer decides.)
+    const to = w.partOf
+      ? { part: this.partOfHome(batch, 'self'), lost: false }
+      : this.partFor(batch, col, w);
     if ('refused' in to) return done({ status: 'rejected', reason: to.refused });
     const { part, lost } = to;
     if (this.replaying?.entry) part.replayed.add(this.replaying.entry);
@@ -5908,7 +5921,12 @@ export class MeshPeer implements PeerCore {
       );
     };
     if (set) {
-      if (set.decider !== decider) return reject('cross-home');
+      if (set.decider !== decider)
+        return reject(
+          this.index.has(w.id)
+            ? 'cross-home'
+            : `not-found: ${col.rtype} '${w.id}'`
+        );
     }
     if (w.op === 'restore')
       return this.writeRestore(col, w, set!, decider, reject, unplace);
@@ -7132,7 +7150,7 @@ export class MeshPeer implements PeerCore {
     }
 
     // We decide: commit the set as a unit.
-    const batch: OpenBatch = { parts: [] };
+    const batch: OpenBatch = { parts: [], mark: this.txMark() };
     const set = this.openPart(batch, after);
     set.decider = 'self';
     const outerSet = this.currentSet;
@@ -7245,7 +7263,7 @@ export class MeshPeer implements PeerCore {
     // What this peer wrote along with the set (what a removal took, a place
     // it set right) goes on between the ops it belongs to: a document moved
     // out before its parent went must not seem to go with it.
-    const queue = this.txHold(set.mark);
+    const queue = this.txHold(batch.mark);
     for (const it of items) {
       const { col, env, data, corrected, change } = it;
       const lost =
@@ -7286,7 +7304,6 @@ export class MeshPeer implements PeerCore {
           : it.guarded
             ? { ...env, ack: undefined }
             : { ...env, data };
-      set.envs.add(fwd);
       if (it.fresh) this.firm.add(fwd);
       // An unguarded op of the set (runtime) still goes on toward its own
       // decider.

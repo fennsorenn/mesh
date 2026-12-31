@@ -32,7 +32,7 @@ const rule = (raw: unknown, ctx: { decides: boolean }) => {
   return { ...d, name: d.name.trim() };
 };
 const MODELS = declare({
-  doc: { channels: ['committed', 'runtime', 'preview'], validate: rule },
+  doc: { parents: ['home', 'doc'], channels: ['committed', 'runtime', 'preview'], validate: rule },
   cmd: { message: true, validate: rule },
 } as never);
 
@@ -129,6 +129,20 @@ describe('onOutcome', () => {
     await w.flush();
     expect(w.seen).toEqual([]);
     expect(logged).not.toHaveBeenCalled();
+  });
+
+  it('once of a removal, whatever it takes along', async () => {
+    const w = await world();
+    const docs = colOf<Doc>(w.s, 'doc');
+    docs.create({ id: 'c' }, { parent: { rtype: 'doc', id: 'd' } });
+    docs.onCommitted((c) => {
+      if (c.op === 'remove' && c.id === 'd') throw new Error('disk full');
+    });
+    w.s.onOutcome((...o) => void w.seen.push(o));
+    docs.remove('d');
+    await w.flush();
+    expect(w.seen).toMatchObject([[{ reason: 'disk full' }, { op: 'remove', id: 'd' }]]);
+    expect(docs.get('c')).toBeDefined();
   });
 
   it('of one nobody answered', async () => {
