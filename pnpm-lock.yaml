@@ -44,6 +44,22 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  packages/mesh-storage:
+    dependencies:
+      '@fennsorenn/mesh':
+        specifier: workspace:^
+        version: link:../mesh
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.1.1
+        version: 3.2.7(@types/node@22.20.5)(jsdom@26.1.0)
+
   packages/mesh-svelte:
     dependencies:
       '@fennsorenn/mesh':
