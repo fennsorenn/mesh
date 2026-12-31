@@ -1974,11 +1974,10 @@ export class MeshPeer implements PeerCore {
   }
 
   /** Run `fn`, holding back every op it sends; when it returns, each
-   *  recipient gets its ops in order — as ONE `tx` when there are several, as a
-   *  single op otherwise. Nested scopes join
-   *  the outer one. Writes still apply locally as they are issued, and values
-   *  on a lossy channel still go out at once. Only what `fn`
-   *  issues synchronously is held: a write after an `await` goes on its own. */
+   *  recipient gets its ops in order, as one message for each set (see
+   *  byPart). Nested scopes join the outer one. Writes still apply locally as
+   *  they are issued. Only what `fn` issues synchronously is held: a write
+   *  after an `await` goes on its own. */
   private txScope<T>(fn: () => T): T {
     if (this.txOut) return fn();
     const out = new Map<string, OpEnvelope[]>();
@@ -2122,7 +2121,7 @@ export class MeshPeer implements PeerCore {
    *  collection is gone, or (guarded policy) a collaborator has since changed
    *  the doc — in which case the action is consumed without applying. True also
    *  when what it changed isn't here any more: then it is brought in first, and
-   *  what fails after that is logged. */
+   *  what fails after that is reported (see onOutcome). */
   undo(): boolean {
     return this.step('undo');
   }

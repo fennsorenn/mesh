@@ -610,7 +610,7 @@ export class Collection<T extends object> {
       at: placeOpts(opts),
       channel: m.writeChannel(opts),
       undo: opts?.undo,
-        quiet: opts?.quiet,
+      quiet: opts?.quiet,
     });
   }
 
@@ -653,7 +653,7 @@ export class Collection<T extends object> {
         channel,
         undo: opts?.undo,
         quiet: opts?.quiet,
-        });
+      });
     });
   }
 
@@ -674,7 +674,7 @@ export class Collection<T extends object> {
         channel,
         undo: opts?.undo,
         quiet: opts?.quiet,
-        });
+      });
     });
   }
 
@@ -731,7 +731,7 @@ export class Collection<T extends object> {
         channel: m.removeChannel(opts, id),
         undo: opts?.undo,
         quiet: opts?.quiet,
-        })
+      })
     );
   }
 

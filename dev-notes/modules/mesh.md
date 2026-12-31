@@ -504,9 +504,8 @@ app field. Tests: `packages/mesh/test/tree.test.ts`, `placement.test.ts`.
   (40) gives all siblings new ones. A key off the wire that could leave no room
   next to it (one ending in `0`) is refused (`isOrderKey`).
 
-A place is refused with one of these reasons, as a `rejected` outcome; a local
-refusal is also logged with `console.error` (until the peer-wide outcome
-observer, 0.4 M7):
+A place is refused with one of these reasons, as a `rejected` outcome (see [Write
+outcomes are visible](#write-outcomes-are-visible)):
 
 | Reason | When |
 |---|---|
@@ -517,9 +516,9 @@ observer, 0.4 M7):
 | `parent-unknown` | the home never saw the parent (**decided**, user, 2026-12-30, for creates as for moves); one created earlier in the same batch counts as known. `incomplete` if the parent may be in storage |
 | `two-positions` | more than one of `at`, `before`, `after` |
 | `not-a-sibling` | `before` / `after` isn't held, or sits under another parent |
-| `not-found` | a move of a document that isn't held (the home also refuses a field write to one) |
+| `not-found` | a move of a document that isn't held (a field write to one is refused with it too) |
 | `cycle` | the new parent is the document or sits below it |
-| `cross-home` | a held document would leave its home's tree |
+| `cross-home` | a held document would leave its home's tree, also in a batch over both homes |
 | `parent-ends` | a saved document would sit below one that goes with its creator (`endsWithWriter`), at any depth. Save that one first, or both in one batch |
 | `parent-local` | a document that is sent would sit below one on a `local` channel |
 
@@ -673,10 +672,11 @@ removed key keeps its stamp, so an older write doesn't bring it back.
 **Dotted paths.** A path names one key per level. A dot inside a key is escaped,
 which `path('labels', 'v1.2')` does; `update` takes keys as they are.
 
-`WriteOpts` (last argument; `move` and `save` take only `undo`): `channel` (a
-name or a `defineChannel` constant; default: the document's base channel, for a
-new document the lowest its type lists) and `undo: false` (see
-[Undo / redo](#undo--redo-per-peer)). A write is never for one recipient:
+`WriteOpts` (last argument; `move` and `save` take only `undo` and `quiet`):
+`channel` (a name or a `defineChannel` constant; default: the document's base
+channel, for a new document the lowest its type lists), `undo: false` (see
+[Undo / redo](#undo--redo-per-peer)) and `quiet: true` (see [Write outcomes are
+visible](#write-outcomes-are-visible)). A write is never for one recipient:
 shared state is the same for all. What is for someone goes to a
 [mailbox](#mailboxes).
 
@@ -689,8 +689,10 @@ All writes are subject to:
   needs `update`, and under another
   parent also `create` there, checked by the decider.
 - Ack lifecycle: the deciding peer applies, persists, and acks; timeout
-  takes the write back, by stamp. A `batch` is decided whole (see [Writes that
-  travel together](#writes-that-travel-together-tx)).
+  takes the write back, by stamp. Of a `batch`, each home decides its part whole
+  (see [Writes that travel together](#writes-that-travel-together-tx)).
+- The document has to be here: a field write on a persisted channel to one that
+  isn't is refused `not-found`.
 
 ### Hydration (durable peers, boot)
 
@@ -830,22 +832,26 @@ it for free, collaboration-safe by construction.
 - **Grouping (`peer.batch`).** `batch(fn)` groups every committed write `fn`
   *issues* into one `UndoGroup`, undone and redone as a unit; a write outside a
   batch is its own group of one, and nested batches join the outer one. The
-  batch's writes also travel as one `tx` per recipient, and an undo or redo of
+  batch's writes also travel as one set per home, and an undo or redo of
   the group goes back the same way (see [Writes that travel
-  together](#writes-that-travel-together-tx)). Two properties matter and are
+  together](#writes-that-travel-together-tx)). Three properties matter and are
   easy to break:
   - **Membership is bound at ISSUE time, not at log time.** When another peer
     decides, the entry is only pushed on ack, by which point the batch has
     long since closed — so `localWrite` captures `this.currentGroup` alongside
     the pending ack (`undoGroup`). The consequence for callers: **issue every
     write inside the batch and await the acks afterwards.** Awaiting one
-    write's ack before issuing the next puts them in different actions.
+    write's ack before issuing the next puts them in different actions, which
+    mesh warns about (see [Sending a set](#sending-a-set-batch-txscope)).
   - **A group reaches the stack on its first CONFIRMED write** (`pushUndo`),
     so a batch whose writes are all rejected leaves no action behind, and
-    later confirmations append to the group already placed. Undo is
-    all-or-nothing across the group and replays entries in reverse issue order
-    (a batch that moves children out and then removes the parent needs the
-    parent back first).
+    later confirmations append to the group already placed. What one home
+    refuses is not in the group; undo undoes the rest. Entries are replayed in
+    reverse issue order (a batch that moves children out and then removes the
+    parent needs the parent back first).
+  - **A part confirmed after the group was undone is a step of its own**
+    (`UndoGroup.rest`): what was undone can still be redone, and the late part
+    can be undone.
 - **Recorded steps (`peer.recordUndoStep({undo, redo})`, type `UndoStep`).**
   For an action that is not a document write — e.g. a server-side file copy
   asked for by a message — the caller records its own step. It joins the open
@@ -863,15 +869,20 @@ it for free, collaboration-safe by construction.
 - **What isn't here any more** (its [unit](#units) was let go, or unloaded) is
   brought in first (`runSteps`): `undo()` returns true, and steps asked for
   meanwhile wait their turn. If that fails, takes longer than
-  `subscribeTimeoutMs`, or the policy then says no, the step is logged as
-  refused and is gone. A new write meanwhile ends what could be redone.
+  `subscribeTimeoutMs`, or the policy then says no, the step is reported as
+  refused, as the first write it would have made (`reportStep`), and is gone. A
+  new write meanwhile ends what could be redone.
   **Decided** (supervising session, 0.4 M6).
-- **A refused undo** (or redo) restores nothing, so `undo()` returns false, logs
-  the reason with `console.error`, and there is nothing to redo. That covers what
-  this peer can tell itself, such as undoing a removal without the right to
-  create. Where only the home knows, `undo()` has returned true by then: the
-  refusal is logged and the redo step goes when it arrives (`replayRefused`).
-  The peer-wide outcome observer (decision 27) is to carry both.
+- **A refused undo** (or redo) is all or nothing for each home. What a home
+  refuses leaves the step, and there is nothing to redo of it; the rest is undone
+  and can be redone. If nothing of it was accepted here, `undo()` returns false.
+  That covers what this peer can tell itself, such as undoing a removal without
+  the right to create. Where only the home knows, `undo()` has returned true by
+  then, and its part goes from the step when the refusal arrives
+  (`replayRefused`, `forgetReplayed`). The refused writes are reported like any
+  other, with `replay: 'undo'` or `'redo'` (see [Write outcomes are
+  visible](#write-outcomes-are-visible)). A step the policy skips at once is not
+  reported: `undo()` returns false.
 - **API:** `undo()`, `redo()`, `canUndo()`, `canRedo()`, `undoStatus()`,
   `clearUndoHistory()`, `onUndoChange(cb)`, `recordUndoStep(step)`. Test
   matrix in `packages/mesh/test/undo.test.ts`.
@@ -1950,9 +1961,9 @@ supervising session on 2026-12-31.
 @model('obsCommand', { message: true, parents: ['home', 'project'], channels: ['runtime'] })
 class ObsCommand { … }
 
-const box = peer.mailboxes.create(ObsCommand, { id, parent, channel, timeoutMs }); // box.ack
+const box = peer.mailboxes.create(ObsCommand, { id, parent, channel, timeoutMs, quiet }); // box.ack
 const same = peer.mailboxes.open(ObsCommand, id, { home? });
-box.send(data, { id? }): { id, ack }
+box.send(data, { id?, quiet? }): { id, ack }   // a refusal is told to onOutcome
 box.request(data, { id?, timeoutMs = 5000 }): Promise<RequestOutcome>
 //   { status: 'replied', data } | 'timeout' | 'unreachable' | { status: 'error', reason }
 box.subscribe((mail) => …, { name?, keepMs = 60_000, signal? }): { state, unsubscribe() }
@@ -2206,11 +2217,13 @@ before applying or relaying anything. *(Originally peers that didn't support
 version check replaced it.)*
 
 **Decided** (user, phase 3, accepted as direction): a batch goes to its home as
-one message and is decided whole by it; a batch across two homes is refused
-when it is written. Before phase 3, all or nothing held only per deciding peer.
+one message and is decided whole by it. Since 0.4 M7 a batch over documents of
+several homes is one set for each home. What one home refuses doesn't take back
+what another accepts, so such a batch can end half applied. On the writing peer
+it is one undo step.
 
 How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
-`packages/mesh/test/tx.test.ts` and `homeDecides.test.ts`):
+`packages/mesh/test/tx.test.ts`, `homeDecides.test.ts` and `batchFuzz.test.ts`):
 
 - **Wire.** `TxMsg { t: 'tx', ops: OpEnvelope[] }`. Each op keeps its own
   `ack`, so every write still has its own `WriteHandle` and outcome; app code
@@ -2220,8 +2233,9 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   only used once both sides run the same protocol and declarations (see
   [Compatibility check](#compatibility-check-version-message)).
 - **What a set is** (`OpenSet` in `peer.ts`). A set is what one `batch` issues
-  (also an undo or a redo), one incoming `tx`, or a single
-  committed write, which is a set of one. Only guarded writes take part in the
+  (also an undo or a redo) to the documents of one home, one incoming `tx`, or a
+  single committed write, which is a set of one. `OpenBatch` holds the sets of a
+  batch, its parts. Only guarded writes take part in the
   decision: those on a persisted channel, and not hydration.
   *Inferred:* layers, writes to documents that aren't saved, hydration and
   messages sent in a batch are no part of it. Where the batch is written, a
@@ -2230,31 +2244,41 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 
 ### Sending a set (`batch`, `txScope`)
 
-- **Holding the ops.** `batch` opens a set inside a tx scope (nested batches
-  join the outer one). Writes still apply locally as they are issued. The
-  stamped ops they send are held per recipient (`deliver`) and go out when the
-  scope closes: as one `tx` when a recipient gets several, as single ops
-  otherwise. Previews in a batch wait too. Messages go out at once. Only what `fn` issues synchronously
-  is held: a write after an `await` inside the batch is a set of its own.
-  Egress filters each op of a `tx` as it would filter it alone and drops the
-  ops the recipient may not see.
-- **One home.** The set's first guarded write fixes its decider (`deciderFor`,
-  see [Authority](#authority)). A later write whose decider differs refuses
-  the set at once (`cross-home`):
-  - every write of the set applied so far is rolled back here, newest first
+- **Holding the ops.** `batch` opens a tx scope (nested batches join the outer
+  one). Writes still apply locally as they are issued. The stamped ops they send
+  are held per recipient (`deliver`) and go out when the scope closes. Previews
+  in a batch wait too. Messages go out at once.
+- **One message per part** (`byPart`): a `tx`, or a single op if there is only
+  one. An op in no set (a runtime write, say) goes along with the set of its own
+  home, in the order written. If that home has no set in what the recipient gets,
+  it goes in a message apart from the sets: a home that refuses a message takes
+  nothing of it. Egress filters each op of a `tx` as it would filter it alone and
+  drops the ops the recipient may not see.
+- **Only what `fn` issues synchronously** is in the batch. A write after an
+  `await` in `batch(async () => …)` is a set and an undo step of its own. mesh
+  warns, once per batch, when a write is made on a persisted channel while the
+  promise of a batch is pending (`warnUnbatched`). It can't tell who made the
+  write, so an unrelated one can set it off.
+- **Which part a write is in** (`partFor`): that of its document's home, for a new
+  document the home of where it goes, for one just removed the home it had
+  (`partHome`).
+- **Any refusal refuses its part, at once.** *Inferred* (the spec named only tap
+  failures): that covers a `validate` throw, a refused place, `denied`,
+  `authority-offline`, `not-found`, and a tap throw where this peer decides
+  (`failSet`):
+  - every write of the part applied so far is rolled back here, newest first
     (`restoreState`, observers notified);
   - its pending acks are dropped;
   - what it queued in `txOut` is taken back out, so nothing stamped of it is
     sent;
   - every handle of it settles `rejected` with that reason.
 
-  Later writes in the same set are rejected at once and not applied. Messages
-  sent in the set that were already sent can't be recalled.
-- **Any refusal refuses the set.** *Inferred* (the spec named only
-  `cross-home` and tap failures): the same roll-back follows any refusal of
-  one of the set's guarded writes on this peer. That covers a `validate`
-  throw, `denied`, `authority-offline`, and a tap throw where this peer
-  decides.
+  Later writes of the part are rejected and not applied, as is what would go below
+  a document the part had created. The other parts go on. Messages that were
+  already sent can't be recalled.
+- **A write that belongs to no known home** (a create below a parent nobody knows,
+  a change to a document that was never here) refuses the whole batch
+  (`failBatch`).
 - **Where this peer decides** (a server's own documents, an external API
   write):
   1. `MeshPeerConfig.commitSet(apply)` wraps the whole set, and the taps
@@ -2265,16 +2289,23 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   3. When the set closes, the handles settle together (`acked` /
      `corrected`) and the undo entries are logged.
   4. Then the `afterCommit` callbacks run.
+
+  In a batch over several homes, `commitSet` wraps all of `fn`, but a throw out of
+  it refuses only the part this peer decides.
 - **Where another home decides** (a tab's writes, a mounted subtree):
   1. The writes are applied optimistically, with one pending ack per op.
   2. The set goes out toward the home as one `tx`.
   3. The home acks or refuses every op of it with one verdict.
-- **`fn` throws.** What it issued before the throw is committed as a set, then
-  the error is rethrown.
+- **`fn` throws.** What it issued before the throw is committed, then the error is
+  rethrown.
 - **Writes issued while a set commits.**
-  - Writes a tap issues while a set this peer decides is committing join that
-    set, as do the removals below a removed document and the creates of a
-    restore, whatever their channel. They are rolled back with the set and settle with it.
+  - Writes a tap issues to this peer's own documents while a set this peer
+    decides is committing join that set, as do the removals below a removed
+    document and the creates of a restore, whatever their channel. They are
+    rolled back with the set and settle with it.
+  - What such a tap writes to another home's documents is a part for that home.
+    If the set came in from another peer and is refused, it is taken back too. In
+    a batch made here it stands, like any other part.
   - On a peer that doesn't decide the set, a tap's writes are sets of their
     own (*inferred*).
   - Writes from an `afterCommit` callback are a set of their own: the set that
@@ -2293,7 +2324,8 @@ on (`handleFrame`). Then:
    remove's place in the index is gone afterwards. Creates are placed in the
    containment index where their `at` puts them, so who decides them and the
    subtree grants can see where they sit. The guarded ops must share one
-   decider, else the whole set is refused (`cross-home`). *Inferred:* the
+   decider, else the whole set is refused (`cross-home`); a sender makes a message
+   per home, so this doesn't come from a batch. *Inferred:* the
    guarded ops here are the ones that carry an ack.
 2. *Check.* For every op in order, the peer runs:
    - admission (grants, `admitOp`);
@@ -2312,11 +2344,12 @@ on (`handleFrame`). Then:
    - Otherwise every op is applied optimistically and its taps run. A tap
      failure is logged: a peer that doesn't decide can't nack. The acks are
      forwarded, and what is passed on goes out as a `tx` again.
-4. *Ours to decide.* The set commits inside `commitSet`: each op is applied
-   and its taps run.
+4. *Ours to decide.* The set is opened as a batch of its own (`OpenBatch`), so
+   what its taps write to other homes makes parts beside it. It commits inside
+   `commitSet`: each op is applied and its taps run.
    - If a tap of a guarded op (or `commitSet` itself) throws, every applied op
      is restored in reverse order and the whole set is refused with that
-     reason.
+     reason, along with those other parts.
    - On success every op is acked (`acked` / `corrected`) and the set is
      relayed in the order it was applied. What the home wrote along with it (the
      documents a removal took, a place it set right) goes out between the ops
@@ -2391,10 +2424,6 @@ points at it (see [Shares and mounts](#shares-and-mounts)).
   The deciding peer places every create of a refused set in the containment
   index (not only those checked before the failing op), so the restated
   removal reaches every subtree subscriber.
-- A set refused for `cross-home` can come from app actions that touch two homes
-  in one batch (e.g. a multi-edit across a mounted subtree and an own one).
-  Such an action is refused whole. Whether it should split into one batch per
-  home is open (question Q2 of phase 3).
 
 <a id="evicting-a-subtree-meshpeerevict"></a>
 ## Dropping a subtree (formerly `MeshPeer.evict`)
@@ -2620,6 +2649,23 @@ After the reconnect B holds the document below a node that is gone. The same see
 passes without the drop, and fails the same on the code before M2. Cause not
 investigated.
 
+`batchFuzz.test.ts` makes random batches over two homes, by both servers and a
+tab, with refusals, undo and redo, on a clock the test steps. It checks that each
+home takes all of its part or nothing, and that all peers end up the same:
+
+```
+BATCH_FUZZ_FROM=2001 BATCH_FUZZ_SEEDS=500 BATCH_FUZZ_STEPS=25 pnpm exec vitest run batchFuzz
+```
+
+**Known gap** (about 1 `batchFuzz` seed in 100, as often as before M7 with batches
+of one home): peers differ after a write that crosses the refusal of what it is
+below. The seeds are a todo in `divergences.test.ts`, for 0.4 M11.
+
+**Known gap** (for 0.4 M11; older than M7): a tab removes document `d`, then
+creates a document of another type with the same id in another home. If the home
+refuses the removal, putting `d` back throws `id-in-use` inside the ack handler,
+and acks are left hanging.
+
 **Known gap:** a document created below a parent that a subscriber isn't shown
 (its type isn't granted) reaches it with the next snapshot, not at once, unless
 that parent is the root of its grant. The same goes for edits of a document that
@@ -2790,12 +2836,39 @@ with `endsWithWriter: false`.
 A committed write is optimistic — the value is in the replica and on screen
 before the deciding peer has agreed to it — and a refusal makes the peer
 restore the pre-write state. So a rejected edit reads as a field reverting on
-its own, which is indistinguishable from a bug. Route every write's outcome
-(`handle.ack`) to one feedback place, and surface refusals only: an accepted
-write says nothing (a toast per keystroke-commit would be worse than silence),
-and a **write to a layer is not decided by the home** — its outcome is
-`unguarded`, or `rejected` at once where the writer has no right to it
-(`denied`) or the document is gone (`not-found`).
+its own, which is indistinguishable from a bug. Route all outcomes to one
+feedback place, which is what `onOutcome` is for:
+
+```ts
+const off = peer.onOutcome((outcome, write) => …);
+//   outcome: ReportedOutcome = rejected (reason, current?) | reverted | corrected (value)
+//   write: WriteInfo = { rtype, id, path?, op, channel, mailbox?, replay?: 'undo' | 'redo' }
+```
+
+- **Told of** every write of this peer's own that ends refused, reverted (no
+  answer in time) or corrected, whether that was decided here or at its home.
+  Never of `acked` or `unguarded`: an accepted write says nothing.
+- **A write to a layer** is not decided by the home. Its outcome is `unguarded`, or
+  `rejected` at once where the writer has no right to it (`denied`), `validate`
+  throws or the document is gone (`not-found`).
+- **`op`** is `upsert`, `patch`, `move`, `remove`, `restore` and `unsave` (an undone
+  removal and save) or `send`. `path` is there if one field was written.
+- **Each write of a refused set** is reported. A removal is reported once, not for
+  what it takes along.
+- **Mailboxes:** a refused `send` is reported with `op: 'send'`, the message's type
+  and id, and `mailbox`. A `request` isn't: its caller gets the outcome.
+- **Undo and redo:** `replay` says which. See [Undo / redo](#undo--redo-per-peer).
+- **Without an observer**, refused and reverted writes are logged with
+  `console.error`, corrected ones are not: `[mesh] write refused: bad name (patch
+  doc 'd' name)`, with `undo` or `redo` in place of `write` for those.
+- **`quiet: true`** on a write leaves it out of both, for a caller that looks at
+  `ack` itself. `WriteOpts`, `move`, `save`, `mailboxes.create` and a mailbox's
+  `send` take it.
+- **A callback that throws** is logged and stops no other.
+
+Code: `reportOutcome`, `watch`, `infoOf` in `peer.ts`. Tests:
+`packages/mesh/test/outcomes.test.ts`. A new way to refuse a write before it
+reaches `localWrite` has to go through `refuseWrite`, or nobody hears of it.
 
 ## Lazy loading
 
@@ -2879,7 +2952,7 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 
 - `packages/mesh/src/peer.ts` — `MeshPeer`, `MeshPeerConfig`, `MeshStatus`.
 - `packages/mesh/src/collection.ts` — `Collection`, `ModelDecl`,
-  `ValidateContext`, `StoreView`, write API.
+  `ValidateContext`, `StoreView`, write API, `WriteInfo`, `ReportedOutcome`.
 - `packages/mesh/src/replica.ts` — LWW storage, layers, `forget`.
 - `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
   `applyChains`.
