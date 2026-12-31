@@ -33,7 +33,11 @@ interface Doc {
   at?: number;
 }
 const models = declare({
-  node: { parents: ['home', 'node'], clockFields: ['at'] },
+  node: {
+    parents: ['home', 'node'],
+    clockFields: ['at'],
+    channels: ['committed', 'runtime', 'preview'],
+  },
 } as never);
 const nodes = (p: MeshPeer) => colOf<Doc>(p, 'node');
 
@@ -204,6 +208,46 @@ describe('the home checks who wrote it', () => {
     expect(all(w)).toEqual([0, 0, 0, 0]);
     expect(nodes(w.h).get('n2')?.x).toBe(0);
   });
+
+  it.each<[string, Partial<OpEnvelope>]>([
+    ['a patch', { op: 'patch', path: 'x', data: 9 }],
+    ['a removal', { op: 'remove' }],
+    ['a removal said to be of a preview', { op: 'remove', ch: 'runtime' }],
+    ['a document', { op: 'upsert', data: { id: 'n', x: 9 }, at: { parent: home('H'), order: 'V' } }],
+  ])('asking for no ack is no way around it: %s', async (_, o) => {
+    const w = await world();
+    w.h['onMessage']('S', {
+      t: 'op',
+      rtype: 'node',
+      id: 'n',
+      ch: 'committed',
+      origin: 'S#a',
+      v: { t: Date.now() + 5, c: 0, n: 'S#a' },
+      op: 'patch',
+      ...o,
+    });
+    await w.flush();
+    expect(all(w)).toEqual([0, 0, 0, 0]);
+  });
+
+  it.each(['S#a', 'S#b'] as const)(
+    'what moved or removed an unsaved document counts when it was saved meanwhile (%s)',
+    async (who) => {
+      const w = await world();
+      const under = { parent: { rtype: 'node', id: 'n' }, channel: 'runtime' };
+      const p = who === 'S#a' ? w.a : w.b;
+      for (const id of ['r1', 'r2']) nodes(w.a).create({ id, x: 1 }, under);
+      await w.flush();
+      w.h.batch(() => ['r1', 'r2'].map((id) => nodes(w.h).set(id, 'x', 2, { channel: 'committed' })));
+      nodes(p).move('r1', { parent: home('H') });
+      nodes(p).remove('r2');
+      await w.flush();
+      for (const q of [w.h, w.s, w.a, w.b]) {
+        expect(q.tree.parentOf('r1')?.id).toBe('H');
+        expect(nodes(q).get('r2')).toBeUndefined();
+      }
+    }
+  );
 
   it('a set counts whole: with a write taken out, none does', async () => {
     const w = await world();

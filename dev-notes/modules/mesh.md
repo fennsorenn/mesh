@@ -1841,7 +1841,7 @@ the tombstones a peer sends of its own home's documents.
 Code: `signing.ts` (`Signer`, `KeyRing`), `// --- keys` in `peer.ts`. Tests:
 `signing.test.ts`. **Decided** (user, 2026-12-30): forwards are dumb and trust
 doesn't depend on the path, so a write proves itself who wrote it. In the code
-since M4: every write that wants an ack, checked by its home. Planned for M8:
+since M4: every write that can change what is saved, checked by its home. Planned for M8:
 signatures carried through to subscribers, what a home says (acks, refusals,
 state, snapshots) signed by it, and whether lossy values are.
 
@@ -1864,7 +1864,10 @@ state, snapshots) signed by it, and whether lossy values are.
 - **What is signed**: all fields of the op as its writer sent it, except the ack
   id, as JSON with sorted keys. The writes one message carries have one signature,
   repeated on each, so a set that lost, gained or reordered a write proves
-  nothing (`Signer.signWrites`).
+  nothing (`Signer.signWrites`). Moves and removals of unsaved documents want no
+  ack and are signed one by one: the document may have been saved at the home
+  meanwhile. The home refuses any other write to a saved document that is not
+  signed, whether it asks for an ack or not.
 - **Passing on.** A server sends a write toward its home as it came (`asSent`),
   not as it understood it: corrections are made by the home again, and clock
   fields stay on the writer's clock, with `OpEnvelope.skew` saying what to add.

@@ -60,8 +60,8 @@ export interface OpEnvelope {
   ch: string;
   /** opId — present when the writer wants the authority's ack. */
   ack?: string;
-  /** With `ack`: its writer's signature over the writes it sent together, on
-   *  each of them (signing.ts). Whoever passes one on leaves it as it came. */
+  /** Its writer's signature (signing.ts): over all writes with an `ack` it sent
+   *  together, on each of them; a move or removal without one has its own. Whoever passes one on leaves it as it came. */
   sig?: string;
   /** With `sig`: what to add to its clock fields (`ModelDecl.clockFields`) to
    *  have them on the sender's clock, since they still are on the writer's. */

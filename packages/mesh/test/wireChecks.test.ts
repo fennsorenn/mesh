@@ -197,7 +197,7 @@ describe('stamps and keys off the wire', () => {
     const x = await setup();
     await x.grant(RUCD);
     const v = { t: Date.now() + 5000, c: 0, n: 'E' };
-    await x.say(x.op({ id: 'n', data: { id: 'n' }, at: at('R', 'V', v) }));
+    await x.say(x.op({ id: 'n', data: { id: 'n' }, at: at('R', 'V', v), ack: '1' }));
     x.notes.move('n', { parent: home('S') });
     expect(x.s.tree.parentOf('n')?.id).toBe('S');
   });

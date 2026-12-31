@@ -907,7 +907,8 @@ describe('layers: previews (decisions 20, 21)', () => {
 
 describe('layers: when the document comes and goes', () => {
   it('of one created again, only what was written after its removal counts', () => {
-    const at = (c: number) => ({ t: Date.now(), c, n: 'X' });
+    const t = Date.now() + 1000;
+    const at = (c: number) => ({ t, c, n: 'X' });
     const ops = {
       old: (n: Collection<Doc>) =>
         n.applyLayer('n', 'runtime', [{ path: 'a', value: 1 }], at(1), { origin: 'X' }),
