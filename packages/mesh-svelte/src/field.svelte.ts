@@ -14,6 +14,9 @@
  * edit the field tracks the document live. The draft holds exactly what was
  * typed, so intermediate states ('1.', '-') survive until commit.
  *
+ * Created in a component, or in an effect, an edit that is still open when that
+ * goes away is given up, as `cancel` does. Elsewhere, call `cancel` yourself.
+ *
  * A field belongs to one (collection, id, path). For a reactive id, create it
  * in a `$derived` — a new id gets a fresh field with no stale draft.
  */
@@ -67,6 +70,11 @@ export class MeshField<V, T extends object = Record<string, unknown>> {
       id,
       (c) => getPath(c.get(id), path) as V | undefined
     );
+    try {
+      $effect(() => () => this.cancel());
+    } catch {
+      // Created outside of any component or effect: nothing to end with.
+    }
   }
 
   /** Current value: the in-flight draft while editing, else the document's.
@@ -116,7 +124,7 @@ export class MeshField<V, T extends object = Record<string, unknown>> {
   };
 
   /** Give the edit up: the field shows the document again, here and everywhere.
-   *  Call it when the control goes away mid-edit (`onDestroy`). */
+   *  A field created in a component does it by itself when that goes. */
   cancel = (): void => {
     this.#gesture = null;
     this.#draft = null;
