@@ -60,6 +60,31 @@ export interface WriteOpts {
    *  edit. Such a write still replicates, persists and acks exactly as normal —
    *  the only thing it skips is the undo entry. */
   undo?: boolean;
+  /** The caller looks at `ack` itself: `MeshPeer.onOutcome` isn't told how this
+   *  write ends, and nothing is logged. */
+  quiet?: boolean;
+}
+
+/** A write that didn't end as it was made (see `MeshPeer.onOutcome`). */
+export type ReportedOutcome = Exclude<
+  WriteOutcome,
+  { status: 'acked' } | { status: 'unguarded' }
+>;
+
+/** Which write an outcome is about. */
+export interface WriteInfo {
+  rtype: string;
+  id: string;
+  /** What was written, if it was one field. */
+  path?: string;
+  /** `restore` and `unsave`: an undone `remove` and `save`. `send`: a message to
+   *  a mailbox; `rtype` and `id` are the message's. */
+  op: 'upsert' | 'patch' | 'move' | 'remove' | 'restore' | 'unsave' | 'send';
+  channel: string;
+  /** The mailbox a message was sent to. */
+  mailbox?: string;
+  /** It was part of an undo or a redo. */
+  replay?: 'undo' | 'redo';
 }
 
 /** Where a document goes: a parent and one position under it (`at`, `before`
@@ -235,6 +260,8 @@ export interface LocalWrite {
   place?: Place;
   /** false = do not log an undo entry for this write (see WriteOpts.undo). */
   undo?: boolean;
+  /** See WriteOpts.quiet. */
+  quiet?: boolean;
   /** restore: the subtree as this peer knew it, parents first. */
   docs?: RemovedDoc[];
   /** Part of a write this peer decides (what a remove takes along, what a
@@ -261,6 +288,8 @@ export interface PeerCore {
   now(): number;
   readonly channels: ChannelRegistry;
   localWrite<T extends object>(col: Collection<T>, w: LocalWrite): WriteHandle;
+  /** A write refused before it is one. */
+  refuseWrite(rtype: string, w: LocalWrite, reason: string): WriteHandle;
   connected(peerId: string): boolean;
   /** Who decides a committed write to (col, id): 'self' or a peer address. */
   deciderFor(col: Collection<any>, id?: string): string;
@@ -581,6 +610,7 @@ export class Collection<T extends object> {
       at: placeOpts(opts),
       channel: m.writeChannel(opts),
       undo: opts?.undo,
+      quiet: opts?.quiet,
     });
   }
 
@@ -588,17 +618,22 @@ export class Collection<T extends object> {
    *  persisted one, becomes its base, with the values the current base has.
    *  What lies above stays. Needs the right to create it. Undone, the
    *  document goes. */
-  save(id: string, opts?: { undo?: boolean }): WriteHandle {
+  save(id: string, opts?: Pick<WriteOpts, 'undo' | 'quiet'>): WriteHandle {
     return this.on(id, (m) => {
       const doc = m.replica.raw(id);
       if (doc === undefined)
-        return refused(`not-found: ${m.rtype} '${id}'`);
+        return this.peer.refuseWrite(
+          m.rtype,
+          { op: 'upsert', id, channel: m.order.main!, quiet: opts?.quiet },
+          `not-found: ${m.rtype} '${id}'`
+        );
       return this.peer.localWrite(m, {
         op: 'upsert',
         id,
         data: doc,
         channel: m.order.main,
         undo: opts?.undo,
+        quiet: opts?.quiet,
       });
     });
   }
@@ -617,7 +652,8 @@ export class Collection<T extends object> {
         data: gone ? writes : data,
         channel,
         undo: opts?.undo,
-        });
+        quiet: opts?.quiet,
+      });
     });
   }
 
@@ -637,7 +673,8 @@ export class Collection<T extends object> {
         data: whole ? m.plain(value) : write?.gone ? [write] : value,
         channel,
         undo: opts?.undo,
-        });
+        quiet: opts?.quiet,
+      });
     });
   }
 
@@ -663,7 +700,7 @@ export class Collection<T extends object> {
    *  document's tree decides it, `validate` sees the new parent
    *  (`ctx.parent`), and it can be undone. It stays in its home's tree
    *  (`cross-home` otherwise). Fields written meanwhile are untouched. */
-  move(id: string, to: PlaceOpts, opts?: { undo?: boolean }): WriteHandle {
+  move(id: string, to: PlaceOpts, opts?: Pick<WriteOpts, 'undo' | 'quiet'>): WriteHandle {
     return this.on(id, (m) =>
       this.peer.localWrite(m, {
         op: 'move',
@@ -676,6 +713,7 @@ export class Collection<T extends object> {
         },
         channel: m.baseOf(id),
         undo: opts?.undo,
+        quiet: opts?.quiet,
       })
     );
   }
@@ -692,7 +730,8 @@ export class Collection<T extends object> {
         id,
         channel: m.removeChannel(opts, id),
         undo: opts?.undo,
-        })
+        quiet: opts?.quiet,
+      })
     );
   }
 
@@ -1096,10 +1135,6 @@ export class Collection<T extends object> {
     return this.baseOf(id);
   }
 
-}
-
-function refused(reason: string): WriteHandle {
-  return { ack: Promise.resolve({ status: 'rejected', reason }) };
 }
 
 /** The placement part of a write's options, if it has one. */

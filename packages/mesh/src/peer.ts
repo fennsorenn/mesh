@@ -70,6 +70,7 @@ import {
 import {
   isLossyMail,
   MAIL_TIMEOUT_MS,
+  MAIL_WARN_AT,
   Mailboxes,
   MAILBOX_RTYPE,
   mailboxModel,
@@ -90,7 +91,9 @@ import {
   type PeerCore,
   type StoreView,
   type ValidateContext,
+  type ReportedOutcome,
   type WriteHandle,
+  type WriteInfo,
   type WriteOutcome,
 } from './collection.js';
 import {
@@ -179,6 +182,10 @@ export interface MeshPeerConfig {
    *  persisted channel are kept (mailbox.ts). Without one, there can't be such a
    *  mailbox here. */
   mailStore?: MailStore;
+  /** A mailbox here without a timeout and without a subscriber keeps everything:
+   *  a warning is logged once it holds more messages than this (default 1000).
+   *  Nothing is dropped. */
+  mailWarnAt?: number;
   /** Signature algorithms: one with the name of a built-in one (`ed25519`)
    *  replaces it, e.g. by node:crypto's; another is known beside it. The first
    *  makes this peer's keys when it isn't given any. */
@@ -317,6 +324,8 @@ export interface UndoStatus {
 interface UndoGroup {
   entries: (UndoEntry | UndoStep)[];
   placed: boolean;
+  /** What was confirmed only after the rest had been undone. */
+  rest?: UndoGroup;
 }
 
 /** One applied write of an open set, kept to roll the set back. */
@@ -357,7 +366,10 @@ interface TombPlace {
  *  single write; the writes a tap issues while a set this peer decides
  *  commits join that set (see `batch`). */
 interface OpenSet {
-  /** Who decides the set: that of its first guarded write. */
+  /** The batch it is a part of. */
+  batch: OpenBatch;
+  /** Who decides the set: the home of its documents. Not known before its first
+   *  write. */
   decider?: string;
   /** Why the set was refused, once it was. */
   failed?: string;
@@ -375,11 +387,27 @@ interface OpenSet {
   undos: UndoEntry[];
   /** `afterCommit` callbacks: run once the set is in, dropped if refused. */
   after: (() => void)[];
-  /** How much of `txOut` was there when the set opened (see txMark). */
-  mark: Map<string, number> | null;
   /** The envelopes of the set's own writes: what a refusal takes back out
    *  of `txOut` (the runtime and hydrate writes queued beside them stay). */
   envs: Set<OpEnvelope>;
+  /** What of the undone (redone) action its writes undo. */
+  replayed: Set<UndoEntry>;
+}
+
+/** What one `batch` (or one incoming set, with what its taps write) issues: a set
+ *  for each home, each decided whole by itself. */
+interface OpenBatch {
+  parts: OpenSet[];
+  /** How much of `txOut` was there when it opened (see txMark). */
+  mark: Map<string, number> | null;
+  /** Why all of it was refused: a write that belongs to no home we know. */
+  failed?: string;
+}
+
+/** An action being undone or redone, and which part of it a write is for. */
+interface Replayed {
+  group: UndoGroup;
+  part: OpenSet;
 }
 
 /** Thrown out of `MeshPeerConfig.commitSet`'s `apply` to roll a refused
@@ -491,7 +519,7 @@ interface PendingAck extends Waiting {
   /** The action this write belongs to (see `MeshPeer.batch`). */
   undoGroup?: UndoGroup | null;
   /** The action it undoes or redoes. */
-  replays?: UndoGroup;
+  replays?: Replayed;
 }
 
 /** A timed-out write kept for a while, in case its ack is late, not lost. */
@@ -763,7 +791,7 @@ export class MeshPeer implements PeerCore {
    *  writes are NOT recorded — the stacks are moved explicitly instead. */
   private replayMode: 'none' | 'undo' | 'redo' = 'none';
   /** The action being undone or redone. */
-  private replaying: UndoGroup | undefined;
+  private replaying: { group: UndoGroup; entry?: UndoEntry } | undefined;
   private readonly undoObservers: ((s: UndoStatus) => void)[] = [];
   private readonly blobService: BlobService;
 
@@ -784,6 +812,13 @@ export class MeshPeer implements PeerCore {
   private heldNotes: (() => void)[] | null = null;
   /** The set being written or committed on this peer (see OpenSet). */
   private currentSet: OpenSet | null = null;
+  /** The sets of the open tx scope: each goes out as a message of its own. */
+  private txParts: OpenSet[] = [];
+  /** Batches whose function has returned a promise that isn't settled. */
+  private readonly unfinished = new Set<object>();
+  private readonly outcomeObservers = new Set<
+    (outcome: ReportedOutcome, write: WriteInfo) => void
+  >();
   /** While an incoming set this peer doesn't decide is applied: the
    *  `afterCommit` callbacks to run once it is in. */
   private afterQueue: (() => void)[] | null = null;
@@ -1561,8 +1596,8 @@ export class MeshPeer implements PeerCore {
   // protocol. Writes to other channels are never logged (the commit is the
   // action boundary), so gizmo-drag coalescing is a non-issue.
 
-  /** Run `fn`, grouping every committed write it issues into ONE set: one
-   *  undo action, one message per recipient, decided whole by one home.
+  /** Run `fn`, grouping every committed write it issues into ONE action: one
+   *  undo step, and one set, decided whole by the home of its documents.
    *
    *  For edits that are conceptually single but structurally several — deleting
    *  a node and its descendants, or reparenting a node's children before
@@ -1571,16 +1606,20 @@ export class MeshPeer implements PeerCore {
    *
    *  The home of the set's documents decides it whole (see `deciderFor`):
    *  every write of it is accepted, or none is, and the handles settle
-   *  together. A write that would take the set to a second home refuses all
-   *  of it at once (`cross-home`): what was applied of it is rolled back here
-   *  and none of it is sent. So does any other refusal of one of its writes
-   *  on this peer (a check, a missing grant, an unreachable home, a
-   *  tap that throws where this peer decides). Writes on channels that
-   *  aren't persisted are not part of the decision: they go out as they are issued and a refusal doesn't recall them.
+   *  together. Any refusal of one of its writes on this peer (a check, a missing
+   *  grant, an unreachable home, a tap that throws where this peer
+   *  decides) refuses all of it at once: what was applied of it is rolled back
+   *  here and none of it is sent. Writes on channels that aren't persisted
+   *  are not part of the decision: a refusal doesn't recall them.
+   *
+   *  Documents of several homes make several sets, one for each home. What one
+   *  home refuses doesn't take back what another accepts, so the action can
+   *  end half applied; undo then undoes that half.
    *
    *  If `fn` throws, what it issued before the throw is committed as a set,
    *  then the error is rethrown. Only what `fn` issues synchronously is in
-   *  the set: a write after an `await` is a set of its own. */
+   *  the set: a write after an `await` is a set of its own, which is
+   *  logged. */
   batch<T>(fn: () => T): T {
     const run = (): T => {
       if (this.currentGroup) return fn(); // nested: join the open action
@@ -1592,7 +1631,160 @@ export class MeshPeer implements PeerCore {
         this.currentGroup = null;
       }
     };
-    return this.currentSet ? run() : this.runLocalSet(run);
+    const out = this.currentSet ? run() : this.runLocalSet(run);
+    if (!(out instanceof Promise)) return out;
+    const mark = {};
+    this.unfinished.add(mark);
+    return out.finally(() => this.unfinished.delete(mark)) as T;
+  }
+
+  /** `w` is made while the function of a batch goes on: after an `await` in it,
+   *  most likely. Said once for each batch. */
+  private warnUnbatched(rtype: string, w: LocalWrite): void {
+    if (!this.unfinished.size || this.currentSet || w.hydrateV) return;
+    if (!this.channels.get(w.channel)?.persisted) return;
+    this.unfinished.clear();
+    console.warn(
+      `[mesh] ${rtype} '${w.id}' was written while an async batch() was waiting: what a batch writes after an await is not part of it (not decided with it, and an undo step of its own)`
+    );
+  }
+
+  // --- outcomes ---------------------------------------------------------------------
+
+  /** Called for every write of this peer's own that doesn't end `acked` or
+   *  `unguarded`, and for every message a mailbox refuses, unless it was made with
+   *  `quiet`. While there is no observer, refused writes are logged as errors. */
+  onOutcome(
+    cb: (outcome: ReportedOutcome, write: WriteInfo) => void
+  ): () => void {
+    const own = (o: ReportedOutcome, w: WriteInfo) => cb(o, w);
+    this.outcomeObservers.add(own);
+    return () => {
+      this.outcomeObservers.delete(own);
+    };
+  }
+
+  private reportOutcome(o: WriteOutcome, w: WriteInfo): void {
+    if (o.status === 'acked' || o.status === 'unguarded') return;
+    for (const cb of [...this.outcomeObservers])
+      try {
+        cb(o, w);
+      } catch (e) {
+        console.error('[mesh] onOutcome callback failed:', e);
+      }
+    if (this.outcomeObservers.size || o.status === 'corrected') return;
+    const why = o.status === 'reverted' ? 'no answer from its home' : o.reason;
+    const at = w.path ? ` ${w.path}` : w.mailbox ? ` to '${w.mailbox}'` : '';
+    console.error(
+      `[mesh] ${w.replay ?? 'write'} refused: ${why} (${w.op} ${w.rtype} '${w.id}'${at})`
+    );
+  }
+
+  private watch(h: WriteHandle, w: WriteInfo): void {
+    // (One that throws late is the caller's.)
+    h.ack.then(
+      (o) => this.reportOutcome(o, w),
+      () => {}
+    );
+  }
+
+  private infoOf(rtype: string, w: LocalWrite): WriteInfo {
+    const one =
+      w.op === 'fields' && (w.data as FieldWrite[]).length === 1
+        ? (w.data as FieldWrite[])[0].path
+        : undefined;
+    const path = w.path ?? one;
+    return {
+      rtype,
+      id: w.id,
+      ...(path ? { path } : {}),
+      op: w.op === 'fields' || w.op === 'layer' ? 'patch' : w.op,
+      channel: w.channel,
+      ...(this.replayMode === 'none' ? {} : { replay: this.replayMode }),
+    };
+  }
+
+  /** PeerCore: a write refused before it is one. */
+  refuseWrite(rtype: string, w: LocalWrite, reason: string): WriteHandle {
+    const h = done({ status: 'rejected', reason });
+    if (!w.quiet) this.watch(h, this.infoOf(rtype, w));
+    return h;
+  }
+
+  // --- sets -------------------------------------------------------------------------
+
+  private openPart(batch: OpenBatch, after: (() => void)[] = []): OpenSet {
+    const part: OpenSet = {
+      batch,
+      entries: [],
+      settles: [],
+      undos: [],
+      after,
+      envs: new Set(),
+      replayed: new Set(),
+    };
+    batch.parts.push(part);
+    this.txParts.push(part);
+    return part;
+  }
+
+  /** The set of the open batch that `w` is in, by the home of its document: of
+   *  where it goes, if it is new. `lost`: no home is known, so whatever refuses
+   *  it refuses the batch. Undefined: refused already, with what it belongs to. */
+  private partFor(
+    batch: OpenBatch,
+    col: AnyCollection,
+    w: LocalWrite
+  ): { part: OpenSet; lost: boolean } | { refused: string } {
+    if (batch.failed !== undefined) return { refused: batch.failed };
+    let ref: NodeRef = { rtype: col.rtype, id: w.id };
+    if (!this.index.has(w.id) && (w.op === 'upsert' || w.op === 'restore')) {
+      const { parent, before, after } = w.at ?? {};
+      ref = w.place?.parent ??
+        parent ??
+        this.index.parentRefOf(before ?? after ?? '') ?? {
+          rtype: HOME_RTYPE,
+          id: this.id,
+        };
+    }
+    const known = this.partHome(ref.rtype, ref.id);
+    const lost = known === undefined && !this.index.has(ref.id);
+    // Below, or to, what a refused set had created.
+    const failed = batch.parts.find((p) => p.failed !== undefined)?.failed;
+    if (lost && failed !== undefined) return { refused: failed };
+    return {
+      part: this.partOfHome(batch, known ?? this.deciderFor(col)),
+      lost,
+    };
+  }
+
+  /** The home of a document as a set's `decider`; of one just removed, the
+   *  home it had. */
+  private partHome(rtype: string, id: string): string | undefined {
+    const home = this.homeOf(rtype, id) ?? this.knownHome(rtype, id);
+    return home === this.id ? 'self' : home;
+  }
+
+  private partOfHome(batch: OpenBatch, home: string): OpenSet {
+    const part =
+      batch.parts.find((p) => p.decider === home) ??
+      batch.parts.find((p) => p.decider === undefined) ??
+      this.openPart(batch);
+    part.decider = home;
+    return part;
+  }
+
+  /** Refuse all sets of a batch. */
+  private failBatch(batch: OpenBatch, reason: string): void {
+    batch.failed ??= reason;
+    for (const p of [...batch.parts].reverse()) this.failSet(p, reason);
+  }
+
+  /** Why the part this peer decides was refused, if so. */
+  private ownRefusal(batch: OpenBatch): string | undefined {
+    return (
+      batch.failed ?? batch.parts.find((p) => p.decider === 'self')?.failed
+    );
   }
 
   /** Run `fn` with a local set open (see `batch`), inside a tx scope and
@@ -1602,16 +1794,9 @@ export class MeshPeer implements PeerCore {
     let after: (() => void)[] = [];
     try {
       return this.txScope(() => {
-        const set: OpenSet = {
-          entries: [],
-          settles: [],
-          undos: [],
-          after: [],
-          mark: this.txMark(),
-          envs: new Set(),
-        };
+        const batch: OpenBatch = { parts: [], mark: this.txMark() };
         const outer = this.currentSet;
-        this.currentSet = set;
+        this.currentSet = this.openPart(batch);
         let result: T | undefined;
         let threw = false;
         let error: unknown;
@@ -1623,14 +1808,20 @@ export class MeshPeer implements PeerCore {
               threw = true;
               error = e;
             }
-            if (set.failed) throw new SetRefused(set.failed);
+            const why = this.ownRefusal(batch);
+            if (why !== undefined) throw new SetRefused(why);
           });
         } catch (e) {
-          if (!(e instanceof SetRefused)) this.failSet(set, errMsg(e));
+          if (!(e instanceof SetRefused)) {
+            // Only what this peer decides was to be committed here.
+            const own = batch.parts.find((p) => p.decider === 'self');
+            if (own) this.failSet(own, errMsg(e));
+            else this.failBatch(batch, errMsg(e));
+          }
         } finally {
           this.currentSet = outer;
         }
-        if (!set.failed) after = this.closeSet(set);
+        after = this.closeBatch(batch);
         if (threw) throw error;
         return result as T;
       });
@@ -1644,6 +1835,11 @@ export class MeshPeer implements PeerCore {
   private commitSet(apply: () => void): void {
     if (this.cfg.commitSet) this.cfg.commitSet(apply);
     else apply();
+  }
+
+  /** Close every set of the batch that wasn't refused. */
+  private closeBatch({ parts }: OpenBatch): (() => void)[] {
+    return parts.flatMap((p) => (p.failed === undefined ? this.closeSet(p) : []));
   }
 
   /** A set is in: give out the outcomes of its local writes this peer
@@ -1708,7 +1904,7 @@ export class MeshPeer implements PeerCore {
     set.entries = [];
     set.settles = [];
     set.after = [];
-    this.txTruncate(set.mark, set.envs);
+    this.txTruncate(set.batch.mark, set.envs);
     set.envs.clear();
   }
 
@@ -1778,11 +1974,10 @@ export class MeshPeer implements PeerCore {
   }
 
   /** Run `fn`, holding back every op it sends; when it returns, each
-   *  recipient gets its ops in order — as ONE `tx` when there are several, as a
-   *  single op otherwise. Nested scopes join
-   *  the outer one. Writes still apply locally as they are issued, and values
-   *  on a lossy channel still go out at once. Only what `fn`
-   *  issues synchronously is held: a write after an `await` goes on its own. */
+   *  recipient gets its ops in order, as one message for each set (see
+   *  byPart). Nested scopes join the outer one. Writes still apply locally as
+   *  they are issued. Only what `fn` issues synchronously is held: a write
+   *  after an `await` goes on its own. */
   private txScope<T>(fn: () => T): T {
     if (this.txOut) return fn();
     const out = new Map<string, OpEnvelope[]>();
@@ -1791,14 +1986,40 @@ export class MeshPeer implements PeerCore {
       return fn();
     } finally {
       this.txOut = null;
+      const parts = this.txParts.splice(0);
+      const msgs = [...out].flatMap(([peer, ops]) =>
+        this.byPart(ops, parts).map((some) => [peer, some] as const)
+      );
       // Signed as they go out: what is one message is one signature.
-      for (const [peer, ops] of out)
+      for (const [peer, ops] of msgs)
         this.signMine(ops, peer);
-      for (const [peer, ops] of out)
+      for (const [peer, ops] of msgs)
         if (ops.length > 1) this.transmit(peer, { t: 'tx', ops });
         else for (const op of ops) this.transmit(peer, op);
       for (const fn of this.txThen.splice(0)) fn();
     }
+  }
+
+  /** `ops` as the messages they make: one for each set among `parts`. What is in
+   *  none goes along with the set of its own home; what belongs to another
+   *  home goes apart, since a home that refuses a message takes nothing of it. */
+  private byPart(ops: OpEnvelope[], parts: readonly OpenSet[]): OpEnvelope[][] {
+    if (ops.length < 2) return [ops];
+    const own = ops.map((op) => parts.find((p) => p.envs.has(op)));
+    const here = [...new Set(own)].filter((p) => p !== undefined);
+    if (!here.length) return [ops];
+    const out = new Map<OpenSet | undefined, OpEnvelope[]>();
+    ops.forEach((op, i) => {
+      let to = own[i];
+      if (!to) {
+        const home = this.partHome(op.rtype, op.id);
+        to = here.find((p) => p.decider === home);
+      }
+      const list = out.get(to);
+      if (list) list.push(op);
+      else out.set(to, [op]);
+    });
+    return [...out.values()];
   }
 
   /** Run `fn` once what the open tx scope queued is out; without one, now. */
@@ -1900,7 +2121,7 @@ export class MeshPeer implements PeerCore {
    *  collection is gone, or (guarded policy) a collaborator has since changed
    *  the doc — in which case the action is consumed without applying. True also
    *  when what it changed isn't here any more: then it is brought in first, and
-   *  what fails after that is logged. */
+   *  what fails after that is reported (see onOutcome). */
   undo(): boolean {
     return this.step('undo');
   }
@@ -1944,15 +2165,39 @@ export class MeshPeer implements PeerCore {
       if (this.closed || this.steps[0] !== next) return;
       if (why === undefined && !this.stepAllowed(mode, group))
         why = 'changed since';
-      if (why === undefined) why = this.replay(mode, group, true);
+      if (why !== undefined) this.reportStep(mode, group, why);
+      else why = this.replay(mode, group);
       this.steps.shift();
       if (why === undefined) continue;
       // Nor is there anything to take back of it.
       for (let i = this.steps.length - 1; i >= 0; i--)
         if (this.steps[i].group === group) this.steps.splice(i, 1);
       this.dropStep(group);
-      console.error(`[mesh] ${mode} refused: ${why}`);
     }
+  }
+
+  /** An undo (redo) that waited came to nothing before it wrote anything: told
+   *  as the first write it would have made. */
+  private reportStep(
+    mode: 'undo' | 'redo',
+    { entries }: UndoGroup,
+    reason: string
+  ): void {
+    const all = entries.filter((e): e is UndoEntry => 'rtype' in e);
+    const e = mode === 'undo' ? all[all.length - 1] : all[0];
+    if (!e) return;
+    const back = mode === 'undo';
+    const op =
+      e.op === 'modified'
+        ? 'patch'
+        : e.op === 'removed'
+          ? back ? 'restore' : 'remove'
+          : back ? (e.unsaved ? 'unsave' : 'remove') : 'upsert';
+    const channel = this.collections.get(e.rtype)?.order.main ?? '';
+    this.reportOutcome(
+      { status: 'rejected', reason },
+      { rtype: e.rtype, id: e.id, op, channel, replay: mode }
+    );
   }
 
   /** What undoing (redoing) `group` needs here and isn't: documents of units
@@ -2033,7 +2278,16 @@ export class MeshPeer implements PeerCore {
     entry: UndoEntry | UndoStep,
     group?: UndoGroup | null
   ): void {
-    const g = group ?? { entries: [], placed: false };
+    let g: UndoGroup = group ?? { entries: [], placed: false };
+    // Undone before another home had confirmed its part of it: that is a step
+    // of its own, and what was undone can still be redone.
+    if (this.redoStack.includes(g)) {
+      if (!g.rest || !this.undoStack.includes(g.rest)) {
+        g.rest = { entries: [], placed: true };
+        this.undoStack.push(g.rest);
+      }
+      g = g.rest;
+    }
     g.entries.push(entry);
     if (!g.placed) {
       g.placed = true;
@@ -2046,45 +2300,50 @@ export class MeshPeer implements PeerCore {
     this.notifyUndoObservers();
   }
 
-  /** Issue the writes that undo or redo `group`, all or none: a partly applied
-   *  action would leave a state nobody made (half a subtree restored). Why not,
-   *  if they were refused here; a refusal by their home comes later
-   *  (replayRefused). */
+  /** Issue the writes that undo or redo `group`, for each home all or none: a
+   *  partly applied action would leave a state nobody made (half a subtree
+   *  restored). Why not, if none was accepted here; what a home refuses comes
+   *  later (replayRefused). */
   private replay(
     mode: 'undo' | 'redo',
-    group: UndoGroup,
-    quiet = false
+    group: UndoGroup
   ): string | undefined {
     const resolved = group.entries.map(resolveEntry(this.collections));
     // Children were removed before their parent, which has to be back first.
     if (mode === 'undo') resolved.reverse();
     this.replayMode = mode;
-    this.replaying = group;
-    let set: OpenSet | null = null;
+    let batch!: OpenBatch;
     try {
-      // An action travels back as it went out: one set.
+      // An action travels back as it went out: one set for each home.
       this.runLocalSet(() => {
-        set = this.currentSet;
-        for (const r of resolved)
+        batch = this.currentSet!.batch;
+        for (const r of resolved) {
+          this.replaying = { group, entry: r.e };
           if (r.step) r.step[mode]();
           else if (mode === 'undo') this.applyInverse(r.col!, r.e!);
           else this.applyForward(r.col!, r.e!);
+        }
       });
     } finally {
       this.replayMode = 'none';
       this.replaying = undefined;
     }
-    const why = (set as OpenSet | null)?.failed;
-    if (why !== undefined && !quiet)
-      console.error(`[mesh] ${mode} refused: ${why}`);
-    return why;
+    const refused = batch.parts.filter((p) => p.failed !== undefined);
+    if (batch.failed !== undefined || refused.length === batch.parts.length)
+      return batch.failed ?? refused[0]?.failed;
+    for (const p of refused) this.forgetReplayed(group, p);
+    return undefined;
   }
 
-  /** The home refused to undo (or redo) `group`: there is nothing to redo
-   *  (or undo) then. */
-  private replayRefused(group: UndoGroup, reason: string | undefined): void {
-    const what = this.dropStep(group);
-    if (what) console.error(`[mesh] ${what} refused: ${reason ?? 'rejected'}`);
+  /** A home refused to undo (or redo) its part of an action: there is nothing
+   *  to redo (or undo) of that then. */
+  private replayRefused({ group, part }: Replayed): void {
+    this.forgetReplayed(group, part);
+    if (!group.entries.some((e) => !('undo' in e))) this.dropStep(group);
+  }
+
+  private forgetReplayed(group: UndoGroup, { replayed }: OpenSet): void {
+    group.entries = group.entries.filter((e) => !replayed.has(e as UndoEntry));
   }
 
   /** Take `group` off the history. What had put it there? */
@@ -3354,7 +3613,10 @@ export class MeshPeer implements PeerCore {
         () => this.expirePending(opId),
         this.cfg.ackTimeoutMs ?? 4000
       );
-      const replays = this.replaying;
+      const replays = this.replaying && {
+        group: this.replaying.group,
+        part: this.currentSet!,
+      };
       this.pendingAcks.set(opId, { ...p, replays, timer, resolve });
     });
   }
@@ -5473,17 +5735,21 @@ export class MeshPeer implements PeerCore {
     // A commit clears the previews it lands on, here at once. If it is
     // refused, everyone else has to hear that they are over.
     const ends = this.ownPreviews(col, w);
+    this.warnUnbatched(col.rtype, w);
     const h = this.write(col, w);
     if (w.op === 'upsert' || w.op === 'move' || w.op === 'restore')
       this.afterTx(() => this.keepWritten(col.rtype, w));
-    if (!ends.length) return h;
-    return {
-      ack: h.ack.then((o) => {
-        if (o.status === 'rejected' || o.status === 'reverted')
-          this.endPreviews(col, w.id, ends);
-        return o;
-      }),
-    };
+    const out = !ends.length
+      ? h
+      : {
+          ack: h.ack.then((o) => {
+            if (o.status === 'rejected' || o.status === 'reverted')
+              this.endPreviews(col, w.id, ends);
+            return o;
+          }),
+        };
+    if (!w.partOf && !w.quiet) this.watch(out, this.infoOf(col.rtype, w));
+    return out;
   }
 
   private write(col: AnyCollection, w: LocalWrite): WriteHandle {
@@ -5550,8 +5816,35 @@ export class MeshPeer implements PeerCore {
   }
 
   /** A stamped local write (see localWrite); a guarded one inside the open
-   *  set. */
+   *  batch, in the set of its home. */
   private writeStamped(
+    col: AnyCollection,
+    ch: ChannelProps,
+    w: LocalWrite,
+    meta: { origin: string; channel: string; hydrate: boolean }
+  ): WriteHandle {
+    const outer = this.currentSet;
+    if (!outer || w.hydrateV || (!ch.persisted && !w.partOf))
+      return this.writeInSet(col, ch, w, meta);
+    const { batch } = outer;
+    // (What a write takes along is part of one this peer decides.)
+    const to = w.partOf
+      ? { part: this.partOfHome(batch, 'self'), lost: false }
+      : this.partFor(batch, col, w);
+    if ('refused' in to) return done({ status: 'rejected', reason: to.refused });
+    const { part, lost } = to;
+    if (this.replaying?.entry) part.replayed.add(this.replaying.entry);
+    this.currentSet = part;
+    try {
+      const h = this.writeInSet(col, ch, w, meta);
+      if (lost && part.failed !== undefined) this.failBatch(batch, part.failed);
+      return h;
+    } finally {
+      this.currentSet = outer;
+    }
+  }
+
+  private writeInSet(
     col: AnyCollection,
     ch: ChannelProps,
     w: LocalWrite,
@@ -5599,7 +5892,7 @@ export class MeshPeer implements PeerCore {
       if (why !== undefined) {
         // A refused write of a set refuses the set (see batch).
         if (set) this.failSet(set, why);
-        return refusedPlace(why);
+        return done({ status: 'rejected', reason: why });
       }
       w = { ...w, place: at as Place };
       if (!col.replica.has(w.id))
@@ -5627,8 +5920,12 @@ export class MeshPeer implements PeerCore {
       );
     };
     if (set) {
-      if (set.decider === undefined) set.decider = decider;
-      else if (set.decider !== decider) return reject('cross-home');
+      if (set.decider !== decider)
+        return reject(
+          this.index.has(w.id)
+            ? 'cross-home'
+            : `not-found: ${col.rtype} '${w.id}'`
+        );
     }
     if (w.op === 'restore')
       return this.writeRestore(col, w, set!, decider, reject, unplace);
@@ -5673,6 +5970,9 @@ export class MeshPeer implements PeerCore {
         return reject(errMsg(e));
       }
     }
+    // Kept for when it comes, it would show here and nowhere else.
+    if (guarded && (w.op === 'patch' || w.op === 'fields') && !col.replica.has(w.id))
+      return reject(`not-found: ${col.rtype} '${w.id}'`);
 
     if (guarded && decider !== 'self') {
       const had = col.replica.has(w.id);
@@ -6849,15 +7149,9 @@ export class MeshPeer implements PeerCore {
     }
 
     // We decide: commit the set as a unit.
-    const set: OpenSet = {
-      decider: 'self',
-      entries: [],
-      settles: [],
-      undos: [],
-      after,
-      mark: this.txMark(),
-      envs: new Set(),
-    };
+    const batch: OpenBatch = { parts: [], mark: this.txMark() };
+    const set = this.openPart(batch, after);
+    set.decider = 'self';
     const outerSet = this.currentSet;
     this.currentSet = set;
     try {
@@ -6959,6 +7253,8 @@ export class MeshPeer implements PeerCore {
       this.currentSet = outerSet;
     }
     if (set.failed !== undefined) {
+      // With it goes what its taps wrote elsewhere.
+      this.failBatch(batch, set.failed);
       refuse(set.failed);
       return [];
     }
@@ -6966,7 +7262,7 @@ export class MeshPeer implements PeerCore {
     // What this peer wrote along with the set (what a removal took, a place
     // it set right) goes on between the ops it belongs to: a document moved
     // out before its parent went must not seem to go with it.
-    const queue = this.txHold(set.mark);
+    const queue = this.txHold(batch.mark);
     for (const it of items) {
       const { col, env, data, corrected, change } = it;
       const lost =
@@ -7025,7 +7321,7 @@ export class MeshPeer implements PeerCore {
       this.answerUnacked(senderId, it);
     }
     queue();
-    return this.closeSet(set);
+    return this.closeBatch(batch);
   }
 
   /** Apply one op of a set this peer doesn't decide: optimistically, its
@@ -8329,7 +8625,7 @@ export class MeshPeer implements PeerCore {
     this.converge(senderId, p.col, p.id, msg);
     tell();
     this.settleOwed();
-    if (p.replays) this.replayRefused(p.replays, msg.reason);
+    if (p.replays) this.replayRefused(p.replays);
     p.resolve({
       status: 'rejected',
       reason: msg.reason ?? 'rejected',
@@ -9926,6 +10222,7 @@ export class MeshPeer implements PeerCore {
       const channels = this.models.get(type)!.channels!;
       const channel = channelName(opts.channel ?? channels[0]);
       const id = opts.id ?? uuid();
+      const { quiet } = opts;
       const ms =
         opts.timeoutMs ??
         (this.channels.get(channel)?.persisted ? Infinity : MAIL_TIMEOUT_MS);
@@ -9939,10 +10236,14 @@ export class MeshPeer implements PeerCore {
         same && had.timeoutMs === timeoutMs
           ? done({ status: 'acked' })
           : same
-            ? col.set(id, 'timeoutMs', timeoutMs, { undo: false })
+            ? col.set(id, 'timeoutMs', timeoutMs, { undo: false, quiet })
             : had
-              ? refusedPlace(`id-in-use: mailbox '${id}' is for '${had.type}' on '${had.channel}'`)
-              : col.create(doc, { parent: opts.parent, undo: false });
+              ? this.refuseWrite(
+                  MAILBOX_RTYPE,
+                  { op: 'upsert', id, channel: 'committed', quiet },
+                  `id-in-use: mailbox '${id}' is for '${had.type}' on '${had.channel}'`
+                )
+              : col.create(doc, { parent: opts.parent, undo: false, quiet });
       return { ...this.mail.open(type, id), ack };
     },
     open: (which: string | ModelClass, id: string, opts?: { home?: string }) =>
@@ -9994,6 +10295,8 @@ export class MeshPeer implements PeerCore {
         return this.signer.verifyMail(msg, keys) ? undefined : 'bad-signature';
       },
       store: this.cfg.mailStore,
+      watch: (h, w) => this.watch(h, w),
+      warnAt: this.cfg.mailWarnAt ?? MAIL_WARN_AT,
       ackTimeoutMs: this.cfg.ackTimeoutMs ?? 4000,
     });
     col.observe('**', (c: AppliedChange<any>) => {
@@ -10124,7 +10427,7 @@ export class MeshValue<V> {
     return this.col.get(this.id)?.value;
   }
 
-  set(value: V, opts?: { channel?: string }): WriteHandle {
+  set(value: V, opts?: { channel?: string; quiet?: boolean }): WriteHandle {
     return this.col.set(this.id, '', { id: this.id, value }, opts);
   }
 
@@ -10194,13 +10497,6 @@ function errMsg(e: unknown): string {
     return e.reason;
   }
   return e instanceof Error ? e.message : String(e);
-}
-
-/** A write refused for where it would put its document. Reported here until
- *  the peer-wide outcome observer (0.4, M7). */
-function refusedPlace(reason: string): WriteHandle {
-  console.error(`[mesh] write refused: ${reason}`);
-  return done({ status: 'rejected', reason });
 }
 
 /** The write that gives `path` the value it has in `doc`. */

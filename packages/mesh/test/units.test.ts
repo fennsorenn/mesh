@@ -996,7 +996,9 @@ describe('undo in a unit let go since', () => {
     expect([w.t.undo(), w.t.redo()]).toEqual([true, true]);
     await w.flush();
     expect(w.x()).toBe(9);
-    expect(w.err.mock.calls).toEqual([['[mesh] undo refused: changed since']]);
+    expect(w.err.mock.calls).toEqual([
+      ["[mesh] undo refused: changed since (patch node 'n1')"],
+    ]);
     // Neither to redo nor to undo; the edit before it is still listed.
     expect(w.t.undoStatus()).toEqual({ canUndo: true, canRedo: false });
   });
@@ -1008,7 +1010,7 @@ describe('undo in a unit let go since', () => {
     expect(w.t.undo()).toBe(true);
     await vi.waitFor(() => expect(w.err).toHaveBeenCalled());
     expect(w.err.mock.calls).toEqual([
-      ['[mesh] undo refused: its documents could not be fetched'],
+      ["[mesh] undo refused: its documents could not be fetched (patch node 'n1')"],
     ]);
     expect(w.t.undoStatus()).toEqual({ canUndo: true, canRedo: false });
     w.l.connect();

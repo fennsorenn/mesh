@@ -79,6 +79,29 @@ peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDesce
 - A durable peer stores `change.place` from `onCommitted` and hands it back:
   `put(doc, { v, place })`.
 
+### Batches and outcomes
+
+```ts
+peer.batch(() => {
+  notes.set('n1', 'text', 'one');
+  notes.move('n2', { after: 'n5' });
+}); // one undo step
+
+const off = peer.onOutcome((outcome, write) => {
+  toast(`${write.op} ${write.rtype} ${write.id}: ${outcome.status}`);
+});
+notes.set('n1', 'text', 'two', { quiet: true }); // its caller looks at `ack`
+```
+
+- The home of a batch's documents accepts all of it or nothing. Documents of
+  several homes make a part for each: what one home refuses doesn't undo what
+  another accepts.
+- Issue all writes of a batch before the first `await`; later ones aren't part
+  of it.
+- `onOutcome` hears of every write that is refused, gets no answer or is corrected
+  by its home, and of messages a mailbox refuses. Without an observer, refusals
+  are logged.
+
 ### Channels
 
 A channel is a layer of a document. A model lists its channels bottom to top;

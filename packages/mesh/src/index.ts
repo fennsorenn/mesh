@@ -77,7 +77,9 @@ export type {
   ValidateContext,
   WriteHandle,
   WriteOpts,
+  WriteInfo,
   WriteOutcome,
+  ReportedOutcome,
 } from './collection.js';
 export { BUILTIN_CHANNELS, defineChannel } from './channels.js';
 export type {

@@ -1,7 +1,7 @@
 /**
  * The home decides (dev-notes/plans/mesh-home-tree.md, phase 3): who decides
  * a committed write is the home of the document's tree (`deciderFor`), a
- * batch is one set decided whole by that home, and `validate` reads the
+ * batch is one set for each home, decided whole by it, and `validate` reads the
  * store as the set leaves it.
  *
  * Fixture: server A authors project P → scene S → node N and grants server B
@@ -16,6 +16,7 @@ import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
 import { shareIdFor } from '../src/sync.js';
 import { SHARE_RTYPE } from '../src/share.js';
+import { colOf } from './declare.js';
 import { atHome, home, RUCD, placed, placedModels } from './grantShapes.js';
 
 const DECLS = {
@@ -24,7 +25,10 @@ const DECLS = {
   node: {},
   vp: {},
   doc: {},
-  ro: { channels: ['runtime'] },
+  ro: {
+    channels: ['runtime'],
+    parents: ['home', 'node', 'doc', 'note', 'project', 'scene', 'ro'],
+  },
 };
 const MODELS = placedModels(DECLS);
 
@@ -351,28 +355,6 @@ describe('a batch is one set, decided whole by its home', () => {
     expect(x.commits).toEqual(['begin', 'commit']);
   });
 
-  it('a set across two homes is refused when written; nothing applied, nothing sent', async () => {
-    const x = await collab();
-    const handles = x.t.batch(() => [
-      x.T.nodes.set('N', 'name', 'mine'),
-      x.T.nodes.set('NB', 'name', 'mine too'),
-      x.T.nodes.set('N2', 'name', 'and this'),
-    ]);
-    // Restored at once.
-    expect(x.T.nodes.get('N')?.name).toBe('n');
-    expect(x.T.nodes.get('NB')?.name).toBe('nb');
-    expect(x.T.nodes.get('N2')?.name).toBe('n2');
-    const out = await settle(handles, x.flush);
-    expect(out).toEqual([
-      { status: 'rejected', reason: 'cross-home', current: x.T.nodes.get('N') },
-      { status: 'rejected', reason: 'cross-home' },
-      { status: 'rejected', reason: 'cross-home' },
-    ]);
-    expect(writes(x.atB)).toEqual([]);
-    expect(x.B.nodes.get('N')?.name).toBe('n');
-    expect(x.t.canUndo()).toBe(false);
-  });
-
   it("the home's tap failing on the 2nd op refuses the whole set and rolls it back", async () => {
     const x = await collab();
     const out = await settle(
@@ -464,13 +446,318 @@ describe('validate in a set: store, decides, afterCommit', () => {
   });
 });
 
+describe('a batch across two homes is a set for each', () => {
+  const names = (x: { nodes: { get(id: string): Doc | undefined } }) =>
+    ['N', 'NB'].map((id) => x.nodes.get(id)?.name);
+  const both = (x: Awaited<ReturnType<typeof collab>>, n = 'mine', nb = 'mine') =>
+    x.t.batch(() => [
+      x.T.nodes.set('N', 'name', n),
+      x.T.nodes.set('NB', 'name', nb),
+      x.T.nodes.create({ id: 'N3', scene: 'S', name: n }),
+      x.T.nodes.create({ id: 'NB3', scene: 'SB', name: nb }),
+    ]);
+
+  it('each goes to its home as one tx, and it is one undo step', async () => {
+    const x = await collab();
+    const out = await settle(both(x), x.flush);
+    expect(out.map((o) => o.status)).toEqual(Array(4).fill('acked'));
+    const sets = x.atB
+      .filter((m) => m.t === 'tx')
+      .map((m) => (m as { ops: { id: string }[] }).ops.map((o) => o.id));
+    expect(sets.slice(0, 2)).toEqual([
+      ['N', 'N3'],
+      ['NB', 'NB3'],
+    ]);
+    expect(x.commits).toEqual(['begin', 'commit']);
+    expect([names(x.A)[0], names(x.B), names(x.TA)[0]]).toEqual(['mine', ['mine', 'mine'], 'mine']);
+    expect(x.t.undo()).toBe(true);
+    await x.flush();
+    expect(x.t.undoStatus()).toEqual({ canUndo: false, canRedo: true });
+    expect([names(x.A)[0], ...names(x.B)]).toEqual(['n', 'n', 'nb']);
+    expect([x.A.nodes.get('N3'), x.B.nodes.get('NB3')]).toEqual([undefined, undefined]);
+    expect(x.t.redo()).toBe(true);
+    await x.flush();
+    expect(x.t.undoStatus()).toEqual({ canUndo: true, canRedo: false });
+    expect([names(x.A)[0], ...names(x.B)]).toEqual(['mine', 'mine', 'mine']);
+    expect(x.A.nodes.get('N3')?.name).toBe('mine');
+  });
+
+  it.each(['A', 'B'])('what %s refuses takes nothing back from the other', async (who) => {
+    const x = await collab();
+    const seen: string[] = [];
+    x.t.onOutcome((o, w) => seen.push(`${w.id} ${o.status}`));
+    const handles = who === 'A' ? both(x, 'refused') : both(x, 'mine', 'refused');
+    const out = await settle(handles, x.flush);
+    const [n, nb] = who === 'A' ? ['rejected', 'acked'] : ['acked', 'rejected'];
+    expect(out.map((o) => o.status)).toEqual([n, nb, n, nb]);
+    const now = who === 'A' ? ['n', 'mine'] : ['mine', 'nb'];
+    for (const p of [x.B, x.T]) expect(names(p)).toEqual(now);
+    expect(names(x.A)[0]).toBe(now[0]);
+    expect(seen).toEqual(who === 'A' ? ['N rejected', 'N3 rejected'] : ['NB rejected', 'NB3 rejected']);
+    // Undo undoes the half that is there.
+    expect(x.t.undo()).toBe(true);
+    await x.flush();
+    for (const p of [x.B, x.T]) expect(names(p)).toEqual(['n', 'nb']);
+    expect(seen).toHaveLength(2);
+  });
+
+  it('what is refused here is rolled back at once, the rest goes on', async () => {
+    const x = await collab();
+    x.B.nodes.onCommitted((c) => {
+      if (c.doc?.name === 'boom') throw new Error('boom');
+    });
+    const handles = x.b.batch(() => [
+      x.B.nodes.set('N', 'name', 'mine'),
+      x.B.nodes.create({ id: 'NB4', scene: 'SB', name: 'fine' }),
+      x.B.nodes.set('NB', 'name', 'boom'),
+      // Below what goes with the refused set, and in it.
+      x.B.nodes.create({ id: 'NB5', parentId: 'NB4', name: 'child' }),
+      x.B.nodes.set('NB4', 'name', 'again'),
+      x.B.nodes.set('N2', 'name', 'mine'),
+    ]);
+    expect(names(x.B)).toEqual(['mine', 'nb']);
+    const out = await settle(handles, x.flush);
+    expect(out.map((o) => (o.status === 'rejected' ? o.reason : o.status))).toEqual([
+      'acked', 'boom', 'boom', 'boom', 'boom', 'acked',
+    ]);
+    expect([names(x.A)[0], x.A.nodes.get('N2')?.name]).toEqual(['mine', 'mine']);
+    expect([x.B.nodes.get('NB4'), x.B.nodes.get('NB5')]).toEqual([undefined, undefined]);
+  });
+
+  it('a commit that fails here refuses only what is decided here', async () => {
+    const x = await collab();
+    const handles = x.a.batch(() => {
+      x.commits.push('writing');
+      return [x.A.nodes.set('N', 'name', 'mine')];
+    });
+    expect((await settle(handles, x.flush))[0].status).toBe('acked');
+    const models = placedModels(DECLS);
+    const lb = createLoopbackPair('C', 'D');
+    const c = createMeshPeer({
+      models,
+      identity: { peerId: 'C' },
+      transports: [lb.a],
+      commitSet: (apply) => {
+        rolledBack = true;
+        apply();
+        rolledBack = false;
+        if (full) throw new Error('disk full');
+      },
+    });
+    const d = createMeshPeer({ models, identity: { peerId: 'D' }, transports: [lb.b] });
+    let full = false;
+    let rolledBack = false;
+    const docs = (p: MeshPeer) => placed<Doc>(p, 'project', { parent: projectParent });
+    docs(c).create({ id: 'c', home: 'C', name: '0' });
+    docs(d).create({ id: 'd', home: 'D', name: '0' });
+    d.grants.grant(atHome('D', 'C', TYPES, RUCD));
+    const flush = async () => {
+      for (let i = 0; i < 8; i++) await lb.flush();
+    };
+    await flush();
+    void c.subscribe({ types: ['project'], root: home('D') });
+    await flush();
+    full = true;
+    const out = await settle(
+      c.batch(() => [docs(c).set('c', 'name', '1'), docs(c).set('d', 'name', '1')]),
+      flush
+    );
+    expect(out).toMatchObject([{ status: 'rejected', reason: 'disk full' }, { status: 'acked' }]);
+    expect([docs(c).get('c')?.name, docs(d).get('d')?.name]).toEqual(['0', '1']);
+    // Nor does what is another's concern this commit.
+    full = false;
+    const mixed = c.batch(() => [
+      docs(c).set('c', 'name', '2'),
+      docs(c).move('d', { parent: home('C') }),
+    ]);
+    expect(rolledBack).toBe(false);
+    expect((await settle(mixed, flush)).map((o) => o.status)).toEqual(['acked', 'rejected']);
+  });
+
+  it('a change to what it removed refuses that home’s part only', async () => {
+    for (const [first, second] of [['N', 'NB'], ['NB', 'N']]) {
+      const x = await collab();
+      const handles = x.t.batch(() => [
+        x.T.nodes.set(second, 'name', 'mine'),
+        x.T.nodes.remove(first),
+        x.T.nodes.set(first, 'name', 'mine'),
+      ]);
+      const out = await settle(handles, x.flush);
+      const reason = `not-found: node '${first}'`;
+      expect(out).toMatchObject([
+        { status: 'acked' },
+        { status: 'rejected', reason },
+        { status: 'rejected', reason },
+      ]);
+      expect(names(x.B)).toEqual(first === 'N' ? ['n', 'mine'] : ['mine', 'nb']);
+    }
+  });
+
+  it('a write that belongs to no home refuses all of it', async () => {
+    const x = await collab();
+    const handles = x.t.batch(() => [
+      x.T.nodes.set('N', 'name', 'mine'),
+      x.T.nodes.set('NB', 'name', 'mine'),
+      x.T.nodes.create({ id: 'lost', scene: 'nowhere', name: 'x' }),
+      x.T.nodes.set('N2', 'name', 'mine'),
+    ]);
+    const out = await settle(handles, x.flush);
+    for (const o of out)
+      expect(o).toMatchObject({ status: 'rejected', reason: 'denied' });
+    expect(names(x.T)).toEqual(['n', 'nb']);
+    expect(writes(x.atB)).toEqual([]);
+    expect(x.t.canUndo()).toBe(false);
+  });
+
+  it('refused in both, nothing of it is sent, in whatever order', async () => {
+    const x = await collab();
+    const set = x.B.nodes.set.bind(x.B.nodes);
+    const handles = x.b.batch(() => [
+      set('NB', 'name', 'mine'),
+      set('N', 'name', 'mine'),
+      x.B.ros.create({ id: 'RB', node: 'N2', name: 'override' }),
+      x.B.nodes.move('NB', { parent: { rtype: 'node', id: 'NB' } }),
+      x.B.nodes.move('N', { parent: { rtype: 'node', id: 'N' } }),
+    ]);
+    const out = await settle(handles, x.flush);
+    expect(out.map((o) => o.status)).toEqual([
+      'rejected', 'rejected', 'unguarded', 'rejected', 'rejected',
+    ]);
+    expect([names(x.A)[0], names(x.B), names(x.T)]).toEqual(['n', ['n', 'nb'], ['n', 'nb']]);
+    expect(x.A.ros.get('RB')?.name).toBe('override');
+  });
+
+  it('an undo that one home refuses is undone in the other, and only that is redone', async () => {
+    const x = await collab();
+    await settle(both(x), x.flush);
+    let stuck = true;
+    x.A.nodes.onCommitted(() => {
+      if (stuck) throw new Error('stuck');
+    });
+    const seen: string[] = [];
+    x.t.onOutcome((o, w) => seen.push(`${w.replay} ${w.op} ${w.id} ${o.status}`));
+    expect(x.t.undo()).toBe(true);
+    await x.flush();
+    expect(names(x.T)).toEqual(['mine', 'nb']);
+    expect(seen.sort()).toEqual(['undo patch N rejected', 'undo remove N3 rejected']);
+    expect(x.t.undoStatus()).toEqual({ canUndo: false, canRedo: true });
+    stuck = false;
+    x.A.nodes.set('N', 'name', 'theirs');
+    await x.flush();
+    expect(x.t.redo()).toBe(true);
+    await x.flush();
+    expect(names(x.T)).toEqual(['theirs', 'mine']);
+    expect(x.t.undo()).toBe(true);
+    await x.flush();
+    expect(names(x.T)).toEqual(['theirs', 'nb']);
+  });
+
+  it('an undo that can’t reach one home is undone in the other', async () => {
+    const x = await collab();
+    await settle(
+      x.b.batch(() => [x.B.nodes.set('NB', 'name', 'mine'), x.B.nodes.set('N', 'name', 'mine')]),
+      x.flush
+    );
+    x.ab.disconnect();
+    expect(x.b.undo()).toBe(true);
+    expect(names(x.B)).toEqual(['mine', 'nb']);
+    x.ab.connect();
+    await x.flush();
+    x.A.nodes.set('N', 'name', 'theirs');
+    await x.flush();
+    expect(x.b.redo()).toBe(true);
+    await x.flush();
+    expect(names(x.B)).toEqual(['theirs', 'mine']);
+  });
+
+  it('what a home confirms only after the undo is a step of its own', async () => {
+    const x = await collab();
+    const handles = x.b.batch(() => [
+      x.B.nodes.set('NB', 'name', 'mine'),
+      x.B.nodes.set('N', 'name', 'mine'),
+      x.B.nodes.set('N2', 'name', 'mine'),
+    ]);
+    expect(x.b.undo()).toBe(true);
+    expect(names(x.B)).toEqual(['mine', 'nb']);
+    await settle(handles, x.flush);
+    expect(x.b.undoStatus()).toEqual({ canUndo: true, canRedo: true });
+    expect(x.b.undo()).toBe(true);
+    await x.flush();
+    expect([names(x.A)[0], x.A.nodes.get('N2')?.name]).toEqual(['n', 'n2']);
+    expect(x.b.canUndo()).toBe(false);
+    expect([x.b.redo(), x.b.redo()]).toEqual([true, true]);
+    await x.flush();
+    expect(names(x.B)).toEqual(['mine', 'mine']);
+  });
+
+  it('what a tap writes to another home goes there, unless the set is refused', async () => {
+    const x = await collab();
+    x.B.nodes.onCommitted((c) => {
+      if (c.id !== 'NB' || c.origin === 'B') return;
+      x.B.nodes.set('N', 'name', `after ${c.doc?.name}`);
+      if (c.doc?.name === 'no') throw new Error('no');
+    });
+    const [ok] = await settle([x.T.nodes.set('NB', 'name', 'yes')], x.flush);
+    expect(ok.status).toBe('acked');
+    expect(names(x.A)[0]).toBe('after yes');
+    expect(names(x.T)).toEqual(['after yes', 'yes']);
+    expect(x.afterLog).toContain('B:N');
+    const [no] = await settle([x.T.nodes.set('NB', 'name', 'no')], x.flush);
+    expect(no).toMatchObject({ status: 'rejected', reason: 'no' });
+    for (const p of [x.B, x.T]) expect(names(p)).toEqual(['after yes', 'yes']);
+    expect(names(x.A)[0]).toBe('after yes');
+  });
+
+  it('an unsaved document removed in it takes along what is below it', async () => {
+    const x = await collab();
+    const ros = colOf<Doc>(x.b, 'ro');
+    const under = (rtype: string, id: string) => ({ parent: { rtype, id } });
+    const make = () => {
+      ros.create({ id: 'R8' }, under('node', 'NB'));
+      ros.create({ id: 'R9' }, under('ro', 'R8'));
+      expect(ros.get('R9')).toBeDefined();
+    };
+    make();
+    x.b.batch(() => ros.remove('R8'));
+    expect([ros.get('R8'), ros.get('R9')]).toEqual([undefined, undefined]);
+    make();
+    const [n] = x.b.batch(() => [x.B.nodes.set('N', 'name', 'mine'), ros.remove('R8')]);
+    expect([ros.get('R8'), ros.get('R9')]).toEqual([undefined, undefined]);
+    expect((await settle([n], x.flush))[0].status).toBe('acked');
+  });
+
+  it('runtime writes in it come after what they belong to', async () => {
+    const x = await collab();
+    const out = await settle(
+      x.t.batch(() => [
+        x.T.nodes.set('N', 'name', 'mine'),
+        x.T.nodes.create({ id: 'NB6', scene: 'SB', name: 'new' }),
+        x.T.ros.create({ id: 'R6', node: 'NB6', name: 'override' }),
+        x.T.nodes.create({ id: 'N6', scene: 'S', name: 'new' }),
+        x.T.ros.create({ id: 'R7', node: 'N6', name: 'override' }),
+      ]),
+      x.flush
+    );
+    expect(out.map((o) => o.status)).toEqual(['acked', 'acked', 'unguarded', 'acked', 'unguarded']);
+    const sets = x.atB
+      .filter((m) => m.t === 'tx')
+      .map((m) => (m as { ops: { id: string }[] }).ops.map((o) => o.id));
+    expect(sets.slice(0, 2)).toEqual([
+      ['N', 'N6', 'R7'],
+      ['NB6', 'R6'],
+    ]);
+    expect(x.A.ros.get('R7')?.name).toBe('override');
+    expect(x.B.ros.get('R6')?.name).toBe('override');
+  });
+});
+
 describe('runtime writes beside a set', () => {
   it('a refused set does not take back the runtime writes issued in it', async () => {
     const x = await collab();
     const handles = x.t.batch(() => [
       x.T.ros.create({ id: 'R1', node: 'N', name: 'override' }),
       x.T.nodes.set('N', 'name', 'mine'),
-      x.T.nodes.set('NB', 'name', 'mine too'), // a second home: cross-home
+      x.T.nodes.create({ id: 'lost', scene: 'nowhere', name: 'x' }),
     ]);
     const out = await settle(handles, x.flush);
     expect(out.map((o) => o.status)).toEqual([
@@ -485,6 +772,24 @@ describe('runtime writes beside a set', () => {
     expect(x.A.ros.get('R1')?.name).toBe('override');
   });
 
+  it('a runtime write to what the set then removes goes with the set', async () => {
+    const x = await collab();
+    x.B.ros.create({ id: 'R1', node: 'N2', name: 'override' });
+    await x.flush();
+    const n = x.atB.length;
+    await settle(
+      x.t.batch(() => [
+        x.T.nodes.set('N2', 'name', 'mine'),
+        x.T.ros.move('R1', { parent: { rtype: 'node', id: 'N' } }),
+        x.T.nodes.remove('N'),
+      ]),
+      x.flush
+    );
+    const [sent] = x.atB.slice(n) as { t: string; ops: { id: string }[] }[];
+    expect([sent.t, sent.ops.map((o) => o.id)]).toEqual(['tx', ['N2', 'R1', 'N']]);
+    for (const s of [x.A, x.B, x.T]) expect(s.ros.get('R1')).toBeUndefined();
+  });
+
   it('a runtime write in a set its server decides still goes on toward its own home', async () => {
     const x = await collab();
     const out = await settle(
@@ -495,7 +800,7 @@ describe('runtime writes beside a set', () => {
       x.flush
     );
     expect(out.map((o) => o.status)).toEqual(['acked', 'unguarded']);
-    expect(writes(x.atB)[0]).toBe('tx');
+    expect(writes(x.atB)[0]).toBe('op'); // (each its own way)
     expect(x.B.nodes.get('NB')?.name).toBe('mine');
     expect(x.B.ros.get('R2')?.name).toBe('override');
     expect(x.A.ros.get('R2')?.name).toBe('override');
