@@ -88,7 +88,7 @@ const has = (p: MeshPeer, ...refs: BlobRef[]) =>
 
 describe('at the home of what refers to it, a blob stays', () => {
   it('until the last reference goes, and its lifetime after that', async () => {
-    const h = peer('H');
+    const h = peer('H', { undo: { keepRemoved: 0 } });
     const [a, b, free] = await Promise.all([put(h, 1), put(h, 2), put(h, 3)]);
     docs(h).create({ id: 'd1', pic: a, pics: [a, b] });
     docs(h).create({ id: 'd2', pic: a });
@@ -108,20 +108,45 @@ describe('at the home of what refers to it, a blob stays', () => {
     expect(has(h, a)).toEqual([false]);
   });
 
-  it('through a removal of what is above it, and its undo', async () => {
-    const h = peer('H');
+  it('through a removal of what is above it, as long as that is kept for an undo', async () => {
+    const h = peer('H', { undo: { keepRemoved: 2 } });
     const a = await put(h, 1);
     docs(h).create({ id: 'd' });
     docs(h, 'part').create(
       { id: 'p', pic: a },
       { parent: { rtype: 'doc', id: 'd' } }
     );
+    for (const id of ['x', 'y', 'z']) docs(h).create({ id });
     docs(h).remove('d');
-    now += DEFAULT_BLOB_TTL_MS / 2;
-    h.undo();
     now += LONG;
+    h.undo();
+    expect(docs(h, 'part').get('p')?.pic).toEqual(a);
     expect(has(h, a)).toEqual([true]);
     docs(h).remove('d');
+    // (Back under its old id, without it.)
+    docs(h).create({ id: 'd' });
+    docs(h).remove('x');
+    now += LONG;
+    expect(has(h, a)).toEqual([true]);
+    docs(h).remove('y');
+    docs(h).remove('z');
+    now += DEFAULT_BLOB_TTL_MS - 1;
+    expect(has(h, a)).toEqual([true]);
+    now += DEFAULT_BLOB_TTL_MS;
+    expect(has(h, a)).toEqual([false]);
+  });
+
+  it('not for a removal that was refused', async () => {
+    const h = peer('H', { commitSet: (fn) => fn() });
+    const a = await put(h, 1);
+    docs(h).create({ id: 'd', pic: a });
+    const off = docs(h).onCommitted(() => {
+      throw new Error('no');
+    });
+    docs(h).remove('d');
+    off();
+    expect(docs(h).get('d')?.pic).toEqual(a);
+    docs(h).set('d', 'pic', null);
     now += LONG;
     expect(has(h, a)).toEqual([false]);
   });
@@ -180,8 +205,8 @@ describe('at the home of what refers to it, a blob stays', () => {
 });
 
 /** H, its tab, S, which H shares with, and S's tab. */
-async function world() {
-  const [h, t, s, u] = ['H', 'H#t', 'S', 'S#u'].map((id) => peer(id));
+async function world(cfg: Partial<MeshPeerConfig> = {}) {
+  const [h, t, s, u] = ['H', 'H#t', 'S', 'S#u'].map((id) => peer(id, cfg));
   h.grants.grant(atHome('H', 'H', TYPES, RUCD));
   h.grants.grant(atHome('H', 'S', TYPES, RUCD));
   const l = { ht: join(h, t), hs: join(h, s), su: join(s, u) };
@@ -256,7 +281,7 @@ describe('the home fetches what it is to keep', () => {
   });
 
   it('when somebody else sends the reference, though what referred to it first is gone', async () => {
-    const w = await world();
+    const w = await world({ undo: { keepRemoved: 0 } });
     const ref = await put(peer('nobody'), 1);
     for (const id of ['d1', 'd2']) docs(w.h).create({ id, pic: ref });
     await settle();
@@ -298,8 +323,10 @@ describe('what the store is told', () => {
   it('each document’s references, when they change; and again when it is loaded, not when it is unloaded', async () => {
     const { store, said } = recording();
     let db: Doc | undefined;
+    const undo = { keepRemoved: 1 };
     const h: MeshPeer = peer('H', {
       blobStore: store,
+      undo,
       loader: {
         load: async (req) => {
           if (req.id !== 's' && req.id !== 'd') return null;
@@ -337,6 +364,9 @@ describe('what the store is told', () => {
     await h.lazy.ensure({ rtype: 'scene', id: 's' });
     expect(said.splice(0)).toEqual([`doc d: ${[ha, hb].sort().join(' ')}`]);
     await docs(h, 'scene').remove('s').ack;
+    expect(said).toEqual([]);
+    await docs(h).create({ id: 'x' }).ack;
+    await docs(h).remove('x').ack;
     expect(said).toEqual(['doc d: ']);
     now += LONG;
     expect(has(h, a, b)).toEqual([false, false]);

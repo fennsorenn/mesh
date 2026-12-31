@@ -2248,7 +2248,10 @@ Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
 - **At a document's home**, the blobs a saved document refers to are kept as long
   as a reference exists, whatever their lifetime and the store's size (they don't
   count toward `maxBytes`). After the last reference they have the default 10
-  minutes, so undoing a removal later than that can find the bytes gone.
+  minutes. A removed subtree the home keeps for an undo (`undo.keepRemoved`, the
+  last 1000 by default) still refers to its blobs (`removedBodies` in `peer.ts`).
+  That ends with the process, so a store that outlasts it has to end those
+  references itself (M9).
 - Values on channels that aren't saved, unsaved documents and messages don't
   count: those blobs have their lifetime only.
 - **At any other peer** a blob is a copy: LRU with a lifetime, and can be fetched

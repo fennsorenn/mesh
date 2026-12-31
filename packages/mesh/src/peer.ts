@@ -395,6 +395,8 @@ interface OpenSet {
   /** The envelopes of the set's own writes: what a refusal takes back out
    *  of `txOut` (the runtime and hydrate writes queued beside them stay). */
   envs: Set<OpEnvelope>;
+  /** The subtrees it removed that are kept for an undo (`removedTrees`). */
+  kept: string[];
   /** What of the undone (redone) action its writes undo. */
   replayed: Set<UndoEntry>;
 }
@@ -743,6 +745,8 @@ export class MeshPeer implements PeerCore {
     string,
     { spot: Spot; docs: RemovedDoc[] }
   >();
+  /** What `removedTrees` holds, by document. */
+  private readonly removedBodies = new Map<string, Set<RemovedDoc>>();
   private readonly pendingAcks = new Map<string, PendingAck>();
   private readonly expiredAcks = new Map<string, ExpiredAck>();
   private readonly statusObservers: ((s: MeshStatus) => void)[] = [];
@@ -1736,6 +1740,7 @@ export class MeshPeer implements PeerCore {
       undos: [],
       after,
       envs: new Set(),
+      kept: [],
       replayed: new Set(),
     };
     batch.parts.push(part);
@@ -1957,6 +1962,8 @@ export class MeshPeer implements PeerCore {
     for (const p of pending.reverse())
       p.resolve({ status: 'rejected', reason, current: p.col.get(p.id) });
     for (const s of set.settles) s.resolve({ status: 'rejected', reason });
+    // Nothing went, so nothing is kept for an undo.
+    for (const key of set.kept.splice(0)) this.dropRemoved(key);
     set.entries = [];
     set.settles = [];
     set.after = [];
@@ -3171,15 +3178,41 @@ export class MeshPeer implements PeerCore {
     });
   }
 
+  /** Keep a removed subtree, and the blobs it refers to, for an undo; the
+   *  oldest goes. */
+  private keepRemoved(key: string, tree: { spot: Spot; docs: RemovedDoc[] }): void {
+    const trees = this.removedTrees;
+    this.dropRemoved(key);
+    trees.set(key, tree);
+    this.currentSet?.kept.push(key);
+    for (const d of tree.docs) {
+      const same = this.removedBodies.get(d.id);
+      if (same) same.add(d);
+      else this.removedBodies.set(d.id, new Set([d]));
+      this.noteBlobs(d.rtype, d.id);
+    }
+    if (trees.size > (this.cfg.undo?.keepRemoved ?? 1000))
+      this.dropRemoved(trees.keys().next().value!);
+  }
+
+  private dropRemoved(key: string): void {
+    const docs = this.removedTrees.get(key)?.docs ?? [];
+    this.removedTrees.delete(key);
+    for (const d of docs) {
+      const same = this.removedBodies.get(d.id);
+      same?.delete(d);
+      if (!same?.size) this.removedBodies.delete(d.id);
+      this.noteBlobs(d.rtype, d.id);
+    }
+  }
+
   /** This peer decided to remove `id`: keep the subtree for an undo, and
    *  remove what sits below, as part of the open set. */
   private takeBelow(col: AnyCollection, id: string, v: HLC): void {
     const docs = this.removedDocs(col, id);
     const spot = this.spotOf(col.rtype, id);
     if (spot && docs[0]?.id === id) {
-      this.removedTrees.set(removalKey(id, v), { spot, docs });
-      if (this.removedTrees.size > (this.cfg.undo?.keepRemoved ?? 1000))
-        this.removedTrees.delete(this.removedTrees.keys().next().value!);
+      this.keepRemoved(removalKey(id, v), { spot, docs });
     }
     for (const d of this.below(id).reverse()) {
       this.localWrite(d.col, {
@@ -10667,11 +10700,9 @@ export class MeshPeer implements PeerCore {
     const home = saved ? this.homeKey(rtype, id) : undefined;
     if (saved && home === undefined) this.homeless.add(id);
     else this.homeless.delete(id);
-    if (saved && home !== this.id) return;
-    this.blobService.noteDoc(
-      { rtype, id },
-      saved ? col.replica.raw(id) : undefined
-    );
+    const bodies = [...(this.removedBodies.get(id) ?? [])].map((d) => d.doc);
+    if (saved && home === this.id) bodies.push(col.replica.raw(id));
+    this.blobService.noteDoc({ rtype, id }, bodies);
   }
 
   /** Where a message to or from a mailbox goes next: between two tabs, always
