@@ -26,6 +26,7 @@ import {
   getPath,
   type AppliedChange,
   type Collection,
+  type LayerEntry,
   type MeshPeer,
   type MeshStatus,
   type ModelClass,
@@ -80,7 +81,7 @@ export function useMeshSelector<T extends object, R>(
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
-/** One document, overlay-aware; re-renders on any change to it. */
+/** One document with its layers; re-renders on any change to it. */
 export function useMeshDoc<T extends object>(
   col: Collection<T>,
   id: string
@@ -110,9 +111,10 @@ export function useMeshAll<T extends object>(col: Collection<T>): T[] {
 }
 
 /** Bind one dotted-path value: `[value, setValue]`.
- *  `setValue(v)` writes the collection's retained channel;
+ *  `setValue(v)` writes the channel the document lives on;
  *  `setValue(v, { channel: 'preview' })` writes lossily while interacting —
- *  the landing committed write clears the preview overlay everywhere. */
+ *  the landing committed write clears it everywhere; without one, end it with
+ *  `col.cancelPreview(id, path)`. */
 export function useMeshValue<
   V = unknown,
   T extends object = Record<string, unknown>,
@@ -133,6 +135,39 @@ export function useMeshValue<
     [col, id, path, defaults?.channel]
   );
   return [value, setValue];
+}
+
+/** What each channel has at `path` ('' = the document), topmost first: the
+ *  value shown is the first one's. */
+export function useMeshLayers<
+  V = unknown,
+  T extends object = Record<string, unknown>,
+>(col: Collection<T>, id: string, path = ''): LayerEntry<V>[] {
+  return useMeshSelector(col, id, (c) => c.layers<V>(id, path), {
+    deps: [path],
+  });
+}
+
+/** The saved value at `path` ('' = the document), whatever is shown over it. */
+export function useMeshSaved<
+  V = unknown,
+  T extends object = Record<string, unknown>,
+>(col: Collection<T>, id: string, path = ''): V | undefined {
+  return useMeshSelector(
+    col,
+    id,
+    (c) => c.saved(id, path) as V | undefined,
+    { deps: [path] }
+  );
+}
+
+/** Is what is shown at `path` something other than the saved value? */
+export function useMeshIsLive<T extends object>(
+  col: Collection<T>,
+  id: string,
+  path = ''
+): boolean {
+  return useMeshSelector(col, id, (c) => c.isLive(id, path), { deps: [path] });
 }
 
 /** Live mesh status: connected peers + pending (unacked) writes. */
@@ -271,10 +306,18 @@ export function useMeshField<V, T extends object = Record<string, unknown>>(
   const lastPreviewAt = useRef(0);
   const interval = opts.previewIntervalMs ?? 33;
 
-  // A draft belongs to the field it was typed into.
+  /** Is a preview of ours out? It stays until a commit or this ends it. */
+  const previewed = useRef(false);
+
+  // A draft belongs to the field it was typed into. What was previewed there
+  // and never committed ends with it, and with the control.
   useEffect(() => {
     setDraft(null);
-    gesture.current = null;
+    return () => {
+      gesture.current = null;
+      if (previewed.current) col.cancelPreview(id, path);
+      previewed.current = false;
+    };
   }, [col, id, path]);
 
   const committed = useCallback(
@@ -290,6 +333,7 @@ export function useMeshField<V, T extends object = Record<string, unknown>>(
       const now = Date.now();
       if (now - lastPreviewAt.current < interval) return;
       lastPreviewAt.current = now;
+      previewed.current = true;
       col.set(id, path, v, { channel: 'preview' });
     },
     [col, id, path, live, committed, interval]
@@ -301,9 +345,13 @@ export function useMeshField<V, T extends object = Record<string, unknown>>(
       gesture.current = null;
       const next = v !== undefined ? v : draft?.v;
       setDraft(null);
+      const shown = previewed.current;
+      previewed.current = false;
       if (next === undefined) return;
-      if (next === (g ? g.base : committed())) return; // genuinely unchanged
-      if (col.get(id)) col.set(id, path, next);
+      // Genuinely unchanged: nothing to commit, and nothing left to preview.
+      if (next === (g ? g.base : committed())) {
+        if (shown) col.cancelPreview(id, path);
+      } else if (col.get(id)) col.set(id, path, next);
     },
     [col, id, path, draft, committed]
   );

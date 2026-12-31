@@ -118,7 +118,7 @@ class DirectNet {
 
 const parent = homeParent('S');
 const models = {
-  doc: { channels: ['committed', 'preview', 'control'], parent },
+  doc: { channels: ['committed', 'runtime', 'preview', 'control'], parent },
   locked: { channels: ['committed', 'preview', 'control'], parent },
 };
 const peers: MeshPeer[] = [];
@@ -184,7 +184,7 @@ function world(
     [a, b].map((t) =>
       t.peer.subscribe({
         types: ['doc', 'locked'],
-        channels: ['preview', 'control'],
+        channels: ['runtime', 'preview', 'control'],
       })
     )
   );
@@ -328,16 +328,42 @@ describe('sibling direct links', () => {
     await settled();
     await t.flush();
     expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    colOf<Doc>(t.s, 'locked').create({ id: 'l' });
+    await t.flush();
     const got: string[] = [];
     t.b.locked.observe('**', (c) => got.push(c.id));
     t.b.docs.observe('**', (c) => got.push(c.id));
     // No tab may write `locked`: neither path delivers it.
     for (let i = 0; i < 3; i++)
-      t.a.locked.set('l', '', { id: 'l', n: i }, { channel: 'preview' });
+      t.a.locked.set('l', 'n', i, { channel: 'preview' });
     // A `doc` preview is allowed and arrives.
     t.a.docs.set('ok', '', { id: 'ok', n: 1 }, { channel: 'preview' });
     await t.flush();
     expect(got).toEqual(['ok']);
+  });
+
+  it('only values that may get lost take the link: a runtime layer goes by the server', async () => {
+    const t = world();
+    await t.measured();
+    await t.stream(10);
+    await settled();
+    t.a.docs.create({ id: 'd', n: 0 });
+    await t.flush();
+    const took = async (channel: string) => {
+      const before = t.net.seen.length;
+      t.a.docs.set('d', 'n', 1, { channel });
+      await t.flush();
+      return t.net.seen
+        .slice(before)
+        .filter((x) => x.msg.t === 'op' && x.msg.ch === channel).length;
+    };
+    expect(await took('preview')).toBe(1);
+    expect(await took('runtime')).toBe(0);
+    expect(t.b.docs.layers('d', 'n').map((l) => l.channel)).toEqual([
+      'preview',
+      'runtime',
+      'committed',
+    ]);
   });
 
   it('an idle link is dropped once the server has stopped relaying for the pair', async () => {

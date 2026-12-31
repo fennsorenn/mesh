@@ -12,6 +12,9 @@ with a fake `RTCPeerConnection`, binary pacing).
 subtrees](#moving-and-removing-subtrees) and [How peers agree
 again](#how-peers-agree-again-after-refused-and-racing-writes).
 
+**0.4, phase M3 (on `feature/mesh-0.4-layers`, not on `dev` yet):** a channel is
+a layer of a document. See [Channels and layers](#channels-and-layers).
+
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
 whitelist grants checked per document at one egress point, and an ack lifecycle
@@ -179,8 +182,8 @@ while the direct path is unavailable.
 What the code does today: tabs of **different** servers link directly (see
 [Direct links (tabs)](#direct-links-tabs)); tabs of the same server meet
 through it, unless the server turns on sibling links (`directSiblings`, see
-[Sibling links](#sibling-links-tabs-of-one-server)), which carry their
-unretained traffic only.
+[Sibling links](#sibling-links-tabs-of-one-server)), which carry no
+documents.
 
 ### 9. Authenticated participants, whitelist grants
 
@@ -214,10 +217,11 @@ unretained traffic only.
 - `Collection<T>` (`collection.ts`) — typed id-keyed store with parent-child
   hierarchy (containment index), channel-tagged writes, read + write API,
   observe taps for durability; `ModelDecl`, `ValidateContext`, `StoreView`.
-- `Replica` (`replica.ts`) — per-path HLC LWW storage, tombstones, ephemeral
-  overlays with composed-read cache, snapshot + apply mechanics.
-- `ChannelRegistry` (`channels.ts`) — named delivery channels with declared
-  semantics; four built in.
+- `Replica` (`replica.ts`) — per-path HLC LWW storage, tombstones, each
+  document's base channel and layers with a composed-read cache.
+- `defineChannel`, `BUILTIN_CHANNELS` (`channels.ts`) — the channels and their
+  settings; `LayerOrder`, the layers of one type. See [Channels and
+  layers](#channels-and-layers).
 - `GrantStore`, subscription overlap and delegation chains (`grants.ts`) — see
   [Grants](#grants).
 - Built-in document types: `home` (`home.ts`) and `share` (`share.ts`).
@@ -239,10 +243,13 @@ unretained traffic only.
 `packages/mesh-react/src/index.ts`:
 - `MeshProvider` (`<MeshProvider peer>`), `useMesh()`, `useCollection(Class)` —
   provide the app's peer once, reach any collection by its class (or name).
-- `useMeshDoc(collection, id)` — one document (overlay-aware).
+- `useMeshDoc(collection, id)` — one document, with its layers.
 - `useMeshSubtree(collection, rootId)`, `useMeshChildren(collection, parentId)`,
   `useMeshAll(collection)`.
 - `useMeshValue(collection, id, path)` — `[value, setValue]`.
+- `useMeshLayers(collection, id, path?)`, `useMeshSaved(collection, id, path?)`,
+  `useMeshIsLive(collection, id, path?)` — the reads `layers`, `saved` and
+  `isLive` (see [Reads](#reads-synchronous-local-replica)).
 - `useMeshSelector(collection, selector, compute, opts?)` — the core helper the
   others are built on; serves a referentially stable derived value.
   `opts.skip(change)` ignores changes the value does not depend on.
@@ -256,7 +263,8 @@ unretained traffic only.
 - `useMeshField(collection, id, path, fallback, opts)` — bind one control to
   one field: draft while editing, throttled `preview` writes (default 33ms,
   `previewIntervalMs`), one commit on release; `livePreview: false` keeps the
-  draft local until commit.
+  draft local until commit. An edit that ends unchanged, or whose control
+  unmounts, cancels its preview.
 - `useMeshStatus(peer)`, `useCanWrite(peer, collection)`,
   `useMeshCanWrite(collection)` — connection/ack status and reachability of
   the deciding peer.
@@ -280,21 +288,18 @@ export each (no root export, so `ws` stays out of browser bundles):
 
 ### Core invariants
 
-**One retained channel per collection.** Retained = what the replica stores,
-snapshots serialize, acks guard, durable peers persist. Ephemeral channels are
-transient per-key overlays (e.g. preview drag frames; never snapshotted, never
-acked, never persisted).
+**A channel is a layer of a document.** A document is based on one channel, and
+can have a patch on each other channel its type lists. Reads show the topmost
+value, field by field (see [Channels and layers](#channels-and-layers)). A type
+has at most one persisted channel, and it is the lowest.
 
-**Subscribing to ephemeral auto-includes retained.** Opting out of model updates
-is never the intent — preview subscribers always also get the base state.
+**A reader always gets the document itself.** Neither a subscription's
+`channels` nor a read right limited to some channels leaves out a document,
+whatever channel it is based on. They only select layers and commands.
 
-**Channels are delivery semantics, not data layers.** A channel declares
-transport reliability, HLC stamping, retention, and ack requirements.
-Composition of multiple sources driving one value (e.g. base / clip-override /
-runtime-override) happens via app-level conventions on sub-paths with a shared
-deterministic resolver, not via channels. But the channel a write arrived on
-*is* the authoritative statement of what the write means — see [Committed vs
-preview](#committed-vs-preview--the-channel-is-the-discriminator).
+**Only writes to saved documents are decided.** A write on a persisted channel
+is guarded: acked by the home, persisted, undoable. On the other channels the
+last write counts and nobody answers (`unguarded`).
 
 **One deciding peer per document**, gated while reachable, with three-outcome
 acks (who it is: [Authority](#authority)):
@@ -403,8 +408,10 @@ belongs to (in vspark: a project).
   participant of a server (id `<server>#<tab>`). Vocabulary chosen to match
   `makeClientParticipantId` (*inferred*).
 - **`displayName`**: from `MeshPeerConfig.identity.displayName` when given.
-- **Channel** `runtime`: retained and stamped, not acked, never persisted.
-  Parent: none — a home is a tree root.
+- **Channel** `mesh` (`MESH_CHANNEL`), used by homes only: like `runtime`, but
+  without `endsWithWriter`. What a dropped link means for a home is said in
+  [Presence documents](#presence-documents). Parent: none — a home is a tree
+  root.
 - **`validate`**: a home op is accepted only from the peer it names
   (`id === origin`) and with a known `kind`.
 - The `MeshPeer` constructor opens the collection itself (`HOME_MODEL`), like
@@ -415,8 +422,8 @@ belongs to (in vspark: a project).
 - **Lifetime and travel.** A server's home reaches no other peer while no grant
   names the `home` type (in vspark none does). A tab's home (short-lived) travels to its server:
   the tab grants its server read on its home tree itself (`issueHomeGrant`,
-  grant id `home:<tab id>`, types `home` plus every retained type it
-  declares), and the server caches that tree
+  grant id `home:<tab id>`, types `home` plus every type it
+  declares that holds documents), and the server caches that tree
   while the tab is linked (see [Presence documents](#presence-documents)).
   `HOME_MODEL.validate` (`id === origin`) still holds on the cache, since a
   relayed op keeps its origin. The tab's home document reaches its server and
@@ -437,14 +444,14 @@ app field. Tests: `packages/mesh/test/tree.test.ts`, `placement.test.ts`.
   moves the later wins whole, and a field write never undoes a move. The
   replica keeps it beside the document (`Replica.placeOf`).
 - **On the wire** it travels as `at` on every whole-document upsert, on moves
-  and restores, in snapshot documents and in acks that carry a value. An
-  unstored document (command, stream frame) carries an unstamped one with no
-  order key. A stored upsert without `at` is refused `no-place`; a snapshot
+  and restores, in snapshot documents and in acks that carry a value. A
+  command carries an unstamped one with no order key. An upsert of a document
+  without `at` is refused `no-place`; a snapshot
   document without it is skipped with an error.
 - **Declaration.** `ModelDecl.parents` lists the types a document may sit
   under, as plain data (default `['home']`; `[]` for `home` itself).
-  `ordered: false` turns sibling order off; a type with no retained channel
-  never has one.
+  `ordered: false` turns sibling order off; a type that only carries
+  commands never has one.
 - **Writing.** `create(doc, { parent, at, before, after })` and
   `move(id, { parent, at, before, after })`: one position, `at: 'start'`,
   `at: 'end'` (the default), right `before` or right `after` a sibling. A
@@ -514,6 +521,10 @@ observer, 0.4 M7):
 | `not-found` | a move of a document that isn't held (the home also refuses a field write to one) |
 | `cycle` | the new parent is the document or sits below it |
 | `cross-home` | a held document would leave its home's tree |
+| `parent-ends` | a saved document would sit below one that goes with its creator (`endsWithWriter`), at any depth. Save that one first, or both in one batch |
+| `parent-local` | a document that is sent would sit below one on a `local` channel |
+
+The last two also look at what a moved document takes along.
 
 The checks on the state of the tree (`parent-removed`, `parent-unknown`, `cycle`,
 `cross-home`, and `not-found` on an incoming move) are final only at the home:
@@ -609,33 +620,38 @@ forgotten (**Decided**, user, phase 4: no local copy is kept).
 ### Reads (synchronous, local replica)
 
 ```ts
-collection.get(id)          // T | undefined (retained + ephemeral overlay)
+collection.get(id)          // T | undefined, with its layers
 collection.all()            // Map<id, T>
 collection.children(id)     // immediate children (from containment index)
 collection.subtree(rootId)  // descendants + flat array [root, ...children]
+
+// one path, by layer ('' = the whole document; see Channels and layers)
+collection.effective(id, path)          // the value get() shows there
+collection.layers(id, path?)            // [{ channel, value, v }], topmost first; v.n wrote it
+collection.saved(id, path?)             // the saved value, whatever lies over it;
+                                        // undefined if the document isn't saved
+collection.isLive(id, path?)            // has a layer above the document a value there?
+collection.resolve(id, path, (layers) => …)  // where the topmost value isn't what counts
+collection.baseOf(id)                   // the channel the document is based on
 ```
 
 `children` and `subtree` return this collection's documents only, in sibling
 order; `peer.tree` spans types (see [Placement](#placement)).
 
-An unstored whole-document write (an unstamped `control` / `preview` op, path
-`''`) of an id the replica doesn't hold is placed in the index where its op
-says (`at`, from the `parent` option; `Collection.applyOp`), so subtree subscriptions and grants match it.
-A preview over a stored document keeps the stored document's place. The writer
-places an *addressed* unstored write (`to`) the same way before transmitting it
-(`MeshPeer` local write path), since it isn't applied locally and the egress
-filter needs its place to let it through. Test:
+The document of a command (a write on a message channel such as `control`) is
+not stored. While the command is routed it is placed in the index where its op
+says (`at`, from the `parent` option; `Collection.applyOp`), so subtree
+subscriptions and grants match it. The writer places an *addressed* command
+(`to`) the same way before transmitting it, since it isn't applied locally and
+the egress filter needs its place to let it through. Test:
 `packages/mesh/test/ephemeralPlacement.test.ts`.
 
-Rules for unstored documents (`placeUnstored` and `dropUnstoredPlace` in `peer.ts`):
+Rules for them (`placeUnstored` and `dropUnstoredPlace` in `peer.ts`):
 
 - **Same refusals.** A place its type may not have, or an id another type
-  uses, is refused at the writer; an incoming one is dropped with an error. So
-  a stream document needs an id of its own, not the id of the node it is about.
-- **No lasting entry.** In a collection with no retained channel (command and
-  stream types), the entry placed for an unstored document exists only while
-  the op is routed: it is removed after `fanout` (local write), after
-  `transmit` (local addressed write), or once an incoming op has been
+  uses, is refused at the writer; an incoming one is dropped with an error.
+- **No lasting entry.** The entry is removed after `fanout` (local write),
+  after `transmit` (local addressed write), or once an incoming op has been
   forwarded, answered as a reply, or applied and relayed — and only if that
   write created it.
 - A reply to a request carries no parent of its own and is sent after the
@@ -646,17 +662,31 @@ Rules for unstored documents (`placeUnstored` and `dropUnstoredPlace` in `peer.t
 
 ```ts
 collection.create(doc: T, { parent?, at?, before?, after? }): WriteHandle // see Placement
+collection.save(id): WriteHandle             // save a document that isn't (see Channels and layers)
 collection.move(id, { parent?, at?, before?, after? }): WriteHandle  // with everything below it
 collection.update(id, partial: Partial<T>): WriteHandle  // path merge
 collection.set(id, path: string, value): WriteHandle     // single cell
+collection.removeKey(id, path): WriteHandle  // the key goes; in a layer: what lies below shows again
 collection.remove(id): WriteHandle           // id and everything below it, one write
+collection.cancelPreview(id, path?): void    // end this peer's own previews
 ```
 
-`WriteOpts` (last argument of every write; `move` takes only `undo`): `channel`, `undo: false` (see
+**Removing a key.** `removeKey(id, path)`, `set(id, path, REMOVE)` and
+`update(id, { note: REMOVE })` are the same. `undefined` as a value, at any
+depth, throws, since JSON would lose it. So does a `REMOVE` inside a value that
+is written whole (`set(id, 'x', { a: REMOVE })`): write its own path. The
+removed key keeps its stamp, so an older write doesn't bring it back.
+
+**Dotted paths.** A path names one key per level. A dot inside a key is escaped,
+which `path('labels', 'v1.2')` does; `update` takes keys as they are.
+
+`WriteOpts` (last argument; `move` and `save` take only `undo`): `channel` (a
+name or a `defineChannel` constant; default: the document's base channel, for a
+new document the lowest its type lists), `undo: false` (see
 [Undo / redo](#undo--redo-per-peer)), and `to` — addressed delivery, see
 [Addressing and request/reply](#addressing-and-requestreply). `to` is only
-allowed on unstamped channels: a write with `to` on a stamped channel throws
-(`Collection.writeChannel` → `requireUnstamped`; covered in
+allowed on message channels: on any other the write throws
+(`Collection.writeChannel` → `requireMessage`; covered in
 `control.test.ts`), because shared state is never per-recipient.
 
 All writes are subject to:
@@ -664,7 +694,8 @@ All writes are subject to:
   (see [Authority](#authority)), a guarded write is rejected synchronously
   (`authority-offline`); UIs consult `canWrite()`.
 - Write-grant checks, per document: a write needs the right on the whole
-  document (see [Grants](#grants)). A move needs `update`, and under another
+  document, `update` on the channel written (see [Grants](#grants)). A move
+  needs `update`, and under another
   parent also `create` there, checked by the decider.
 - Ack lifecycle: the deciding peer applies, persists, and acks; timeout
   takes the write back, by stamp. A `batch` is decided whole (see [Writes that
@@ -693,12 +724,18 @@ subtree-scoped grants can still decide who may receive the tombstone (see
 ```ts
 collection.observe(selector, callback): Unsubscribe
 //   selector: id | { subtree: id } | '**' (all changes)
-//   Change<T> = { op: 'upsert' | 'patch' | 'move' | 'remove' | 'ephemeral', id, path?, doc?, place?, v?, origin, channel }
+//   AppliedChange<T> = { op, rtype, id, path?, paths?, doc?, place?, v?, origin, channel }
+//   op: 'upsert' | 'patch' | 'move' | 'remove': the document itself
+//       'layer': values on another channel written, cleared or gone (`paths`)
+//       'message': a command, not kept
 
 collection.onCommitted(callback): Unsubscribe
-//   sugar: only remote-origin, retained-channel changes
-//   (for durable peers' persist taps)
+//   the persistence tap: changes to saved documents, of any origin
 ```
+
+`doc` is the document with its layers, on the taps without them. The taps never
+see a layer, a command, or a document that isn't saved; saving one is an
+`upsert`.
 
 A move reaches observers of the subtree it left and of the one it entered, once
 for the document and once for each document it carried along (`notifyCarried`).
@@ -720,12 +757,14 @@ peer.status(): MeshStatus          // peers, incompatible, pendingAcks, subscrip
 ### Config
 
 Document types are declared once, as classes, and handed to every peer:
-`createMeshPeer({ models: [Note, Scene], channels })` (see [Model
+`createMeshPeer({ models: [Note, Scene] })` (see [Model
 classes](#model-classes)). All of them are open when the constructor returns, so
 nothing that arrives finds its type missing; there is no other way to open one.
-Channels too come only from the config. `modelOf` compiles a class to a `ModelDecl`
+A peer knows the built-in channels and those its models
+list; one name declared with different settings throws. `modelOf` compiles a
+class to a `ModelDecl`
 (`packages/mesh/src/collection.ts`), which holds what a peer knows about a type:
-`parents`, `ordered`, `base`, `abstract`, `fields`, `validate`, `channels`,
+`parents`, `ordered`, `base`, `abstract`, `fields`, `validate`, `channels`, `unit`,
 `clockFields`, and `mountOf` (a mount document names the subtree of another home
 it mounts; see [Shares and mounts](#shares-and-mounts)).
 
@@ -745,7 +784,7 @@ Who decides writes is not config: it is the home of the document's tree (see
 config at all: it is grants (see [Grants](#grants)).
 
 Peer-wide config (`MeshPeerConfig` in `peer.ts`): `identity { peerId,
-displayName? }`, `models`, `channels`, `transports`, `modelsVersion` (see
+displayName? }`, `models`, `transports`, `modelsVersion` (see
 [Compatibility check](#compatibility-check-version-message)), `ackTimeoutMs`,
 `subscribeTimeoutMs`, `clockHandshakeTimeoutMs` (see [Clock
 fields](#clock-fields)), `now` (the wall-clock source; it drives both the
@@ -760,12 +799,13 @@ Undo/redo is a **first-class primitive of the peer** (`MeshPeer`, in
 `packages/mesh/src/peer.ts`), so any client that mutates through the mesh gets
 it for free, collaboration-safe by construction.
 
-- **Logging.** In `localWrite`, every committed (retained-channel, non-hydrate)
+- **Logging.** In `localWrite`, every committed (persisted-channel, non-hydrate)
   write this peer *authors* pushes a `{ rtype, id, op, before, after, from, to }`
   entry (a removal also keeps `docs`, the subtree as this peer knew it) —
-  `before`/`after` read from the replica (`raw(id)`, overlay-free) around the
-  apply. **Preview/ephemeral writes are never logged**: the commit is the
-  action boundary, so gizmo-drag coalescing is a non-issue. Writes another peer
+  `before`/`after` read from the replica (`raw(id)`, without layers) around the
+  apply. **Layers and writes to documents that aren't saved are never logged**:
+  the commit is the action boundary, so gizmo-drag coalescing is a non-issue.
+  Writes another peer
   decides are logged only once it confirms (acked / corrected value); a
   rejected or timed-out optimistic write leaves no entry. Depth-capped
   (default 100).
@@ -788,9 +828,8 @@ it for free, collaboration-safe by construction.
     `paths.ts`), as one checked `op: 'fields'` write, plus a move if it moved
     the document. What others wrote beside them stays. A field the action added
     is removed again: the write carries a `gone` marker, and the replica keeps
-    the removed key's stamp so an older write doesn't bring it back. The marker
-    is internal; a public way to remove a key (`REMOVE`) is planned for M3.
-  - *created*: `remove`. *removed*: `restore`, see [Moving and removing
+    the removed key's stamp so an older write doesn't bring it back.
+  - *created* (saving counts as that): `remove`. *removed*: `restore`, see [Moving and removing
     subtrees](#moving-and-removing-subtrees).
   - Positions are kept as a `Spot`: the place plus the neighbouring siblings.
     If a rebalance gave the siblings other keys, the document goes back next to
@@ -851,38 +890,138 @@ own that split for bound controls: previews on the `preview` channel while
 editing, throttled to 33ms, one commit on release; `set()` for discrete
 controls that have no gesture.
 
-## Channel mechanics
+## Channels and layers
 
-A collection's channels come from its declaration:
+**Decided** (user, 2026-12-31): the layer order, rights by channel, the base
+channel, and what ends with its writer. Code: `channels.ts`, `replica.ts`, and
+the "layers" to "backstop" blocks of `peer.ts`. Tests:
+`packages/mesh/test/layers.test.ts`, one `describe` per topic.
+
+A channel is a **layer** of a document. A document is based on the channel it
+was created on. On every other channel its type lists it can have a patch:
+values by path, each with its own stamp, LWW among themselves. Reads show the
+topmost value, field by field, whoever wrote it when.
 
 ```ts
-@model('node', { channels: ['committed', 'preview'] }) // the default
+const clip = defineChannel('clip', { type: 'local' }); // a constant, shared by the models that list it
+
+@model('node', { channels: ['committed', 'runtime', clip, 'preview'] }) // bottom to top
 class Node { … }
 
-const mesh = createMeshPeer({ identity, models: [Node], transports });
-const nodes = mesh.collection(Node);
+nodes.create({ id: 'n', x: 1 });                 // based on 'committed'
+nodes.set('n', 'x', 2, { channel: 'runtime' });  // a layer: get('n').x is 2, saved('n', 'x') is 1
+nodes.removeKey('n', 'x', { channel: 'runtime' }); // 1 shows again
 ```
 
-Four channels are built in (`BUILTIN_CHANNELS` in
-`packages/mesh/src/channels.ts`), so every peer shares them without declaring
-anything:
+### Declaring channels
 
-| channel | transport | stamped | retained | ack | used for |
+`defineChannel(name, { type, ...overrides })` starts from the settings of a
+built-in channel. The built-in ones are listed by name; an unknown name throws.
+A type that lists none has `['committed', 'preview']`.
+
+| channel | transport | persisted | ends with writer | other | used for |
 |---|---|---|---|---|---|
-| `committed` | reliable | yes | yes | `authority` | document state: persisted by durable peers, acked, undoable |
-| `preview` | lossy | no | no | — | high-frequency latest-wins data (gestures, sensor streams) |
-| `runtime` | reliable | yes | yes | — | retained state that lives only while its author runs (status, runtime overrides, published fields) — see [Runtime state](#runtime-state-the-runtime-channel). Kept like any cached document: a complete snapshot drops what it lacks |
-| `control` | reliable | no | no | — | commands: delivered once, never retained |
+| `committed` | reliable | yes | no | | what is saved: decided by the home, undoable |
+| `runtime` | reliable | no | yes | | state that lives while its writer runs, see [Runtime state](#runtime-state-the-runtime-channel) |
+| `preview` | lossy | no | yes | `clearedByBase`, `timeoutMs` 60 s | high-frequency, latest wins (a drag, a pose stream) |
+| `local` | never sent | no | no | `local` | values this peer works out for itself |
+| `control` | reliable | no | no | `message` | commands: delivered once, never kept |
 
-`ChannelRegistry.define` still accepts app channels (`MeshPeerConfig.channels`).
+- **`transport`**: `'lossy'` values may get lost. Never sent lossy: the write
+  that creates a document, a cleared value, and whatever is sent again.
+- **`local`**: nothing on it leaves the peer, and one from another peer is not
+  taken. A complete snapshot doesn't touch it.
+- **`persisted`**: a document based on it is saved. At most one per type, and
+  the lowest.
+- **`clearedByBase`**: a newer write to the document clears the layer's values
+  at, above and below the path it writes, whoever wrote them. An older value
+  that arrives later is ignored.
+- **`endsWithWriter`**: see [below](#what-ends-with-its-writer).
+- **`timeoutMs`**: a backstop for a writer that hangs while its link is up. A
+  value or document nobody renewed for this long goes. The writer renews what it
+  still holds after a third of it, which also makes up for a lost last value.
+- **`priority`** (default 0): a higher one lies on top, before the order in the
+  list; equal ones keep that order.
+- **`message`**: not a layer. It can't be overridden; use `type: 'control'`.
+  Until 0.4 M6 (mailboxes) commands stay as they are.
 
-A write targets a channel via `set(id, path, value, { channel: 'preview' })`.
-Writes to the retained channel flow through the deciding peer; ephemeral writes
-always flow (no gating).
+A model that extends another and lists `channels` names all of the other's, in
+the same order, with its own wherever it likes.
 
-### Unstamped ops are applied once
+`unit: 'document'` on the model makes a whole-document write to a layer one
+value: the next replaces it whole. The default, `'field'`, writes a value per
+field, so a commit ends only the part it lands on. Either way a layer never
+changes `id`.
 
-Unstamped ops (`preview`, `control`) carry no HLC, so LWW cannot discard a
+### The base channel
+
+- **It decides** whether the document is persisted and how long it lives. Writes
+  that name no channel go to it, and moves and removals always do. A document
+  that isn't saved can be created, moved and removed like any other; none of it
+  is acked or undoable.
+- **A layer needs its document**: a write to a layer (or a field write on a
+  channel that isn't persisted) of a document that isn't held is refused
+  `not-found`.
+- **Saving** (`save(id)`) makes the persisted channel the base: same id, the
+  layers above stay, and the old base's channel is a layer from then on. What
+  was written there after the save lies on top. `create` of the same id, or a
+  field write on the persisted channel, saves the whole document too. It needs
+  `create` besides `update`, is refused `parent-ends` below a document that goes
+  with its creator, and undoing it removes the document. The home refuses a
+  field write to the saved version of a document it doesn't have saved:
+  `not-saved`.
+- **A preview of a new document** (`create(doc, { channel: 'preview' })`) ends
+  as the saved one (`create` or `save`) or with `cancelPreview(id)`.
+- **Removing** takes the whole document, whatever its base. `remove` with a
+  layer's channel throws: use `removeKey` or `cancelPreview`. Its creator may
+  remove a document that isn't saved without the `delete` right.
+
+### Previews
+
+A commit clears the previews it lands on, everywhere. If it is refused, the
+writer's own previews there end too, on every peer, and the others' come back.
+Without a commit, `cancelPreview(id, path?)` ends this peer's own previews at
+and below `path`; without a path also a document it created as a preview. The
+field bindings do both.
+
+### What ends with its writer
+
+On a channel with `endsWithWriter`, a layer value goes when its writer's link
+drops, and a document based on it goes when its creator's does, with everything
+below it. Each value and document remembers the peer it came from (`via`). When
+that link drops, this peer lets go of them, leaving no tombstone, and tells
+whoever it passed them to: a `gone` message for layer values and toward the
+home, a `drop` to subscribers for documents (`writersGone`, `dropGone`,
+`handleGone`).
+
+The writer, and every peer on its side of the broken link, keeps them whatever a
+snapshot says (`outlives`) and sends them again once the link is back
+(`sendAgain`). So a runtime value also survives a restart of the home.
+
+A saved document can't sit below one that goes with its creator (`parent-ends`,
+see [Placement](#placement)). Without the flag, values and documents stay.
+
+### How layers travel
+
+- **Not decided.** Whoever may write the channel does (see [Grants](#grants));
+  the home has no say and `validate` doesn't run. The writer's own peer refuses
+  a write no grant allows (`denied`). A reliable one refused further on is
+  answered with what stands there.
+- **Wire.** `op: 'layer'` with a list of `LayerWrite` (`{ path, value }` or `{
+  path, gone }`, optionally each with its own stamp). A snapshot document
+  carries its base (`ch`), its creator if it isn't saved (`by`) and its
+  `layers`. `GoneMsg { t: 'gone', docs, layers }` names what ended, layer values
+  by their stamp, so a newer one stays.
+- **In a batch** layer writes travel with the set but are no part of its
+  decision: a refused set keeps the layer values written in it, and gets back
+  those its commits cleared.
+- **A document created again** starts without its old layers: only layer values
+  newer than its last removal count, in whatever order they arrive. Values that
+  arrive while it is removed wait for that.
+
+### Commands are applied once
+
+Commands (`control`) carry no HLC, so LWW cannot discard a
 duplicate. Each one carries an `(epoch, seq)` identity instead (`qe` / `q` on
 the envelope): `epoch` is fixed per `MeshPeer` instance, `seq` counts up. A
 receiver keeps, per origin, the current epoch and a window of seen sequence
@@ -892,7 +1031,7 @@ origin. This is what lets the same op arrive over more than one path.
 
 ### Addressing and request/reply
 
-`WriteOpts.to` addresses an unstamped write to one participant. The author does
+`WriteOpts.to` addresses a command to one participant. The author does
 not apply it; it sends it to `nextHop(to)` and resolves `unguarded` (or
 `rejected: 'unreachable'` when there is no hop). A peer that receives an op
 addressed to someone else forwards it to its own next hop and applies nothing;
@@ -910,7 +1049,7 @@ collection.reply(change, data): void   // change.request is set on the receiver
 // RequestOutcome: { status: 'replied', data } | 'timeout' | 'unreachable' | { status: 'error', reason }
 ```
 
-`request` throws on a stamped channel. The receiver sees an applied change with
+`request` throws on a channel that isn't for messages. The receiver sees an applied change with
 `change.request = { mid, from }` and answers with `reply`. A hop that cannot
 forward a request answers `unreachable` on the addressee's behalf; any other
 reply is accepted only from the addressee. Delivery is at most once, so a lost
@@ -931,10 +1070,10 @@ the source lets the subscriber read; the source filters each document at
 egress. The peer serves it from every linked peer that granted it read
 overlapping it (`sourcesFor`), plus that issuer's own participants over a
 direct link, who serve on their server's behalf. Another tab of its own server
-is a source only over a sibling link that beats the relay, and then only for
-unretained traffic (see [Sibling links](#sibling-links-tabs-of-one-server)).
-The set of sources
-follows grants and links as they change (`reconcileInterest`), and the caller
+is a source only over a sibling link that beats the relay, and then not for
+documents (see [Sibling links](#sibling-links-tabs-of-one-server)).
+`channels` selects which layers and commands to send; the documents always
+come. The set of sources follows grants and links as they change (`reconcileInterest`), and the caller
 keeps one handle throughout, across reconnects. `subscribe()` resolves when the
 first source has sent its snapshot. `subscribe(sub, { signal })` ends the
 interest when the `AbortSignal` aborts, also while it still waits for its first
@@ -987,7 +1126,7 @@ subscription leg with. The server records it per sender (`directLinks`) and,
 when relaying a **lossy** op, skips recipients that reach the op's origin
 directly — they already have it first-hand. Reliable ops are still relayed, as
 the path that survives a direct link dropping silently; the receiver's dedup
-(or LWW, for a stamped op) absorbs the second copy. Tests:
+(or LWW, for anything but a command) absorbs the second copy. Tests:
 `packages/mesh/test/links.test.ts`.
 
 ### Compatibility check (version message)
@@ -1004,11 +1143,13 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
   `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
-  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields` and `restore`); `models` is
+  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `layer`
+  and `gone`); `models` is
   `declarationHash` (`model.ts`): sha256 over every declared type (name, base,
-  abstract, parents, channels, `ordered`, `lazy`, and each field's name, kind and
-  clock flag), the settings of every channel, and `modelsVersion`. The order of
-  declaration doesn't count, nor does a default spelled out.
+  abstract, parents, channels, `unit`, `ordered`, `lazy`, and each field's name,
+  kind and clock flag), the settings of every channel, and `modelsVersion`. The
+  order of declaration doesn't count, except that of a type's channels, nor does a
+  default spelled out.
 - **Link setup.** On a new link each side first sends its version message on
   the raw link. The link enters `links` — and clock sync, grant delivery,
   rosters, link state and interests start (`openLink`) — only once the other
@@ -1040,7 +1181,7 @@ A tab links over WebRTC to tabs of **other** servers through `WebRtcTransport`
 `@fennsorenn/mesh-transports/webrtc`), passed to the tab's peer next to the WS
 transport. Nothing in the app wires a link up: once it is there, the
 subscriptions the tab already holds gain the other tab as a source if its
-server granted ours read. All channels travel it, committed ones included,
+server granted ours read. All channels but `local` ones travel it, committed ones included,
 since the deciding peer restates what stands after a refusal.
 
 **Discovery (rosters).** **Decided (user, 2026-10-04):** discovery is a core
@@ -1125,7 +1266,8 @@ Tests: `packages/mesh-transports/test/webrtc.test.ts` (fake
 server is a remote rendezvous: every relayed message pays two internet legs.
 
 - **Offer.** The server (`SiblingPairs`) counts what it relays between two of
-  its tabs: unstamped ops it fans out from one to the other (`relay`), and
+  its tabs: what could take a sibling link (below) and it fans out from one to
+  the other (`relay`), and
   addressed ops and replies passing through it (`handleOp`). At 8 messages
   within 5 s the pair streams; if `rtt(S,A) + rtt(S,B) >= minGainMs`
   (default 10 ms) each gets the other in its roster, with the relay leg's cost
@@ -1138,14 +1280,15 @@ server is a remote rendezvous: every relayed message pays two internet legs.
   `idleMs` (default 120 s) as `LinksMsg.keep`; a pair nobody keeps and the
   server no longer relays for leaves the rosters, and the transport closes
   it. Rosters and `links` are re-checked every second.
-- **What travels.** **Decided** (user, 2026-12-25): unretained traffic only
-  (preview and control ops, replies, blobs fetched from a sibling that sent
-  the reference); documents keep going through the server. Both ends enforce
-  it: `unretainedOnly` in egress sends a sibling no stamped or
-  retained-channel op, no `drop` or `ack`, and a `sub_ok` without documents,
-  tombstones or complete scopes; on receipt a tab ignores such ops, `tx`
-  sets, drops and acks from a sibling (`siblingOpOk`), and a sibling's
-  `sub_ok` neither applies anything nor resolves `subscribe()`.
+- **What travels.** **Decided** (user, 2026-12-25): what isn't a document. That
+  is commands, replies, values on a lossy channel (a layer's, or of a document
+  based on one: the frames of a stream), and blobs fetched from a sibling that
+  sent the reference. Documents keep going through the server: creates, moves,
+  removals, snapshots. Both ends enforce it. `directOnly` in egress sends a
+  sibling nothing else, no `drop`, `gone` or `ack`, and an empty `sub_ok`. On
+  receipt a tab ignores the rest, and layer values and frames of a document it
+  doesn't hold (`siblingOpOk`); a sibling's `sub_ok` neither applies anything
+  nor resolves `subscribe()`.
 - **Grants.** A sibling's op is checked as the server would check it: by what
   the sibling may write (`admitOp` skips `isSourceFor` for siblings), with
   `grantsFor` counting, for a sibling, the grants to the server or `'*'` that
@@ -1160,8 +1303,9 @@ Tests: `packages/mesh/test/siblings.test.ts`.
 ### Snapshot & apply
 
 On subscription with a matching grant, the subscriber receives:
-1. Snapshot of the retained channel's current state (all entries + their
-   per-field HLC stamps).
+1. Snapshot of the current documents, on whatever channel they are based, with
+   their per-field HLC stamps and those of their layers that the subscription
+   selects and the grants allow. Nothing on a `local` channel is in it.
 2. A watermark (HLC timestamp) bounding the snapshot's consistency.
 3. Live ops after the watermark.
 
@@ -1196,8 +1340,8 @@ the replica is a cache"):
 *History:* this replaced vspark's "Resubscribe drops runtime documents"
 (**Decided**, user, 2026-12-22, audit round 2), where a tab dropped *runtime*
 documents a resubscribe snapshot lacked under seven conditions, and committed
-documents were only ever upserted and tombstoned. The rule now covers every
-retained channel, committed included. The goal of that decision still holds
+documents were only ever upserted and tombstoned. The rule now covers
+documents on every channel, committed included. The goal of that decision still holds
 and is met by rule 2: after a server restart an open tab keeps no stale
 runtime state, because the restarted server is the home of that state and its
 snapshot is complete.
@@ -1256,16 +1400,17 @@ A document is **kept** whatever the snapshot says when:
   This covers relayed ops in flight and an op that arrived over a direct link
   before the server's older snapshot.
 
-There is no runtime exception (since phase 6). A home's complete snapshot
-governs everything under that home, runtime documents included. Runtime state
-a server writes about another home's documents is in its own tree (see
-[Runtime patches in the writer's
-tree](#runtime-patches-in-the-writers-tree)), so the first rule keeps it.
-Under the home of one of the server's own tabs the tab decides, and the
-server's cache of its home takes the tab's snapshot as it is.
+- it is based on a `local` channel, or on one with `endsWithWriter` and didn't
+  come from the sender of the snapshot (`outlives`): only this side of the link
+  knows it, and sends it again (see [What ends with its
+  writer](#what-ends-with-its-writer)). It goes only if something above it goes.
+
+The layers of a document in the snapshot follow the same rule (`takeLayers`):
+values the sender doesn't have go, unless they were written here since the leg's
+`sub` went out, or end with a writer on this side.
 
 A write that places a document provisionally (`placeUnstored`: a create not
-applied yet, an unstored command) leaves a removed document's recorded place
+applied yet, a command) leaves a removed document's recorded place
 (`tombChains`, `tombHomes`) alone; applying the write clears it. Otherwise a
 write that loses to a tombstone (a hydrate `put` older than the delete record)
 would take the tombstone out of its scope, and a complete snapshot could no
@@ -1282,7 +1427,7 @@ as the home (*inferred*, phase 5: needed for hydrated tombstones).
 
 **One local drop** (`forgetDocs`, private). Each document (or bare tombstone)
 is forgotten, children before parents: `Collection.forgetLocal` →
-`Replica.forget` removes the document, its stamps, overlays, parked patches and
+`Replica.forget` removes the document, its stamps, layers, parked patches and
 its tombstone, and the index and tombstone-chain entries go. It writes no
 tombstone and sends nothing toward the home. Observers get a `remove` with
 `dropped: true`, `origin` = the peer that caused it, no `v`. The persistence
@@ -1336,6 +1481,10 @@ at render time (principle 2: diverging views are local copies or local patch
 documents). The writer decides and keeps them; the author restarting does not
 touch them.
 
+Where every reader of the target may see the value and the author grants
+`update` on the channel, a [layer](#channels-and-layers) on the document itself
+is the simpler way. A patch document is for what only the writer's side shows.
+
 The mesh itself is unchanged by this (no wire change): it is
 a modelling pattern, and the home rule does the rest. How vspark builds it
 (*inferred*, the spec's choices, refinable):
@@ -1354,28 +1503,29 @@ a modelling pattern, and the home rule does the rest. How vspark builds it
 - **Cleanup** is the app's: when the target leaves the writer's replica (the
   author deletes it, or the cache is dropped), `onCommitted` reports
   `op: 'remove'` (`dropped: true` for a forget) and the app ends its patches of
-  that target. When the writer restarts, its runtime documents are gone, and
-  its peers forget them from its complete snapshot.
+  that target. When the writer's link drops, its peers let go of its runtime
+  documents; when it restarts, they are gone for good.
 - **Visibility.** Only the writer and its tabs hold the patches; the author,
   its tabs and other mounters don't (open question Q1 in the plan).
 
-A runtime write into another home's tree is still routed (pinned by
-`homeDecides.test.ts`, "runtime writes beside a set"), but it is a cached
-document like any other and the home's snapshot decides it. Tests:
-`packages/mesh/test/cacheRule.test.ts` ("runtime state in the writer's own tree
-survives the author's restart", "runtime state this server wrote into the home
-gives way to its snapshot").
+A runtime write into another home's tree is routed like any other. It ends with
+its writer's link and is sent again when that is back, also after the home
+restarted. Tests: `homeDecides.test.ts` ("runtime writes beside a set"),
+`cacheRule.test.ts` ("runtime state in the writer's own tree survives the
+author's restart", "runtime state this server wrote into the home is sent again
+after the home restarted").
 
 ### Validation: one check, on the composed document
 
-`validate(doc, ctx)` always receives the **whole document a committed write
-would leave behind**, whatever shape the write had: a create, a whole-document
+`validate(doc, ctx)` always receives the **whole document a write to it
+would leave behind**, without layers, whatever shape the write had: a create, a whole-document
 upsert, a merge-patch, a single-path `set`, an undo's field writes or a move
 (fields unchanged, `ctx.parent` the new parent). Removals are not checked;
 the documents a restore brings back are, at the home. The peer composes the patch onto
 its current copy first (`MeshPeer.composeCandidate`), so a check can't be
 bypassed by editing one field. It runs on every peer, for local writes (fail
-fast), incoming ops and snapshot documents. Previews aren't checked. The
+fast), incoming ops and snapshot documents. Layers aren't checked, nor are
+documents based on a lossy channel. The
 context (`ValidateContext`: `origin`, `prev`, `parent`, `decides`, `store`,
 `afterCommit`) is described under [Validate in a
 set](#validate-in-a-set-store-decides-aftercommit).
@@ -1456,7 +1606,8 @@ Implements principle 9's whitelist (`packages/mesh/src/grants.ts`, wired in
 
 **Shape.** A `Grant` (`sync.ts`) is `{ id, issuer, grantee, root, types,
 rights, narrows?, offer? }`: `grantee` may do `rights` (`read` / `update` /
-`create` / `delete`) on documents of `types` at or below the node `root`. The
+`create` / `delete`) on documents of `types` at or below the node `root`.
+`read` and `update` are `true` or a list of channels, `create` and `delete` booleans (**decided**, user, 2026-12-31). The
 root may be any node of the tree, a [home](#homes-and-the-tree) included;
 `types` is an explicit list, the root's own type included when the root is to
 be covered. There is no "any id" and no "any type": grants are explicit
@@ -1511,6 +1662,12 @@ doesn't take this hop: it ends at the tab's home.
 
 **Per document.** There are no field-level grants (**Decided**, user, phase 2:
 cut; restricted fields move into a child document of a more restrictive type).
+A `read` that lists channels limits the layers and commands: whoever may read a
+document always gets the document itself, whatever it is based on. An `update`
+that lists channels allows writes on those only, also to documents based on
+them; a move needs it on the document's base channel. A peer
+that may no longer read a layer loses it with the next snapshot, which it is
+sent at once.
 Every message a peer sends goes through `MeshPeer.transmit` → `egress`, which
 passes a document whole or not at all (`readable`: a read right on the
 document). Ops, the docs and tombstones of subscription snapshots (`sub_ok`)
@@ -1538,9 +1695,11 @@ yet is held until one does.
 **Admission of writes.** `admitOp` accepts what a **source** sends: the issuer
 of a read grant we hold on the document, or one of its own participants
 (`isSourceFor`). Anything else must pass the origin's grants on the whole
-document: a remove needs `delete`; an upsert of an unknown id needs `create`;
-any other write (an upsert of an existing document, a patch, a merge-patch)
-needs `update`; a restore needs `create`. A new document is placed
+document: a remove needs `delete`, unless the origin created the document and it
+isn't saved; an upsert of an unknown id needs `create`;
+any other write (an upsert of an existing document, a patch, a merge-patch, a
+layer) needs `update` on its channel; saving a document needs `create` too; a
+restore needs `create`. A new document is placed
 provisionally where its op puts it before admission, which is what makes `create` cover "children of the
 root and below". A write that gives a document a new parent also needs
 `create` at the new parent, as for a new child, so a grantee can't move a
@@ -1565,8 +1724,8 @@ issuer checks each chain (`applyChains` in `grants.ts`, from `grantsFor`): a
 chain grant counts for a participant when its issuer is the participant's
 server, its grantee covers the participant, the grant it names is one this
 peer applies for the participant, and it is at or inside that grant in root,
-types and rights (`grantNarrows`). The grant to the server is then replaced,
-for that participant, by the valid chain grants naming it; invalid ones are
+types and rights, their channels included (`grantNarrows`). The grant to the
+server is then replaced, for that participant, by the valid chain grants naming it; invalid ones are
 ignored. Trust comes from the connection: there are no signatures. There is no
 re-sharing (**Decided**, user, design point 7): a chain grant to a participant
 of another server is ignored, and coverage through a share document counts
@@ -1646,10 +1805,10 @@ Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
 **Access — derived at egress.** **Decided (user, 2026-12-07).** In
 `MeshPeer.transmit`, after the egress filter, a non-lossy message whose content
 references a blob grants the recipient fetch access to it (`noteEgress`):
-- a document on a **retained** channel: for as long as the recipient can still
+- a **document**, or a layer of one: for as long as the recipient can still
   read that document, or is the document's write grantor (writes go to it
   whole);
-- an **unretained** (`control`) message: for 10 minutes
+- a **command** (`control`): for 10 minutes
   (`UNRETAINED_ACCESS_MS`).
 
 **Routing.** Sources are noted at ingress (`noteIngress`, on `op` and
@@ -1751,55 +1910,35 @@ Every tab authenticates before it joins its server's mesh (principle 9).
 ## Committed vs preview — the channel is the discriminator
 
 Every user-visible edit exists in two forms and they ride two different
-channels. Getting the split right is what makes gestures smooth *and* keeps a
-cold page load from animating.
+channels. Getting the split right is what makes gestures smooth.
 
 | | `committed` | `preview` |
 |---|---|---|
-| transport / stamping | reliable, HLC-stamped | lossy, unstamped |
-| replica | retained: stored, snapshotted, tombstoned | per-key **overlay** composed over the retained doc |
-| deciding peer | guarded — ack / correct / nack | ungated, always flows |
-| durability | persisted by durable peers' `onCommitted` taps | never persisted |
+| transport | reliable | lossy |
+| replica | the document itself | a **layer** shown over it, or a document of its own while nothing is saved |
+| deciding peer | guarded — ack / correct / nack | none: the last write counts |
+| durability | persisted by durable peers' `onCommitted` taps | never persisted; goes with its writer's link, or 60 s after it was last renewed |
 | undo | one entry on the authoring peer | never logged |
 | meaning | model state | an in-flight gesture |
 
 **The channel is the discriminator — do not re-derive intent from the
-payload.** `Replica.get()` composes overlays over the retained doc, and the
-change handed to `observe()` carries its `op` and `channel`. So an
-`op === 'ephemeral'` change from another peer *is* an in-flight gesture by
-construction, and an app that smooths remote gestures routes exactly those into
-its tween, while a retained op is model state and is shown straight from the
-replica. Two things fall out of that for free:
+payload.** The change handed to `observe()` carries its `channel` and `op`. A
+change on `preview` from another peer *is* a gesture by construction, so an app
+that smooths remote gestures routes exactly those into its tween and shows
+everything else straight from the replica. Two things to know:
 
-- **A cold page load cannot animate.** Snapshots only carry retained channels
-  (`Replica` / `peer.ts` skip collections with no retained channel on both the
-  send and apply side), so nothing arriving at mount can be mistaken for a
-  gesture.
+- **A snapshot carries previews that are under way**, as `layer` changes after
+  the document's `upsert`. Show the first value a page gets as it is.
 - **Mid-gesture, a committed value can retarget a running tween** rather than
   snap (vspark does this), because the preview channel is lossy and the last
   preview frame may never have landed.
 
-**Overlays are cleared by the committed write itself.** A retained upsert
-deletes the doc's overlay map (`Replica.upsert` → `overlays.delete(id)`), so a
-gesture needs no explicit "clear preview" message: committing ends it.
+**A preview ends with the commit that lands on it.** Without a commit it has to
+be ended: `cancelPreview(id, path)` (see [Previews](#previews)).
 
-### One overlay per field
-
-An ephemeral write with an **empty path is a ROOT overlay**:
-`Replica.ephemeral` clears every per-path overlay for that id and the composed
-read then returns the root value *instead of* the retained doc — not merged
-with it. So a pathless preview of `{x: 400}` composes to a doc that is only
-`{x: 400}`, losing the `id` and everything else with it.
-
-Therefore: **write previews one overlay per field**:
-
-```ts
-for (const [field, value] of Object.entries(patch))
-  col.set(id, field, value, { channel: 'preview' });
-```
-
-The root form is only correct when the whole document really is the unit being
-previewed (a pure-stream collection, where each frame replaces the last).
+**Previewing several fields** is one `update(id, patch, { channel: 'preview'
+})`, or a `set` per field. A `set` with an empty path writes a value per field
+too, unless the model has `unit: 'document'`.
 
 ## Writes that travel together (`tx`)
 
@@ -1827,9 +1966,9 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 - **What a set is** (`OpenSet` in `peer.ts`). A set is what one `batch` issues
   (also an undo or a redo), one incoming `tx`, or a single
   committed write, which is a set of one. Only guarded writes take part in the
-  decision: a retained channel with `ack: 'authority'`, and not hydration.
-  *Inferred:* runtime-channel writes, hydration and unstamped ops (previews,
-  commands) in a batch are routed op by op and go out as they are issued. A
+  decision: those on a persisted channel, and not hydration.
+  *Inferred:* layers, writes to documents that aren't saved, hydration and
+  commands in a batch are no part of it. Where the batch is written, a
   refusal of the set neither refuses them nor rolls them back. Their
   `afterCommit` callbacks run at once.
 
@@ -1839,7 +1978,7 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   join the outer one). Writes still apply locally as they are issued. The
   stamped ops they send are held per recipient (`deliver`) and go out when the
   scope closes: as one `tx` when a recipient gets several, as single ops
-  otherwise. Unstamped ops go out at once. Only what `fn` issues synchronously
+  otherwise. Previews in a batch wait too. Commands go out at once. Only what `fn` issues synchronously
   is held: a write after an `await` inside the batch is a set of its own.
   Egress filters each op of a `tx` as it would filter it alone and drops the
   ops the recipient may not see.
@@ -1853,8 +1992,8 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
     sent;
   - every handle of it settles `rejected` with that reason.
 
-  Later writes in the same set are rejected at once and not applied. Unstamped
-  ops of the set that were already sent can't be recalled.
+  Later writes in the same set are rejected at once and not applied. Commands
+  issued in the set that were already sent can't be recalled.
 - **Any refusal refuses the set.** *Inferred* (the spec named only
   `cross-home` and tap failures): the same roll-back follows any refusal of
   one of the set's guarded writes on this peer. That covers a `validate`
@@ -1887,9 +2026,12 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 
 ### Receiving a set (`handleTx` → `applySet` → `applyTx`)
 
-Only a set of stamped, retained-channel, unaddressed ops is taken as a `tx`;
-anything else in one is handled op by op. A stamped op that arrives alone
-takes the same path as a set of one (`handleOp` → `applySet`). Then:
+The writes to documents in a `tx`, on whatever channel, are taken as a set. Its
+layers are applied after it, on the documents as it leaves them. If anything
+else is in it, all of it is handled op by op. A write to a document that arrives
+alone takes the same path as a set of one (`handleOp` → `applySet`), except a
+value for a held document on a lossy channel, which is just applied and passed
+on (`handleFrame`). Then:
 
 1. *Who decides.* This is worked out before anything is applied, because a
    remove's place in the index is gone afterwards. Creates are placed in the
@@ -1947,8 +2089,7 @@ afterCommit }`. `parent` is where the write leaves the document.
     replica (undefined for a document the set removes). `descendants` reads
     the containment index, which includes the set's creates (placed
     provisionally) and leaves out its removes.
-  - `get` returns the committed document, not the one with previews composed
-    over it (*inferred*).
+  - `get` returns the document without its layers (*inferred*).
   - `MeshPeer.store()` gives code outside `validate` the same view of the
     replica.
 
@@ -2066,8 +2207,8 @@ every peer, and undo restores it from the home. This supersedes the decision of
   memory, and brings them back as it had them, documents the remover never saw
   included. The remover shows its own copy until the answer. Documents that
   exist again by then stay as they are; the ack lists what really came back
-  (`back`), and the remover hides the rest again. Documents on unacked channels
-  (`runtime`) stay gone until their writer sets them again. Refused
+  (`back`), and the remover hides the rest again. Documents that weren't saved
+  (`runtime`) and layers stay gone until their writer sets them again. Refused
   `not-restorable` when the home no longer has the subtree, `exists` when the
   root is back, or for its place (e.g. `parent-removed`). A restore needs
   `create`.
@@ -2148,7 +2289,7 @@ does, so a server's other tabs see the write at once and see it go again:
   writes newer than a removal are parked in the replica (`Replica.remove`) and
   count if the document is created again; `tellParked` then sends the whole
   document to everyone who holds it, as nobody else has those writes.
-- **Writes without an ack** (channels such as `runtime`) have no verdict, so
+- **Writes without an ack** (to documents that aren't saved) have no verdict, so
   their writer can't tell that one was dropped. `answerUnacked` sends the
   `refused` drop for a create or move of a document the home doesn't have. It
   sends the whole document back only where the writer may have let go of it: it
@@ -2177,12 +2318,15 @@ TREE_FUZZ_FROM=<seed> TREE_FUZZ_SEEDS=1 TREE_FUZZ_TRACE=1 pnpm exec vitest run t
 have tabs. A test is a script of steps (plain data). `passedOn.test.ts` holds
 the named ones, and `twoServersFuzz.test.ts` makes random ones, in every third
 seed with a tab that subscribes to a part of A's home, in every fourth with
-parts that B and its tabs can't see. A failure prints its
+parts that B and its tabs can't see. Each seed runs twice: without layers, and
+with documents that have layers and any base channel. `TWO_FUZZ_LAYERS=1` runs
+only the layered ones, `0` none of them, unset both. A failure prints its
 script: cut it down and add it to `passedOn.test.ts`.
 
 ```
 TWO_FUZZ_SEEDS=500 TWO_FUZZ_STEPS=15 pnpm exec vitest run twoServersFuzz
 TWO_FUZZ_SEEDS=150 TWO_FUZZ_DROPS=ab pnpm exec vitest run twoServersFuzz   # the servers' link drops
+TWO_FUZZ_SEEDS=500 TWO_FUZZ_LAYERS=1 pnpm exec vitest run twoServersFuzz   # only with layers
 ```
 
 Not covered: a third server, direct links between tabs, subscriptions to some
@@ -2206,6 +2350,9 @@ scripts:
 s2 below n0; n3 below n1 (B). A#a removes n1, B#u moves s2 below n3, A moves s2 to R: B#u lacks s2.
 B#t in one batch: n23 below n14, s24 after n14; A removes n14; B#t creates s24 again: B and its tabs lack s24.
 ```
+
+With layers, about 1 run in 125 at 15 to 60 steps ends with one peer missing or
+keeping one layer value or non-saved document until the next write or snapshot.
 
 **Known gap** (seed 94016 with 15 steps and `TWO_FUZZ_DROPS=ab`; 1 of 480 seeds
 run with link drops): B's tab creates a document without an ack below a node
@@ -2244,9 +2391,17 @@ const [pos, setPos] = useMeshValue(nodes, id, 'transform.position');
 
 ### Stream collection
 
-A collection with only an ephemeral channel keeps nothing: `channels:
-['preview']`; write `set(key, '', frame, { channel: 'preview' })` and observe
-the changes.
+A type with only the preview channel (`channels: ['preview']`) is never saved.
+Create the document once, under the node it is about and with an id of its own,
+then write each frame whole:
+
+```ts
+frames.create({ id: 'pose:n1', … }, { parent: { rtype: 'node', id: 'n1' } });
+frames.set('pose:n1', '', frame);   // replaces the last one; may get lost
+```
+
+The latest frame is held, so a late subscriber gets it with its snapshot. It
+goes when its writer's link drops, or 60 s after it was last renewed.
 
 ## Registering a type
 
@@ -2275,7 +2430,7 @@ attach metadata (`Symbol.metadata`, shimmed by `model.ts` where the runtime lack
 it); `modelOf(cls)` compiles a class to the `ModelDecl` the mesh works with. Tests:
 `model.test.ts`, `models.test.ts`.
 
-- `@model(rtype, { lazy?, channels?, parents?, ordered?, abstract? })` on the class; `@field(kind)` on each
+- `@model(rtype, { lazy?, channels?, unit?, parents?, ordered?, abstract? })` on the class; `@field(kind)` on each
   stored field, with a storage hint (`'string' | 'number' | 'boolean' |
   'uuid' | 'json' | 'timestamp'`) kept in `ModelDecl.fields` for storage
   adapters; `@clockField()` for `clockFields`.
@@ -2335,8 +2490,8 @@ Tests: `inheritance.test.ts`.
 - **A list of things is a keyed map, never an array.** An array field is ONE
   path, so two peers editing different elements write the same path and LWW
   throws one edit away whole. Key by id and each element is its own path
-  (`lanes.<laneId>.keyframes.<kfId>`). A deleted element is present as `null`
-  (`set` writes a key, it cannot remove one), and a map has no order, so order
+  (`lanes.<laneId>.keyframes.<kfId>`). An element is deleted
+  with `removeKey(id, path('lanes', laneId))`, and a map has no order, so order
   must come from the data or a field.
 - **Ids are globally unique across rtypes** (`id-in-use`). A companion document
   needs an id of its own; don't reuse its parent's.
@@ -2347,30 +2502,26 @@ Tests: `inheritance.test.ts`.
 ## Runtime state: the `runtime` channel
 
 State that is not a document edit and never touches storage (graph-driven
-overrides, published data fields, server status):
+overrides, published data fields, server status) goes on `runtime`: sent
+reliably, held by everyone who may read it, so a client that connects an hour
+later sees the current value. Nobody acks it and it is not undoable, which
+keeps frequent writes off the authoring peer's undo stack. It goes when its
+writer's link drops and comes back with it (see [What ends with its
+writer](#what-ends-with-its-writer)). For state that is to stay, declare a channel
+with `endsWithWriter: false`.
 
-```
-runtime : reliable, stamped, retained, NO ack
-```
-
-Both halves are load-bearing:
-
-- **retained** — a client that connects an hour later must see the current
-  value, so the subscription snapshot carries it. The `control` channel is
-  `retained: false` and would drop that guarantee silently.
-- **no `ack`** — only `ack: 'authority'` writes are logged for undo, so an
-  unacked channel keeps frequent runtime writes off the authoring peer's undo
-  stack. That is a deliberate use of the ack flag, not a default.
-
-Parent runtime documents to the entity they describe (where there is one) so
-subtree grants route them cross-type, and key them one document per value (one
-per overridden path, one per published field), so two writers of different
-values cannot clobber each other. A clear is a `remove`. Runtime state about
-another home's documents goes in the writer's own tree (see [Runtime patches in
-the writer's tree](#runtime-patches-in-the-writers-tree)).
+- **An override of a document's field is a layer** on that document. Two writers
+  of different fields don't clobber each other, and `removeKey` with the channel
+  clears it.
+- **State with no document to lie on is a document of its own**, created on
+  `runtime`. Put it below the entity it describes (where there is one), so
+  subtree grants route it. A clear is a `remove`.
+- State about another home's documents that only the writer's side shows goes in
+  the writer's own tree (see [Runtime patches in the writer's
+  tree](#runtime-patches-in-the-writers-tree)).
 
 **One-shot commands are the counter-example.** They are events, so they stay on
-the unretained `control` channel. Retaining them would replay every past
+`control`, which keeps nothing. Keeping them would replay every past
 command to each new client — the opposite of what a late joiner wants.
 
 ## Write outcomes are visible
@@ -2381,8 +2532,9 @@ restore the pre-write state. So a rejected edit reads as a field reverting on
 its own, which is indistinguishable from a bug. Route every write's outcome
 (`handle.ack`) to one feedback place, and surface refusals only: an accepted
 write says nothing (a toast per keystroke-commit would be worse than silence),
-and a **preview-channel write is unguarded by construction** — its outcome is
-never `rejected`, so a gesture never raises one.
+and a **write to a layer is not decided by the home** — its outcome is
+`unguarded`, or `rejected` at once where the writer has no right to it
+(`denied`) or the document is gone (`not-found`).
 
 ## Lazy loading
 
@@ -2467,12 +2619,13 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 - `packages/mesh/src/peer.ts` — `MeshPeer`, `MeshPeerConfig`, `MeshStatus`.
 - `packages/mesh/src/collection.ts` — `Collection`, `ModelDecl`,
   `ValidateContext`, `StoreView`, write/request API.
-- `packages/mesh/src/replica.ts` — LWW storage, overlays, snapshots, `forget`.
+- `packages/mesh/src/replica.ts` — LWW storage, layers, `forget`.
 - `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
   `applyChains`.
 - `packages/mesh/src/home.ts`, `share.ts` — the built-in `home` and `share`
   document types.
-- `packages/mesh/src/channels.ts` — the four built-in channels.
+- `packages/mesh/src/channels.ts` — `defineChannel`, the built-in channels,
+  `LayerOrder`.
 - `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`, frames.
 - `packages/mesh/src/sync.ts`, `containment.ts` (`Place`, `TreeApi`),
   `fracIndex.ts` — core model.

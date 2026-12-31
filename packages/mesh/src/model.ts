@@ -28,7 +28,12 @@
  */
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
-import type { ChannelProps } from './channels.js';
+import {
+  channelName,
+  DEFAULT_CHANNELS,
+  type ChannelProps,
+  type ChannelRef,
+} from './channels.js';
 import { HOME_RTYPE } from './home.js';
 import type {
   LoadRequest,
@@ -45,9 +50,6 @@ import type {
 const SymbolWithMetadata = Symbol as { metadata?: symbol };
 SymbolWithMetadata.metadata ??= Symbol.for('Symbol.metadata');
 const METADATA: symbol = SymbolWithMetadata.metadata;
-
-/** The channels of a type that names none. */
-export const DEFAULT_CHANNELS: readonly string[] = ['committed', 'preview'];
 
 type Metadata = Record<PropertyKey, unknown>;
 
@@ -83,8 +85,14 @@ export interface FieldDecl {
 export interface ModelOptions {
   /** A load boundary (see dev-notes/plans/lazy-types.md). */
   lazy?: boolean;
-  /** Allowed channels (`ModelDecl.channels`). */
-  channels?: string[];
+  /** The channels documents of this type can have values on, bottom to top
+   *  (`ModelDecl.channels`). A model that extends another and lists its own
+   *  names all of the other's, in the same order, with more wherever it
+   *  likes. */
+  channels?: ChannelRef[];
+  /** `'document'`: a preview of the whole document replaces it as one value,
+   *  rather than field by field (`ModelDecl.unit`). */
+  unit?: 'field' | 'document';
   /** The types a document of this one may sit under (`ModelDecl.parents`);
    *  default: a home only. */
   parents?: string[];
@@ -205,6 +213,15 @@ export function model(rtype: string, options: ModelOptions = {}) {
       throw new Error(
         `${ctx.name ?? 'class'}: '${rtype}' is the type of the model it extends; leave out @model to add to that type on one peer, or name a new type`
       );
+    const theirs = (meta.options.channels ?? DEFAULT_CHANNELS).map(channelName);
+    if (meta.base !== undefined && options.channels) {
+      const mine = options.channels.map(channelName);
+      const kept = mine.filter((c) => theirs.includes(c));
+      if (kept.join('\0') !== theirs.join('\0'))
+        throw new Error(
+          `${ctx.name ?? 'class'}: the channels of '${meta.base}', which it extends, are ${theirs.join(', ')}: list them all, in that order (got ${mine.join(', ')})`
+        );
+    }
     meta.rtype = rtype;
     meta.named = true;
     meta.options = { ...meta.options, ...options };
@@ -273,6 +290,7 @@ export function modelOf<T extends object>(
   const clock = fields.filter((f) => f.clock).map((f) => f.name);
   if (clock.length) decl.clockFields = clock;
   if (meta.options.channels) decl.channels = [...meta.options.channels];
+  if (meta.options.unit) decl.unit = meta.options.unit;
   if (meta.options.lazy) decl.lazy = true;
   if (meta.options.parents) decl.parents = [...meta.options.parents];
   if (meta.options.ordered !== undefined) decl.ordered = meta.options.ordered;
@@ -369,10 +387,11 @@ export function compileModels(
  *  declarations that are data (types, what they extend, their fields,
  *  allowed parents, channels and options; the channels' settings), and the
  *  app's own version for what a hash can't see (what a value means, what a
- *  check does). The order things are declared in doesn't count. */
+ *  check does). The order things are declared in doesn't count, except that of
+ *  a type's channels: they are its layers. */
 export function declarationHash(
   models: ReadonlyMap<string, ModelDecl<any>>,
-  channels: Iterable<readonly [string, ChannelProps]>,
+  channels: Iterable<readonly [string, Readonly<ChannelProps>]>,
   version: string
 ): string {
   const byName = <T extends readonly [string, ...unknown[]]>(l: T[]): T[] =>
@@ -384,7 +403,8 @@ export function declarationHash(
         d.base ?? null,
         !!d.abstract,
         [...new Set(d.parents ?? [HOME_RTYPE])].sort(),
-        [...new Set(d.channels ?? DEFAULT_CHANNELS)].sort(),
+        [...new Set((d.channels ?? DEFAULT_CHANNELS).map(channelName))],
+        d.unit ?? 'field',
         d.ordered ?? true,
         !!d.lazy,
         byName(
@@ -394,7 +414,7 @@ export function declarationHash(
   );
   const chans = [...channels].map(
     ([name, c]) =>
-      [name, c.transport, c.stamped, c.retained, c.ack ?? null] as const
+      [name, ...Object.entries(c).sort(([a], [b]) => (a < b ? -1 : 1))] as const
   );
   return bytesToHex(
     sha256(

@@ -81,7 +81,7 @@ export function meshSelector<T extends object, R>(
   return new MeshSelector(col, sel, compute, opts);
 }
 
-/** One document, overlay-aware (previews show). */
+/** One document with its layers (previews show). */
 export function meshDoc<T extends object>(
   col: Collection<T>,
   id: string
@@ -111,7 +111,7 @@ export function meshAll<T extends object>(col: Collection<T>): Reactive<T[]> {
 }
 
 export interface MeshValue<V> {
-  /** The value at `path` (overlay-aware). Assigning writes it with the
+  /** The value shown at `path`. Assigning writes it with the
    *  binding's default options, so `bind:value={v.current}` works — but note
    *  that commits on every input; use `meshField` for typed controls. */
   current: V | undefined;

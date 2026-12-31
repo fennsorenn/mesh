@@ -15,14 +15,24 @@
  */
 import type { HLC, NodeRef } from './sync.js';
 import type { HlcClock } from './clock.js';
-import type { ChannelRegistry } from './channels.js';
-import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
-import type { DocOp } from './wire.js';
 import {
+  channelName,
   DEFAULT_CHANNELS,
-  modelTypeOf,
-  type FieldDecl,
-} from './model.js';
+  LayerOrder,
+  type ChannelDef,
+  type ChannelRegistry,
+  type ChannelRef,
+} from './channels.js';
+import { getPath, REMOVE, setPath, toWrites, type Remove } from './paths.js';
+import {
+  Replica,
+  type AppliedChange,
+  type ApplyMeta,
+  type LayerEntry,
+  type LayerWrite,
+} from './replica.js';
+import type { DocOp } from './wire.js';
+import { modelTypeOf, type FieldDecl } from './model.js';
 import type { Place, TreeApi } from './containment.js';
 
 export type WriteOutcome =
@@ -45,17 +55,19 @@ export type RequestOutcome =
   | { status: 'error'; reason: string };
 
 export interface WriteOpts {
-  channel?: string;
+  /** The channel to write on (channels.ts). Default: the one the document is
+   *  based on; for a new document, the lowest its type lists. */
+  channel?: string | ChannelDef;
   /** Set `false` to keep a committed write OFF the authoring peer's undo stack.
    *
-   *  Undo logs every committed retained-channel write by default, which is right
+   *  Undo logs every write to a saved document by default, which is right
    *  for document edits and wrong for actions that merely change what the user
    *  is looking at. Transport controls are the motivating case: pressing Play
    *  would otherwise make the next Ctrl+Z un-pause instead of undoing the last
    *  edit. Such a write still replicates, persists and acks exactly as normal —
    *  the only thing it skips is the undo entry. */
   undo?: boolean;
-  /** Deliver to this one participant only (unstamped channels: commands are
+  /** Deliver to this one participant only (on `control`: commands are
    *  addressed, state is shared). Routed toward it and applied only there. */
   to?: string;
 }
@@ -132,7 +144,7 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
   parents?: readonly string[];
   /** Keep a sibling order (default true): every document gets an order key
    *  among all children of its parent, whatever their type. Always off for a
-   *  type with no retained channel (commands, stream frames). */
+   *  type that only carries commands. */
   ordered?: boolean;
   /** Checks — and may correct — the document a committed write would leave
    *  behind. It always receives the whole composed document, whatever shape
@@ -140,11 +152,15 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
    *  local writes, incoming ops and snapshots alike. Throw to reject. Returning
    *  a different document is a correction; on the peer that decides the write
    *  it is issued to the author and every subscriber as the canonical value.
-   *  Previews are not checked. */
+   *  Layers are not checked, nor is a document on a lossy channel. */
   validate?: (doc: unknown, ctx: ValidateContext<T>) => T;
-  /** Allowed channels (default ['committed', 'preview']). At most one may be
-   *  retained; a collection with none is a pure stream. */
-  channels?: string[];
+  /** The channels its documents can have values on (channels.ts), bottom to
+   *  top (default ['committed', 'preview']). At most one is persisted, and it
+   *  is the lowest. */
+  channels?: ChannelRef[];
+  /** `'document'`: a layer holds a whole document as one value, not field by
+   *  field: for frames of a stream, where the last one counts whole. */
+  unit?: 'field' | 'document';
   /** Top-level fields holding a wall-clock timestamp (ms) on the WRITER's
    *  clock. Each peer translates them onto its own clock as an op arrives
    *  (using the measured offset to the peer that sent it), so every peer reads
@@ -201,11 +217,12 @@ export interface LoadRequest {
 
 export type CollectionConfig<T extends object> = ModelDecl<T>;
 
-/** Part of a document, at any depth ({@link Collection.update}). */
+/** Part of a document, at any depth ({@link Collection.update}); REMOVE in
+ *  place of a value removes the key. */
 export type DocPatch<T> = T extends readonly unknown[]
   ? T
   : T extends object
-    ? { [K in keyof T]?: DocPatch<T[K]> }
+    ? { [K in keyof T]?: DocPatch<T[K]> | Remove }
     : T;
 
 export type Selector = string | { subtree: string } | '**';
@@ -252,6 +269,8 @@ export interface RemovedDoc {
 export interface PeerCore {
   readonly id: string;
   readonly clock: HlcClock;
+  /** This peer's wall clock. */
+  now(): number;
   readonly channels: ChannelRegistry;
   localWrite<T extends object>(col: Collection<T>, w: LocalWrite): WriteHandle;
   request<T extends object>(
@@ -266,6 +285,7 @@ export interface PeerCore {
    *  there is a link toward it)? */
   reachable(decider: string): boolean;
   readonly tree: TreeApi;
+  cancelPreview(col: Collection<any>, id: string, path: string): void;
   /** Is this peer the home of document (rtype, id) — its tree ends at this
    *  peer's home, or at no home this peer can find? */
   isOwnHome(rtype: string, id: string): boolean;
@@ -319,10 +339,9 @@ interface Observer<T> {
 export class Collection<T extends object> {
   /** @internal The documents of this type itself. */
   readonly replica: Replica<T>;
-  /** @internal */
-  readonly retainedChannel: string | undefined;
-  /** @internal */
-  readonly allowedChannels: readonly string[];
+  /** @internal The channels its documents can have values on. */
+  readonly order: LayerOrder;
+  private readonly allowedChannels: readonly string[];
   private readonly observers: Observer<T>[] = [];
   private readonly taps: ((change: AppliedChange<T>) => void)[] = [];
   /** Instance per composed document. The replica keeps a composed document
@@ -340,10 +359,36 @@ export class Collection<T extends object> {
     readonly rtype: string,
     readonly cfg: CollectionConfig<T>
   ) {
-    this.replica = new Replica<T>(rtype);
-    this.allowedChannels = cfg.channels ?? DEFAULT_CHANNELS;
-    this.retainedChannel = peer.channels.retainedOf(this.allowedChannels);
+    const channels = cfg.channels ?? DEFAULT_CHANNELS;
+    this.allowedChannels = channels.map(channelName);
+    this.order = new LayerOrder(rtype, channels, peer.channels);
+    this.replica = new Replica<T>(
+      rtype,
+      this.order,
+      () => peer.now(),
+      peer.id
+    );
     this.asInstances = !!cfg.instances && !!cfg.ctor;
+  }
+
+  /** @internal Does it hold documents (or only carry commands)? */
+  get stores(): boolean {
+    return this.order.main !== undefined;
+  }
+
+  /** The channel document `id` is based on: the one it was created on, or
+   *  saved to since. For one that isn't held, the one a new document gets. */
+  baseOf(id: string): string {
+    const m = this.holder(id) ?? this;
+    const ch = m.replica.baseOf(id) ?? m.order.main;
+    if (ch === undefined)
+      throw new Error(`${this.rtype}: carries commands, holds no documents`);
+    return ch;
+  }
+
+  /** @internal Is `id` held, and saved: based on a persisted channel? */
+  isSaved(id: string): boolean {
+    return this.replica.isPersisted(id);
   }
 
   /** @internal This one's model extends `base`'s. */
@@ -412,6 +457,47 @@ export class Collection<T extends object> {
     const doc = m.replica.get(id);
     this.peer.lazyRead?.(m.rtype, id, doc !== undefined);
     return m.out(doc);
+  }
+
+  /** What each channel has for `path` ('' = the document), topmost first.
+   *  `v.n` says who wrote it. */
+  layers<V = unknown>(id: string, path = ''): LayerEntry<V>[] {
+    return (this.holder(id)?.replica.stack(id, path) ?? []) as LayerEntry<V>[];
+  }
+
+  /** The value readers see at `path`: that of the topmost layer that has one,
+   *  field by field. */
+  effective<V = unknown>(id: string, path: string): V | undefined {
+    return getPath(this.get(id), path) as V | undefined;
+  }
+
+  /** The saved value at `path`, whatever is shown over it; undefined for a
+   *  document that isn't saved. */
+  saved<V = unknown>(id: string, path = ''): V | undefined {
+    const m = this.holder(id);
+    return m?.replica.isPersisted(id)
+      ? (getPath(m.replica.raw(id), path) as V | undefined)
+      : undefined;
+  }
+
+  /** Does a layer above the document itself have a value at `path`? */
+  isLive(id: string, path = ''): boolean {
+    const m = this.holder(id);
+    const base = m?.replica.baseOf(id);
+    return (
+      base !== undefined &&
+      m!.replica.stack(id, path).some((e) => m!.order.above(e.channel, base))
+    );
+  }
+
+  /** The value at `path` as `resolver` makes it out of the layers (topmost
+   *  first), for a field where the topmost value isn't what counts. */
+  resolve<R, V = unknown>(
+    id: string,
+    path: string,
+    resolver: (layers: LayerEntry<V>[]) => R
+  ): R {
+    return resolver(this.layers<V>(id, path));
   }
 
   /** Load the document if needed, then read it. */
@@ -493,7 +579,11 @@ export class Collection<T extends object> {
    *  the given position (default: last). Creating an id that exists replaces
    *  the document, and moves it only if `opts` says where to. It is of this
    *  collection's own type; an instance of a model that extends it is of
-   *  that one's. */
+   *  that one's.
+   *
+   *  The channel it is created on is its base (channels.ts). Created on a
+   *  higher channel than an existing document's base, it is a layer of that;
+   *  on a lower one it becomes the new base: how a document is saved. */
   create(doc: T, opts?: WriteOpts & PlaceOpts): WriteHandle {
     const m = this.memberFor(doc);
     return this.peer.localWrite(m, {
@@ -507,33 +597,79 @@ export class Collection<T extends object> {
     });
   }
 
-  /** Merge-patch: leaves of `partial` are applied under one stamp. */
-  update(id: string, partial: DocPatch<T>, opts?: WriteOpts): WriteHandle {
-    return this.on(id, (m) =>
-      this.peer.localWrite(m, {
-        op: 'patch',
+  /** Save a document that isn't: the lowest channel of its type, the
+   *  persisted one, becomes its base, with the values the current base has.
+   *  What lies above stays. Needs the right to create it. Undone, the
+   *  document goes. */
+  save(id: string, opts?: { undo?: boolean }): WriteHandle {
+    return this.on(id, (m) => {
+      const doc = m.replica.raw(id);
+      if (doc === undefined)
+        return refused(`not-found: ${m.rtype} '${id}'`);
+      return this.peer.localWrite(m, {
+        op: 'upsert',
         id,
-        data: m.plain(partial),
-        channel: m.writeChannel(opts),
+        data: doc,
+        channel: m.requireMain('save'),
         undo: opts?.undo,
-        to: opts?.to,
-      })
-    );
+      });
+    });
   }
 
-  /** Dotted-path write. `path === ''` replaces the whole doc. */
-  set(id: string, path: string, value: unknown, opts?: WriteOpts): WriteHandle {
-    return this.on(id, (m) =>
-      this.peer.localWrite(m, {
-        op: path === '' ? 'upsert' : 'patch',
+  /** Merge-patch: leaves of `partial` are applied under one stamp. REMOVE in
+   *  place of a value removes the key; `undefined` throws. */
+  update(id: string, partial: DocPatch<T>, opts?: WriteOpts): WriteHandle {
+    return this.on(id, (m) => {
+      const data = m.plain(partial);
+      const channel = m.writeChannel(opts, id);
+      const writes = m.order.has(channel) ? toWrites('', data) : [];
+      const gone = writes.some((w) => w.gone);
+      return this.peer.localWrite(m, {
+        op: gone ? 'fields' : 'patch',
         id,
-        path: path === '' ? undefined : path,
-        data: path === '' ? m.plain(value) : value,
-        channel: m.writeChannel(opts),
+        data: gone ? writes : data,
+        channel,
         undo: opts?.undo,
         to: opts?.to,
-      })
-    );
+      });
+    });
+  }
+
+  /** Dotted-path write (`path(...keys)` for keys with dots in them).
+   *  `path === ''` replaces the whole doc. REMOVE as the value removes the
+   *  key; `undefined` throws. */
+  set(id: string, path: string, value: unknown, opts?: WriteOpts): WriteHandle {
+    return this.on(id, (m) => {
+      const whole = path === '';
+      const channel = m.writeChannel(opts, whole ? undefined : id);
+      const [write] =
+        whole || !m.order.has(channel) ? [] : toWrites(path, value);
+      return this.peer.localWrite(m, {
+        op: whole ? 'upsert' : write?.gone ? 'fields' : 'patch',
+        id,
+        path: whole || write?.gone ? undefined : path,
+        data: whole ? m.plain(value) : write?.gone ? [write] : value,
+        channel,
+        undo: opts?.undo,
+        to: opts?.to,
+      });
+    });
+  }
+
+  /** Remove the key at `path`. On a channel above the document's base: take
+   *  the value there away, so what lies below shows again. */
+  removeKey(id: string, path: string, opts?: WriteOpts): WriteHandle {
+    if (path === '')
+      throw new Error(`${this.rtype}: removeKey needs a path; remove(id) removes the document`);
+    return this.set(id, path, REMOVE, opts);
+  }
+
+  /** End the previews this peer shows on `id` (at and below `path`, if given)
+   *  without a commit: what lies below shows again, on every peer. A document
+   *  this peer created as a preview goes, unless a path is given. */
+  cancelPreview(id: string, path = ''): void {
+    const m = this.holder(id);
+    if (m) this.peer.cancelPreview(m, id, path);
   }
 
   /** Put `id` somewhere else, with everything below it: under `to.parent`,
@@ -553,13 +689,13 @@ export class Collection<T extends object> {
           before: to.before,
           after: to.after,
         },
-        channel: m.requireRetained('move'),
+        channel: m.baseOf(id),
         undo: opts?.undo,
       })
     );
   }
 
-  /** Send `data` to one participant on an unstamped channel (default
+  /** Send `data` to one participant on a command channel (default
    *  `control`) and await its answer. The receiver sees the op with
    *  `change.request` set and answers with {@link reply}. */
   request(
@@ -568,7 +704,7 @@ export class Collection<T extends object> {
     opts: { to: string; channel?: string; timeoutMs?: number; parent?: NodeRef }
   ): Promise<RequestOutcome> {
     const channel = opts.channel ?? 'control';
-    this.requireUnstamped(channel, 'request');
+    this.requireMessage(channel, 'request');
     return this.peer.request(
       this,
       { op: 'upsert', id, data, channel, to: opts.to, at: placeOpts(opts) },
@@ -601,7 +737,7 @@ export class Collection<T extends object> {
       this.peer.localWrite(m, {
         op: 'remove',
         id,
-        channel: m.writeChannel(opts),
+        channel: m.removeChannel(opts, id),
         undo: opts?.undo,
         to: opts?.to,
       })
@@ -624,7 +760,7 @@ export class Collection<T extends object> {
       op: 'upsert',
       id,
       data: m.plain(doc),
-      channel: m.requireRetained('put'),
+      channel: m.requireMain('put'),
       hydrateV: opts.v,
       place: opts.place,
     });
@@ -638,7 +774,7 @@ export class Collection<T extends object> {
     this.peer.localWrite(this, {
       op: 'remove',
       id,
-      channel: this.requireRetained('putTombstone'),
+      channel: this.requireMain('putTombstone'),
       hydrateV: v,
     });
     if (ancestors?.length) this.peer.noteRemoved(id, [id, ...ancestors]);
@@ -663,8 +799,9 @@ export class Collection<T extends object> {
     };
   }
 
-  /** Retained-channel applies that represent NEW committed state — the
-   *  persistence tap. Skips hydration puts (data came FROM the store) and
+  /** Changes to saved documents (based on a persisted channel) that
+   *  represent NEW committed state — the persistence tap. Layers and documents
+   *  that aren't saved never get here; saving one is an `upsert`. Skips hydration puts (data came FROM the store) and
    *  local reverts. Runs for local AND remote origins: on the peer that
    *  decides a write, a local (e.g. REST-initiated) write persists exactly
    *  like a remote one. There, a throw refuses the whole set the write
@@ -711,18 +848,22 @@ export class Collection<T extends object> {
     place?: Place
   ): AppliedChange<T> | null {
     if (v === undefined) {
-      // An unstored document (a command, a stream frame) is placed by the
-      // parent its op names, so subtree subscriptions and grants match it. A
-      // preview over a stored document keeps the stored document's place. In
-      // a collection with no retained channel the peer takes the entry out
-      // again once the op has been routed.
+      // A command: delivered to observers, never kept. Its document is placed
+      // by the parent the op names, so subtree subscriptions and grants match
+      // it; the peer takes the entry out again once the op has been routed.
       if (place && !this.replica.has(id))
         this.peer.placeUnstored(this.rtype, id, place);
-      const change = this.replica.ephemeral(id, path ?? '', data, meta);
-      // A collection with no retained channel carries commands or stream
-      // frames: delivered to observers, never kept. An overlay only means
-      // something over a retained document it previews.
-      if (!this.retainedChannel) this.replica.dropOverlays(id);
+      const { by: _by, via: _via, ...about } = meta;
+      const change: AppliedChange<T> = {
+        op: 'message',
+        rtype: this.rtype,
+        id,
+        path: path ?? '',
+        doc: (path
+          ? setPath(this.replica.raw(id) ?? {}, path, data)
+          : data) as T,
+        ...about,
+      };
       this.notify(change);
       return change;
     }
@@ -776,6 +917,23 @@ export class Collection<T extends object> {
     return change;
   }
 
+  /** @internal Write (or clear) values on a channel the document isn't based
+   *  on; notifies observers. Null when nothing won, or it isn't held. */
+  applyLayer(
+    id: string,
+    channel: string,
+    writes: readonly LayerWrite[],
+    v: HLC,
+    meta: Omit<ApplyMeta, 'channel'>
+  ): AppliedChange<T> | null {
+    const change = this.replica.layer(id, channel, writes, v, {
+      ...meta,
+      channel,
+    });
+    if (change) this.peer.notifyLater(() => this.notify(change));
+    return change;
+  }
+
   /** @internal Forget `id` locally, without a tombstone (see
    *  `Replica.forget`): the document (if held) and its tombstone go.
    *  Observers see a `remove` with `dropped: true`; the persistence taps see
@@ -822,13 +980,14 @@ export class Collection<T extends object> {
    *  peer turns it into a nack + rollback for guarded writes). */
   runTaps(change: AppliedChange<T>): void {
     if (
-      change.channel !== this.retainedChannel ||
-      change.op === 'ephemeral' ||
+      !this.order.persisted(change.channel) ||
+      change.op === 'layer' ||
+      change.op === 'message' ||
       change.hydrate ||
       change.restored
     )
       return;
-    // What is stored: never a preview shown over it.
+    // What is stored: never a layer shown over it.
     if (change.doc !== undefined)
       change = { ...change, doc: this.replica.raw(change.id) };
     for (const col of [this, ...this.bases])
@@ -948,33 +1107,55 @@ export class Collection<T extends object> {
     return id;
   }
 
-  private writeChannel(opts?: WriteOpts): string {
-    const ch = opts?.channel ?? this.retainedChannel;
+  /** The channel a write goes on; `id`: of a field write, which by default
+   *  goes where the document is. */
+  private writeChannel(opts?: WriteOpts, id?: string): string {
+    const ch =
+      opts?.channel !== undefined
+        ? channelName(opts.channel)
+        : id !== undefined && this.stores
+          ? this.baseOf(id)
+          : this.order.main;
     if (!ch)
       throw new Error(
-        `${this.rtype}: no retained channel — pass an explicit { channel }`
+        `${this.rtype}: carries commands only — pass an explicit { channel }`
       );
     if (!this.allowedChannels.includes(ch))
       throw new Error(`${this.rtype}: channel '${ch}' not allowed`);
-    if (opts?.to !== undefined) this.requireUnstamped(ch, 'an addressed write');
+    if (opts?.to !== undefined) this.requireMessage(ch, 'an addressed write');
     return ch;
   }
 
+  /** A removal takes the document, on whatever channel it is based. */
+  private removeChannel(opts: WriteOpts | undefined, id: string): string {
+    const ch = this.writeChannel(opts, id);
+    if (!this.order.has(ch) || ch === this.baseOf(id)) return ch;
+    if (this.replica.has(id))
+      throw new Error(
+        `${this.rtype}: remove takes the whole document; to clear its '${ch}' layer use removeKey or cancelPreview`
+      );
+    return this.baseOf(id);
+  }
+
   /** Addressing belongs to commands: shared state is never per-recipient. */
-  private requireUnstamped(ch: string, what: string): void {
+  private requireMessage(ch: string, what: string): void {
     if (!this.allowedChannels.includes(ch))
       throw new Error(`${this.rtype}: channel '${ch}' not allowed`);
-    if (this.peer.channels.get(ch)?.stamped)
+    if (!this.peer.channels.get(ch)?.message)
       throw new Error(
-        `${this.rtype}: ${what} needs an unstamped channel; '${ch}' carries state`
+        `${this.rtype}: ${what} needs a command channel; '${ch}' carries state`
       );
   }
 
-  private requireRetained(what: string): string {
-    if (!this.retainedChannel)
-      throw new Error(`${this.rtype}: ${what} requires a retained channel`);
-    return this.retainedChannel;
+  private requireMain(what: string): string {
+    if (!this.order.main)
+      throw new Error(`${this.rtype}: ${what}: it holds no documents`);
+    return this.order.main;
   }
+}
+
+function refused(reason: string): WriteHandle {
+  return { ack: Promise.resolve({ status: 'rejected', reason }) };
 }
 
 /** The placement part of a write's options, if it has one. */

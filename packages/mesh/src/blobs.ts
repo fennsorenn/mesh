@@ -810,7 +810,7 @@ export class BlobService implements MeshBlobs {
         );
     } else if (msg.t === 'sub_ok') {
       for (const d of msg.docs) {
-        const refs = this.refsOf(d, d.doc);
+        const refs = this.refsOf(d, [d.doc, d.layers]);
         for (const hash of refs.keys())
           this.allow(peer, hash, { doc: { rtype: d.rtype, id: d.id } });
       }

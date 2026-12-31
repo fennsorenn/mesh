@@ -681,14 +681,17 @@ describe('mesh undo/redo — field by field', () => {
     // An older write of it that arrives late loses.
     for (const c of [t.sn, t.bn])
       expect(
-        c.replica.patch('n1', 'val', 2, stale, { origin: 'x', channel: 'x' })
+        c.replica.patch('n1', 'val', 2, stale, {
+          origin: 'x',
+          channel: 'committed',
+        })
       ).toBeNull();
     // A replace that is older than the removal doesn't bring it back.
     t.sn.replica.upsert(
       'n1',
       { id: 'n1', name: 'r', val: 3 },
       { ...stale, c: stale.c + 1 },
-      { origin: 'x', channel: 'x' }
+      { origin: 'x', channel: 'committed' }
     );
     expect(t.sn.get('n1')).not.toHaveProperty('val');
     t.a.redo();

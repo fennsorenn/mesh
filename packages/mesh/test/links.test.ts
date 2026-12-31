@@ -22,6 +22,7 @@ import {
   type MeshMessage,
   type OpEnvelope,
 } from '../src/wire.js';
+import type { Rights } from '../src/sync.js';
 import type { MeshTransport } from '../src/transport.js';
 import { home, homeParent, RUCD, placed, placedModels } from './grantShapes.js';
 import { colOf, hashOf } from './declare.js';
@@ -57,7 +58,7 @@ function recorded(
 const grant = (
   grantee: string,
   rtype: string,
-  rights: Record<string, boolean> = RUCD,
+  rights: Rights = RUCD,
   root = 'S1'
 ) => ({ grantee, root: home(root), types: [rtype], rights });
 const parent = homeParent('S1');
@@ -390,14 +391,12 @@ let q = 0;
 const patchX = (origin: string, x: number): OpEnvelope => ({
   t: 'op',
   rtype: 'doc',
-  op: 'patch',
+  op: 'layer',
   id: 'd1',
-  path: 'x',
-  data: x,
+  data: [{ path: 'x', value: x }],
   origin,
   ch: 'preview',
-  qe: 1,
-  q: ++q,
+  v: { t: Date.now(), c: ++q, n: origin },
 });
 
 describe('delegation chains', () => {
@@ -422,7 +421,7 @@ describe('delegation chains', () => {
 
   it("(a) a narrower grant for one tab holds at the other server's tab", async () => {
     const t = await shared();
-    const narrow = (grantee: string, rights: Record<string, boolean>) =>
+    const narrow = (grantee: string, rights: Rights) =>
       t.s2.grants.grant({
         grantee,
         root: home('S1'),

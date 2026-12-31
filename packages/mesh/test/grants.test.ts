@@ -8,7 +8,7 @@
  * admitted (the right on the whole document).
  */
 import { describe, expect, it } from 'vitest';
-import type { Grant, Subscription } from '../src/sync.js';
+import type { Grant, Rights, Subscription } from '../src/sync.js';
 import type { DeliveredGrant } from '../src/wire.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
@@ -220,7 +220,7 @@ function pair() {
   return { a, b, na, nb, flush };
 }
 
-const atRoot = (rights: Record<string, boolean>, types = ['node']) => ({
+const atRoot = (rights: Rights, types = ['node']) => ({
   grantee: 'B',
   root: { rtype: 'node', id: 'root' },
   types,

@@ -25,6 +25,7 @@
  * goes when the link to it drops (dev-notes/plans/mesh-home-tree.md, design
  * points 1 and 5).
  */
+import { defineChannel } from './channels.js';
 import type { ModelDecl } from './collection.js';
 
 /** The built-in document type every peer has one of: the root of its tree. */
@@ -41,10 +42,16 @@ export interface HomeDoc {
   [field: string]: unknown;
 }
 
-/** The built-in model; MeshPeer opens it itself. Runtime channel: retained
- *  and stamped, not acked, never persisted. */
+export const MESH_CHANNEL = defineChannel('mesh', {
+  type: 'runtime',
+  endsWithWriter: false,
+});
+
+/** The built-in model; MeshPeer opens it itself. On its own channel: kept,
+ *  not acked, never persisted, and it stays when the link to its writer drops
+ *  (what that means for a home, peer.ts says). */
 export const HOME_MODEL: ModelDecl<HomeDoc> = {
-  channels: ['runtime'],
+  channels: [MESH_CHANNEL],
   // A home is a tree root: the one type with no parent.
   parents: [],
   // Only a peer writes its own home.
