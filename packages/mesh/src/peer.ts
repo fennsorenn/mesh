@@ -523,6 +523,8 @@ interface OutSub {
   sub: SubScope;
   interest: Interest;
   status: 'pending' | 'waiting' | 'active';
+  /** Of a unit: news of it came that we couldn't take (see missedInUnit). */
+  missed?: boolean;
   /** Waiting: the source is loading it. */
   loading?: boolean;
   timer?: ReturnType<typeof setTimeout>;
@@ -643,7 +645,6 @@ export class MeshPeer implements PeerCore {
     outerParent: (id) =>
       this.shareByRoot?.get(id) ??
       this.unitsAbove?.get(id)?.id ??
-      this.leftAbove?.get(id)?.id ??
       (isClientParticipant(id) ? participantServer(id) : undefined),
   });
   private readonly grantStore: GrantStore;
@@ -878,9 +879,6 @@ export class MeshPeer implements PeerCore {
           this.interests.set(i.id, i);
           this.reconcileInterest(i);
           return i;
-        },
-        retry: (i) => {
-          if (!i.legs.size) this.reconcileInterest(i);
         },
         contains: (i, id) =>
           i.sub.root !== undefined &&
@@ -4642,33 +4640,7 @@ export class MeshPeer implements PeerCore {
     const share = this.shareByRoot.get(id);
     return share !== undefined
       ? { rtype: SHARE_RTYPE, id: share }
-      : (this.unitsAbove.get(id) ?? this.leftAbove.get(id));
-  }
-
-  /** Where documents sat that were forgotten from above some that stay (a unit
-   *  goes, one below it doesn't): kept while something is below them. */
-  private readonly leftAbove = new Map<string, NodeRef>();
-
-  /** `ids` are about to be forgotten: see `leftAbove`. */
-  private keepAbove(ids: readonly string[]): void {
-    for (const id of ids) {
-      const rtype = this.index.rtypeOf(id);
-      const up = this.index.parentRefOf(id);
-      if (rtype && up && this.lazyState.onDemand(rtype))
-        this.leftAbove.set(id, up);
-    }
-    const going = new Set(ids);
-    const needed = new Set<string>();
-    for (const id of this.leftAbove.keys())
-      if (this.index.childrenOf(id).some((c) => !going.has(c)))
-        for (
-          let cur: string | undefined = id;
-          cur !== undefined && !needed.has(cur);
-          cur = this.leftAbove.get(cur)?.id
-        )
-          needed.add(cur);
-    for (const id of [...this.leftAbove.keys()])
-      if (!needed.has(id)) this.leftAbove.delete(id);
+      : this.unitsAbove.get(id);
   }
 
   /** `SubOkMsg.above` for the unit under `root`. */
@@ -4832,10 +4804,41 @@ export class MeshPeer implements PeerCore {
     const type = up && this.index.rtypeOf(up.id);
     if (!type || this.collections.get(env.rtype)?.cfg.lazy) return;
     if (this.index.has(env.id) || this.tombChains.has(env.id)) return;
+    this.askAgain(from, type, up.id);
+  }
+
+  /** We couldn't take news from `from`. If it is of a unit that we just moved
+   *  below what we don't hold, we don't know whose it is until `from` says
+   *  where that is (tellAbove), or the move is undone: then ask for it again. */
+  private missedInUnit(from: string, env: OpEnvelope): void {
+    const id = this.index.has(env.id) ? env.id : env.at?.parent?.id;
+    const type = id === undefined ? undefined : this.index.rtypeOf(id);
+    if (id === undefined || !type || this.homeKey(type, id) !== undefined) return;
+    for (const { sub, above, legs } of this.interests.values()) {
+      const leg = legs.get(from);
+      if (!leg || !sub.bounded || !this.selects(sub, type, id)) continue;
+      if (above?.[0]?.id !== this.index.parentOf(sub.root!.id)) leg.missed = true;
+    }
+  }
+
+  /** Ask for the units again that we missed news of, once we know whose they
+   *  are. */
+  private askMissed(): void {
+    for (const leg of [...this.outSubs.values()]) {
+      const { root } = leg.sub;
+      if (!leg.missed || !root) continue;
+      if (this.homeKey(root.rtype, root.id) === undefined) continue;
+      this.dropLeg(leg, true);
+      this.reconcileInterest(leg.interest);
+    }
+  }
+
+  /** Have `from` send the units we hold `id` in once more. */
+  private askAgain(from: string, rtype: string, id: string): void {
     for (const interest of [...this.interests.values()]) {
       const leg = interest.legs.get(from);
       if (!interest.request.unit || leg?.status !== 'active') continue;
-      if (!this.selects(interest.sub, type, up.id)) continue;
+      if (!this.selects(interest.sub, rtype, id)) continue;
       this.dropLeg(leg, true);
       this.reconcileInterest(interest);
     }
@@ -4895,6 +4898,11 @@ export class MeshPeer implements PeerCore {
       for (const l of interest.legs.values()) l.sub = interest.sub;
     }
     this.mapAbove();
+    if (leg.missed && msg.same === leg.subId) {
+      this.askMissed();
+      if (!this.outSubs.has(leg.subId)) return false;
+    }
+    leg.missed = false;
     if (!interest.auto) return true;
     // It is the unit that is held from here on, wherever `ref` goes.
     interest.request = { unit: interest.sub.root! };
@@ -6608,6 +6616,7 @@ export class MeshPeer implements PeerCore {
         for (const id of provisional) this.indexRemove(id);
         return items.flatMap((it) => this.applyTx(senderId, [it.arrived]));
       }
+      for (const it of items) this.missedInUnit(senderId, it.env);
       for (const it of items) place(it);
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
       for (const { col, env } of items) this.layersAgain(col, env.id, senderId);
@@ -7201,7 +7210,13 @@ export class MeshPeer implements PeerCore {
     if (anew && change.op === 'upsert' && it.decider === 'self')
       this.placeAnew(col, env.id);
     if (it.decider === 'self') this.tellPlace(senderId, col, env);
-    if (env.op === 'move' && this.isStray(senderId, env))
+    // (Below a parent we aren't shown, we can't tell which unit it is in.)
+    const up = env.op === 'move' ? env.at?.parent?.rtype : undefined;
+    if (
+      up !== undefined &&
+      this.receivedGrants().some((g) => g.rights.read && g.types.includes(up)) &&
+      this.isStray(senderId, env)
+    )
       this.forgetLeft(env.id, wasUnder);
     this.answerUnacked(senderId, it);
   }
@@ -8172,7 +8187,6 @@ export class MeshPeer implements PeerCore {
     picked.sort((a, b) => b.depth - a.depth);
     // Told before they go: who was served each is read off the index.
     this.announceDrops(picked, opts.except);
-    this.keepAbove(picked.map((d) => d.id));
     for (const { col, id } of picked) {
       col.forgetLocal(id, {
         origin: opts.origin ?? this.id,
@@ -8455,6 +8469,7 @@ export class MeshPeer implements PeerCore {
   /** Forget what a source told us to while a write to it still waited.
    *  `taken`: the write its home just took. */
   private settleOwed(taken?: Waiting): void {
+    this.askMissed();
     if (!this.owedDrops.size) return;
     if (taken && taken.write.op !== 'remove') {
       const key = `${taken.col.rtype}\0${taken.id}`;

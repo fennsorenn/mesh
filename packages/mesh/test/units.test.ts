@@ -478,15 +478,85 @@ describe('changes while a unit is held', () => {
     expect(col(w.t, 'node').get('n1')?.x).toBe(7);
   });
 
-  it('what comes for a unit just let go doesn’t stay', async () => {
+  it('what moves below a parent the tab isn’t shown stays', async () => {
+    const parents = { node: ['scene', 'node', 'tag'] };
+    const w = net();
+    const own = declare({
+      ...decls,
+      node: { parents: parents.node },
+    } as never);
+    const s = w.peer('S', { models: own });
+    fill(s);
+    s.grants.grant(
+      atHome('S', 'S', TYPES.filter((t) => t !== 'tag'), RUCD, { id: 'tabs' })
+    );
+    const t = w.peer('S#t', { models: own });
+    w.join(s, t);
+    await w.flush();
+    col(t, 'node').get('n1');
+    await w.flush();
+    expect(held(t)).toBe('n1 n2 s1');
+    col(s, 'node').move('n2', { parent: { rtype: 'tag', id: 't1' } });
+    await w.flush();
+    expect(held(t)).toBe('n1 n2 s1');
+  });
+
+  it.todo(
+    'what is created or edited below a parent the tab isn’t shown arrives at once (now: with the next snapshot)'
+  );
+
+  it('what comes while a move of it is unanswered isn’t lost', async () => {
     const w = await world();
     col(w.t, 'node').get('n1');
     await w.flush();
-    [...w.t['interests'].values()][0].handle.unsubscribe();
-    col(w.s, 'node').create({ id: 'n8' }, at('scene', 's1'));
-    w.s.batch(() => ['n1', 'n2'].map((id) => col(w.s, 'node').set(id, 'x', 1)));
+    // p2 isn't held.
+    col(w.t, 'scene').move('s1', { parent: { rtype: 'project', id: 'p2' } });
+    col(w.s, 'node').set('n1', 'x', 3);
+    col(w.s, 'node').create({ id: 'n8' }, at('node', 'n1'));
     await w.flush();
-    expect(held(w.t)).toBe('');
+    expect(held(w.t)).toBe('n1 n2 n8 s1 t1');
+    expect(col(w.t, 'node').get('n1')?.x).toBe(3);
+    // Also where the home put it, which it says after its answer.
+    const order = (p: MeshPeer) => col(p, 'scene').replica.placeOf('s1')?.order;
+    expect(order(w.t)).toBe(order(w.s));
+  });
+
+  it('what is there by an unanswered move isn’t missing from a snapshot', async () => {
+    const w = await world();
+    col(w.t, 'node').get('n1');
+    col(w.t, 'node').get('n3');
+    await w.flush();
+    w.l.disconnect();
+    await w.flush();
+    // It moves as S is about to answer the second of its two requests.
+    let asked = 0;
+    w.atS.push = (m) => {
+      if (m.t === 'sub' && 'unit' in m.sub && ++asked === 2)
+        col(w.t, 'node').move('n1', { parent: { rtype: 'scene', id: 's2' } });
+      return 0;
+    };
+    w.l.connect();
+    await w.flush();
+    expect(asked).toBeGreaterThanOrEqual(2);
+    expect(held(w.t)).toBe('n1 n2 n3 s1 s2 t1');
+    expect(w.s.tree.parentOf('n1')?.id).toBe('s2');
+  });
+
+  it('what comes for a unit just let go doesn’t stay', async () => {
+    const w = await world();
+    col(w.t, 'node').get('n1');
+    col(w.t, 'folder').get('f1');
+    await w.flush();
+    const p1 = [...w.t['interests'].values()].find((i) => i.sub.root?.id === 'p1')!;
+    p1.handle.unsubscribe();
+    // (Scene s1 says where f1 is.)
+    col(w.s, 'folder').create({ id: 'f8' }, at('folder', 'f1'));
+    w.s.batch(() => {
+      col(w.s, 'tag').set('t0', 'x', 1);
+      col(w.s, 'folder').set('f1', 'x', 1);
+    });
+    await w.flush();
+    expect(held(w.t)).toBe('n1 n2 s1 t1');
   });
 
   it('a scene still knows whose it is once what it sits below is let go', async () => {
@@ -511,8 +581,6 @@ describe('changes while a unit is held', () => {
     expect(w.s.tree.parentOf('s1')?.id).toBe('f1');
     expect(held(w.t)).toBe('n1 n2 s1 t1');
     stop();
-    await w.idle(w.t, IDLE * 2);
-    expect(w.t['leftAbove'].size).toBe(0);
   });
 
   it('what moves in from a unit just let go isn’t lost', async () => {
@@ -769,5 +837,52 @@ describe('a source that loads', () => {
     await w.idle(w.t, IDLE * 1.25);
     expect(w.s.lazy.unload({ rtype: 'project', id: 'p1' }).unloaded).toBe(true);
     expect(held(w.s)).toBe('');
+  });
+});
+
+describe('reads beside other subscriptions', () => {
+  it('an observer takes over when the app’s own subscription ends', async () => {
+    const w = await world();
+    const sub = await w.t.subscribe({ unit: { rtype: 'scene', id: 's1' } });
+    const stop = col(w.t, 'node').observe('n1', () => {});
+    await w.flush();
+    sub.unsubscribe();
+    await w.idle(w.t, IDLE / 4);
+    expect(held(w.t)).toBe('n1 n2 s1 t1');
+    await w.idle(w.t, IDLE * 2);
+    expect(held(w.t)).toBe('n1 n2 s1 t1');
+    stop();
+    await w.idle(w.t, IDLE * 2);
+    expect(held(w.t)).toBe('');
+  });
+
+  it('reading what isn’t shown to the tab asks once, beside its unit', async () => {
+    const w = await world(TYPES.filter((t) => t !== 'tag'));
+    col(w.t, 'node').get('n1');
+    col(w.t, 'tag').get('t1');
+    await w.flush();
+    const n = w.subs();
+    for (let i = 0; i < 3; i++) {
+      await w.idle(w.t, IDLE / 4);
+      col(w.t, 'tag').get('t1');
+      await w.flush();
+    }
+    expect(w.subs()).toBe(n);
+    expect(held(w.t)).toBe('n1 n2 s1');
+  });
+
+  it('a load whose unit is let go before an answer doesn’t hang', async () => {
+    const w = await world();
+    w.l.disconnect();
+    await w.flush();
+    let done = false;
+    void col(w.t, 'node').load('n1').then(
+      () => (done = true),
+      () => (done = true)
+    );
+    await w.flush();
+    expect(done).toBe(false);
+    await w.idle(w.t, IDLE * 2);
+    expect(done).toBe(true);
   });
 });

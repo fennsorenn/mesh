@@ -38,8 +38,6 @@ export interface UnitHost<I extends UnitInterest> {
   now(): number;
   /** Start an interest in the unit of `ref`, which may be of a type in `as`. */
   open(ref: NodeRef, as: readonly string[]): I;
-  /** Ask again, if nobody is being asked. */
-  retry(i: I): void;
   /** Is document `id`, held or removed here, in what `i` subscribes? */
   contains(i: I, id: string): boolean;
   /** Every interest in a unit, the app's too. */
@@ -107,10 +105,7 @@ export class Units<I extends UnitInterest> {
   want(ref: NodeRef, as: readonly string[]): I {
     this.reads.add(ref.id);
     const had = this.find(ref.id);
-    if (had) {
-      this.host.retry(had);
-      return had;
-    }
+    if (had) return had;
     const i = this.host.open(ref, as);
     this.autos.set(i, { refs: new Set([ref.id]), usedAt: this.host.now() });
     if (this.timer === undefined) {
