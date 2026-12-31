@@ -321,10 +321,16 @@ export interface PeerCore {
   /** Run an observer notification now, or — while a tx is being applied —
    *  once the whole tx is in, so observers never see half of it. */
   notifyLater(fn: () => void): void;
-  /** Lazy loading (lazy.ts): a read found (rtype, id) or missed it. */
-  lazyRead?(rtype: string, id: string, hit: boolean): void;
-  /** Lazy loading: something listed below `id`. */
-  lazyList?(id: string): void;
+  /** Lazy loading (lazy.ts) and units (units.ts): document `id` was read, and
+   *  was here. */
+  lazyRead?(id: string): void;
+  /** Document `id`, of one of `rtypes`, was read (or is observed) and isn't
+   *  here. */
+  lazyMiss?(rtypes: string[], id: string): void;
+  /** An observer watches document `id`, or (`below`) what is below it. */
+  lazyWatch?(rtypes: string[], id: string, below: boolean): void;
+  /** Something listed the documents of `rtypes` below `id`. */
+  lazyList?(rtypes: string[], id: string): void;
   /** Lazy loading: is it open whether there is a document `id` of this type
    *  in our tree (not in memory, not known to be absent)? */
   lazyUnknown?(rtype: string, id: string): boolean;
@@ -333,7 +339,7 @@ export interface PeerCore {
   /** Is a set of writes open (`batch`)? */
   readonly inSet?: boolean;
   lazyIsLoading?(id: string): boolean;
-  lazyIsComplete?(id: string): boolean;
+  lazyIsComplete?(rtypes: string[], id: string): boolean;
 }
 
 interface Observer<T> {
@@ -449,19 +455,16 @@ export class Collection<T extends object> {
 
   // --- reads -----------------------------------------------------------------
 
-  /** The document, if it is in memory. On a peer that loads (lazy.ts), a
-   *  miss starts loading it, and observers of `id` hear when it arrives;
-   *  `isLoading(id)` tells "loading" from "absent", `load(id)` waits. */
+  /** The document, if it is in memory. A miss of one that is loaded on demand
+   *  loads it (lazy.ts) or, on a peer that can't, subscribes its unit
+   *  (units.ts); observers of `id` hear when it arrives. `isLoading(id)` tells
+   *  "loading" from "absent", `load(id)` waits. */
   get(id: string): T | undefined {
     const m = this.holder(id);
-    if (!m) {
-      if (this.members.some((x) => this.peer.lazyUnknown?.(x.rtype, id)))
-        this.peer.lazyFind!(this.rtypes(), id).catch(() => {});
-      return undefined;
-    }
-    const doc = m.replica.get(id);
-    this.peer.lazyRead?.(m.rtype, id, doc !== undefined);
-    return m.out(doc);
+    const doc = m?.replica.get(id);
+    if (doc === undefined) this.peer.lazyMiss?.(this.rtypes(), id);
+    else this.peer.lazyRead?.(id);
+    return m?.out(doc);
   }
 
   /** What each channel has for `path` ('' = the document), topmost first.
@@ -511,15 +514,15 @@ export class Collection<T extends object> {
     return this.get(id);
   }
 
-  /** Is the document being loaded (lazy.ts)? */
+  /** Is the document being loaded, or asked for with no answer yet? */
   isLoading(id: string): boolean {
     return this.peer.lazyIsLoading?.(id) ?? false;
   }
 
-  /** Is everything below `id` in memory (lazy.ts)? Always true on a peer
-   *  that doesn't load. */
+  /** Is everything below `id` in memory (lazy.ts)? On a peer that doesn't load
+   *  it: is it subscribed and here, as far as its unit goes (units.ts)? */
   isComplete(id: string): boolean {
-    return this.peer.lazyIsComplete?.(id) ?? true;
+    return this.peer.lazyIsComplete?.(this.rtypes(), id) ?? true;
   }
 
   all(): T[] {
@@ -530,14 +533,14 @@ export class Collection<T extends object> {
 
   /** Direct children of `id` in this collection, in sibling order. */
   children(id: string): T[] {
-    this.peer.lazyList?.(id);
+    this.peer.lazyList?.(this.rtypes(), id);
     return this.docsOf(this.peer.tree.children(id));
   }
 
   /** Docs of THIS collection within the (cross-type) subtree under `rootId`,
    *  including the root itself when it belongs to this collection. */
   subtree(rootId: string): T[] {
-    this.peer.lazyList?.(rootId);
+    this.peer.lazyList?.(this.rtypes(), rootId);
     return this.docsOf(this.peer.tree.subtree(rootId));
   }
 
@@ -806,6 +809,7 @@ export class Collection<T extends object> {
   observe(sel: Selector, cb: (change: AppliedChange<T>) => void): () => void {
     const o: Observer<T> = { sel, cb };
     this.observers.push(o);
+    this.askWatched(sel);
     return () => {
       const i = this.observers.indexOf(o);
       if (i >= 0) this.observers.splice(i, 1);
@@ -1028,6 +1032,23 @@ export class Collection<T extends object> {
     return this.cfg.validate
       ? this.cfg.validate(doc, { origin, prev, ...extras })
       : (doc as T);
+  }
+
+  /** Have what `sel` watches subscribed, if it is to be (units.ts). */
+  private askWatched(sel: Selector): void {
+    if (typeof sel !== 'string')
+      this.peer.lazyWatch?.(this.rtypes(), sel.subtree, true);
+    else if (sel !== '**') this.peer.lazyWatch?.(this.rtypes(), sel, false);
+  }
+
+  /** @internal The ids observers name; `ask` as when they started. */
+  *watched(): Iterable<{ id: string; ask: () => void }> {
+    for (const { sel } of this.observers)
+      if (sel !== '**')
+        yield {
+          id: typeof sel === 'string' ? sel : sel.subtree,
+          ask: () => this.askWatched(sel),
+        };
   }
 
   /** @internal Does a local observer watch one of `ids`, or a subtree

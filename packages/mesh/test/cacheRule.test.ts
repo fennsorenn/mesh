@@ -700,7 +700,7 @@ describe('a direct link (tab to tab) vouches only for the sending tab’s home',
       expect(
         b
           .status()
-          .subscriptions.find((s) => s.sub.types[0] === 'note')
+          .subscriptions.find((s) => s.sub.types?.[0] === 'note')
           ?.sources.sort()
       ).toEqual(['S1#a', 'S2']);
       expect(bn.get('onlyB')).toBeDefined();

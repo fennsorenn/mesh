@@ -437,11 +437,13 @@ describe("unloading", () => {
 });
 
 describe("a peer without a loader", () => {
-  it("does not act on lazy", async () => {
+  it("loads nothing; what it reads it asks others for (units.test.ts)", async () => {
     const p = createMeshPeer({ identity: { peerId: "X" }, models: declare(MODELS) });
     expect(p.lazy.active).toBe(false);
     expect(p.collection("scene").get("s1")).toBeUndefined();
-    expect(p.collection("scene").isLoading("s1")).toBe(false);
-    expect(p.collection("scene").isComplete("s1")).toBe(true);
+    // Nobody to ask yet, so whether there is one isn't known.
+    expect(p.collection("scene").isLoading("s1")).toBe(true);
+    expect(p.collection("scene").isComplete("s1")).toBe(false);
+    p.close();
   });
 });

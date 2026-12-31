@@ -107,6 +107,8 @@ export interface LazyOptions {
 export class Lazy implements LazyApi {
   readonly active: boolean;
   private readonly complete = new Set<string>();
+  /** Roots of the units that are in memory whole. */
+  private readonly whole = new Set<string>();
   /** `rtype\0id`: of that type, there is none. */
   private readonly absent = new Set<string>();
   private readonly failed = new Set<string>();
@@ -139,10 +141,19 @@ export class Lazy implements LazyApi {
 
   // --- what is where ---------------------------------------------------------
 
-  /** Is `rtype` loaded on demand here: lazy itself, or possibly below a lazy
-   *  type (through its declared parent types)? */
+  /** Is `rtype` loaded on demand here (see `onDemand`)? */
   affected(rtype: string): boolean {
-    if (!this.active) return false;
+    return this.active && this.onDemand(rtype);
+  }
+
+  /** Does this peer bring documents of `rtype` in from its own storage? */
+  loads(rtype: string): boolean {
+    return !!this.opts.loader || !!this.host.modelOf(rtype)?.load;
+  }
+
+  /** Is `rtype` lazy itself, or possibly below a lazy type (through its
+   *  declared parent types)? */
+  onDemand(rtype: string): boolean {
     const seen = new Set([rtype]);
     for (const t of seen) {
       const m = this.host.modelOf(t);
@@ -165,6 +176,9 @@ export class Lazy implements LazyApi {
    *  unless everything below `id` is in memory. */
   moved(id: string): void {
     if (!this.active || this.complete.has(id)) return;
+    // (Not known which it came from, nor whether that one was whole.)
+    const unit = this.unitOf(id);
+    if (unit !== undefined && unit !== id) this.whole.delete(unit);
     const seen = new Set<string>();
     for (
       let cur = this.host.parentOf(id);
@@ -215,6 +229,10 @@ export class Lazy implements LazyApi {
       this.touch(ref.id);
       return Promise.resolve();
     }
+    return this.load(ref, scope);
+  }
+
+  private load(ref: NodeRef, scope: "node" | "subtree"): Promise<void> {
     const k = `${scope}\0${ref.rtype}\0${ref.id}`;
     let p = this.inflight.get(k);
     if (!p) {
@@ -255,8 +273,34 @@ export class Lazy implements LazyApi {
       req.scope === "subtree" ? this.host.subtree(req.id) : [req.id];
     for (const id of roots) {
       const u = this.unitOf(id);
-      if (u !== undefined) this.units.set(u, now);
+      if (u === undefined) continue;
+      this.units.set(u, now);
+      this.whole.add(u);
     }
+  }
+
+  /** Is the unit under `root` in memory whole? (What sits below no lazy
+   *  document always is.) */
+  isWhole(root: string): boolean {
+    const t = this.host.rtypeOf(root);
+    return (
+      !this.active ||
+      this.whole.has(root) ||
+      this.complete.has(root) ||
+      (t !== undefined && !this.host.modelOf(t)?.lazy)
+    );
+  }
+
+  /** Load the unit that document `id`, of one of `rtypes`, is in. */
+  async ensureUnit(id: string, rtypes: readonly string[]): Promise<void> {
+    for (const rtype of rtypes) {
+      if (this.host.rtypeOf(id) !== undefined) break;
+      if (this.affected(rtype)) await this.ensure({ rtype, id }, 'node');
+    }
+    const root = this.unitOf(id);
+    if (root === undefined || this.isWhole(root)) return;
+    // It may be here without the rest: as the way to what is below it.
+    await this.load({ rtype: this.host.rtypeOf(root)!, id: root }, 'node');
   }
 
   /** The loads a write needs before it can be decided: its document, the
@@ -373,6 +417,7 @@ export class Lazy implements LazyApi {
         this.absent.delete(`${t}\0${id}`);
       }
       this.complete.delete(id);
+      this.whole.delete(id);
       this.units.delete(id);
     }
     // Its ancestors now have something below them left in storage only.
