@@ -501,9 +501,33 @@ describe('changes while a unit is held', () => {
     expect(held(t)).toBe('n1 n2 s1');
   });
 
-  it.todo(
-    'what is created or edited below a parent the tab isn’t shown arrives at once (now: with the next snapshot)'
-  );
+  it('what is created or edited below a parent the tab isn’t shown arrives at once', async () => {
+    const w = net();
+    const own = declare({ ...decls, node: { parents: ['scene', 'node', 'tag'] } } as never);
+    const s = w.peer('S', { models: own });
+    fill(s);
+    s.grants.grant(
+      atHome('S', 'S', TYPES.filter((t) => t !== 'tag'), RUCD, { id: 'tabs' })
+    );
+    const t = w.peer('S#t', { models: own });
+    w.join(s, t);
+    await w.flush();
+    col(t, 'node').get('n1');
+    await w.flush();
+    col(s, 'node').create({ id: 'n7', x: 0 }, at('tag', 't1'));
+    await w.flush();
+    expect(held(t)).toBe('n1 n2 n7 s1');
+    col(s, 'node').set('n7', 'x', 1);
+    col(s, 'node').create({ id: 'n8' }, at('node', 'n7'));
+    await w.flush();
+    expect(held(t)).toBe('n1 n2 n7 n8 s1');
+    expect(col(t, 'node').get('n7')?.x).toBe(1);
+    // Along with its scene, out of the unit's sight and back.
+    col(s, 'scene').move('s1', { parent: { rtype: 'project', id: 'p2' } });
+    col(s, 'node').set('n7', 'x', 2);
+    await w.flush();
+    expect(col(t, 'node').get('n7')?.x).toBe(2);
+  });
 
   it('what comes while a move of it is unanswered isn’t lost', async () => {
     const w = await world();

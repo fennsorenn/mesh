@@ -12,7 +12,13 @@ with a fake `RTCPeerConnection`, binary pacing).
 subtrees](#moving-and-removing-subtrees) and [How peers agree
 again](#how-peers-agree-again-after-refused-and-racing-writes).
 
-**0.4, phase M3 (on `feature/mesh-0.4-layers`, not on `dev` yet):** a channel is
+**0.4, phase M8 (on `feature/mesh-0.4-wire`, not on `dev` yet):** signed writes
+checked at the home, hidden parents, blob lifetime, and values as binary frames. See
+[Signed writes](#signed-writes), [Parents the subscriber isn't
+shown](#parents-the-subscriber-isnt-shown), [Blobs](#blobs) and [Wire
+shapes](#wire-shapes).
+
+**0.4, phase M3 (on `dev`):** a channel is
 a layer of a document. See [Channels and layers](#channels-and-layers).
 
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
@@ -202,7 +208,8 @@ documents.
   get their rights as (very permissive) grants, not as a blank check.
 - Grants for a direct link are delivered by the brokering server at link setup.
 - Blob grants are derived from the documents that reference the blob
-  (implemented as egress-derived access, see [Blobs](#blobs)).
+  (at egress, and at a document's home from what it holds, see
+  [Blobs](#blobs)).
 - Secrets are a grant pattern (own rtype, write-only, never granted to remote
   peers, encrypted at rest), not a separate channel.
 
@@ -227,6 +234,7 @@ documents.
 - Built-in document types: `home` (`home.ts`), `share` (`share.ts`) and
   `grant` (`grant.ts`).
 - Blob service (`blobs.ts`) — see [Blobs](#blobs).
+- `Shapes` (`shapes.ts`) — values as binary frames; see [Wire shapes](#wire-shapes).
 - Core sync model (`sync.ts`): `HLC` / `compareHLC`, participant ids
   (`makeClientParticipantId`, `isClientParticipant`, `participantServer`),
   dotted-path addressing (`makeKey` / `parseKey`), `Grant` / `GrantInput` /
@@ -237,7 +245,8 @@ documents.
   (see [Placement](#placement)). In vspark these lived in `@vspark/shared/sync`; the package carries them itself,
   without vspark's legacy envelope bus.
 - Transport SPI (`transport.ts`), wire protocol (`wire.ts`, `MESH_PROTOCOL`),
-  loopback transport for tests (`loopback.ts`), path helpers (`paths.ts`),
+  loopback transport for tests (`loopback.ts`; it delivers copies, through
+  `encode` or as binary frames, like a real link), path helpers (`paths.ts`),
   HLC clock (`clock.ts`).
 
 **`@fennsorenn/mesh-react`** — React hooks (`useSyncExternalStore`), all in
@@ -951,6 +960,11 @@ A type that lists none has `['committed', 'preview']`.
 - **`validated`** (default true): the model's `validate` checks its values, see
   [Validation](#validation-one-check-on-the-composed-document). Turn it off for a
   stream that can't afford it. A persisted channel can't.
+- **`signed`** (default true): its writes are signed by their writer, and the
+  document's home takes no others (see [Signed writes](#signed-writes)). Turn it
+  off only for a stream that can't afford it: its values are then only as
+  trustworthy as the servers they pass through. A persisted channel can't. Like
+  every setting it is in the declaration hash, so peers have to agree on it.
 - **`priority`** (default 0): a higher one lies on top, before the order in the
   list; equal ones keep that order.
 
@@ -1023,7 +1037,9 @@ home, a `drop` to subscribers for documents (`writersGone`, `dropGone`,
 
 The writer, and every peer on its side of the broken link, keeps them whatever a
 snapshot says (`outlives`) and sends them again once the link is back
-(`sendAgain`). So a runtime value also survives a restart of the home.
+(`sendAgain`). So a runtime value also survives a restart of the home. A server
+sends its own and its tabs' again, and signs both itself (see [Signed
+writes](#signed-writes)).
 
 A saved document can't sit below one that goes with its creator (`parent-ends`,
 see [Placement](#placement)). Without the flag, values and documents stay.
@@ -1031,12 +1047,14 @@ see [Placement](#placement)). Without the flag, values and documents stay.
 ### How layers travel
 
 - **Not decided.** Whoever may write the channel does (see [Grants](#grants));
-  the home has no say. The writer's own peer refuses a write no grant allows
+  the home has no say, but takes only what is [signed](#signed-writes), unless
+  the channel isn't. The writer's own peer refuses a write no grant allows
   (`denied`) or `validate` throws on, and every peer it reaches checks it again:
   what fails is dropped there. A reliable one is answered with what stands
   there.
 - **Wire.** `op: 'layer'` with a list of `LayerWrite` (`{ path, value }` or `{
-  path, gone }`, optionally each with its own stamp). A snapshot document
+  path, gone }`, optionally each with its own stamp), as JSON or a [binary
+  frame](#wire-shapes). A snapshot document
   carries its base (`ch`), its creator if it isn't saved (`by`) and its
   `layers`. `GoneMsg { t: 'gone', docs, layers }` names what ended, layer values
   by their stamp, so a newer one stays.
@@ -1173,6 +1191,8 @@ subscriber's grants cover, including types they leave out: without it the peer
 couldn't tell whose tree the unit is in. If the peer already gets that unit by
 another subscription, the source says which (`same`) and sends nothing. When the
 root, or something above it, moves, the source says so again (`tellAbove`).
+This is about the unit's root only; for parents left out further down, see
+[Parents the subscriber isn't shown](#parents-the-subscriber-isnt-shown).
 
 **Races.** What a peer just let go or moved is news to its source, and the
 other way round. Each of these was found by `unitsFuzz.test.ts`:
@@ -1197,6 +1217,33 @@ may not read. Apps must not put secrets in ids; contents stay protected.
 **Cost to know about.** A rooted subscription by type at a source that loads
 still loads the whole subtree, also when it only lists (`['scene']` below a
 project).
+
+#### Parents the subscriber isn't shown
+
+**Decided** (0.4 decision 68). A document can sit below a parent that the
+subscriber isn't served, because its type isn't granted or not subscribed. Its
+source says what that parent sits below, so such documents, and edits of them,
+arrive live like any other. Tests: `hiddenParents.test.ts`, and "what is created
+or edited below a parent the tab isn't shown arrives at once" in
+`units.test.ts`.
+
+**The source** sends `AboveMsg` (`above`): for each such parent (`of`) what it
+sits below (`up`), nearest first up to the home, which ends it.
+
+- It goes out before the first message that needs it (`tellParents`, in
+  `transmit`), and again when something in the chain moves (`tellHidden`).
+- Each link is told a chain once (`hiddenTold`, cleared when the link drops).
+- It holds ids and types only, and leaves out what no grant of the subscriber
+  covers ([ids are not confidential](#units)).
+
+**The receiver** keeps it in `hiddenAbove`, which the containment index
+(`outerParent`), `aboveUnheld` and `homeKey` consult.
+
+- It takes a chain only from who [speaks for that
+  home](#who-speaks-for-a-home), and never one of its own home.
+- A changed chain is treated like a move of what is below it (`serveMoved`): a
+  server's own subscribers gain or lose documents by it, and hear the new chain.
+- Entries are never pruned (ids only).
 
 ### Link state
 
@@ -1224,11 +1271,11 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
   `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
-  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `unsave`, `layer`
-  and `gone`); `models` is
+  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `unsave`, `layer`,
+  `gone` and `shape`); `models` is
   `declarationHash` (`model.ts`): sha256 over every declared type (name, base,
   abstract, parents, channels, `unit`, `ordered`, `lazy`, and each field's name,
-  kind and clock flag), the settings of every channel, and `modelsVersion`. The
+  kind, clock flag and `@wire` precision), the settings of every channel, and `modelsVersion`. The
   order of declaration doesn't count, except that of a type's channels, nor does a
   default spelled out.
 - **Link setup.** On a new link each side first sends its version message on
@@ -1249,8 +1296,9 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   string or number), which is part of the hash. What differs between peers on
   purpose (one peer's own checks, `instances`) is not in it.
 - **Equality is strict (decided**, user, 2026-12-31): a peer with one more field
-  doesn't talk to one without it. Treating added fields as compatible (the older
-  peer keeps and passes on what it doesn't know) is a later option, for M8.
+  doesn't talk to one without it. It stays so in 0.4 (**decided**,
+  2026-12-31, looked at again with M8). [Wire shapes](#wire-shapes) don't depend on
+  it, since they describe themselves.
 - Bump `MESH_PROTOCOL` (`wire.ts`) for a change in the mesh itself (a wire
   message, a built-in type such as `home`, how ops are indexed or routed), not
   for an app type.
@@ -1299,7 +1347,8 @@ upstream.
   `packages/mesh-transports/test/webrtc.test.ts`.
 - Two data channels per link: `mesh` (reliable, ordered) and `mesh-lossy`
   (unordered, no retransmits) for `sendLossy`, so a preview frame never waits
-  behind a lost one. Binary frames are paced (`BinaryPacer`, see
+  behind a lost one. Values sent as [binary frames](#wire-shapes) take either,
+  like their JSON would. Blob bytes go on `mesh`, paced (`BinaryPacer`, see
   [Blobs](#blobs)).
 - `iceServers` may be an array or a function, read per connection, so a new
   link always gets current (short-lived TURN) credentials; links already up
@@ -1520,7 +1569,8 @@ that may read the document a `DropMsg` (`announceDrops`); a tab sends none.
 Undo history is left alone.
 
 **Receiving a drop** (`handleDrop`). Accepted only from a peer this peer has a
-subscription leg to. Each listed document that a leg to that peer selects is
+subscription leg to, and only for documents of a home it [speaks
+for](#who-speaks-for-a-home). Each listed document that a leg to that peer selects is
 forgotten, and relayed on by the same path, unless this peer keeps it (own
 home, pending write) or an active leg to the document's home itself still
 serves it. So is one that no subscription here covers any more: it moved out of
@@ -1630,7 +1680,8 @@ its own clock as data arrives, using the measured offset to the peer that
 **sent** it (`toLocalTime(senderId, t)`): ops, snapshot documents, and the
 documents carried by correction and rejection acks. Translation is per hop, so
 data on a link is always on its sender's clock, and a relay forwards it already
-translated. Local writes keep the writer's frame. A browser tab translates too:
+translated, except a signed write on its way to its home (`OpEnvelope.skew`, see
+[Signed writes](#signed-writes)). Local writes keep the writer's frame. A browser tab translates too:
 it reads `startEpoch` against its own `Date.now()`, whatever the clock of the
 machine its server runs on.
 
@@ -1824,10 +1875,12 @@ root and below". A write that gives a document a new parent also needs
 `create` at the new parent, as for a new child, so a grantee can't move a
 document out of its root, nor the root itself (vspark 18dffb28). A refused
 guarded write is nacked with `reason: 'denied'`. A write that claims to come
-from the receiving peer is refused whatever the grants. Who wrote one that wants
-an ack is proven by its [signature](#signed-writes). The others are taken at
-their word until 0.4 M8, except one that claims to be from the receiver's own
-participant and comes from elsewhere. A write that
+from the receiving peer is refused whatever the grants. At the document's home,
+who wrote it is proven by its [signature](#signed-writes). On a channel with
+`signed: false` it is taken at its word, except one that claims to be from the
+receiver's own participant and comes from elsewhere. Being a source isn't enough
+for another home's documents: see [who speaks for a home](#who-speaks-for-a-home).
+A write that
 would leave something other than an object as the document is refused
 (`malformed`). Replies to requests are
 handled before admission: they never touch the replica, and the requester
@@ -1892,11 +1945,13 @@ the tombstones a peer sends of its own home's documents.
 ### Signed writes
 
 Code: `signing.ts` (`Signer`, `KeyRing`), `// --- keys` in `peer.ts`. Tests:
-`signing.test.ts`. **Decided** (user, 2026-12-30): forwards are dumb and trust
-doesn't depend on the path, so a write proves itself who wrote it. In the code
-since M4: every write that can change what is saved, checked by its home. Planned for M8:
-signatures carried through to subscribers, what a home says (acks, refusals,
-state, snapshots) signed by it, and whether lossy values are.
+`signing.test.ts`, `signedValues.test.ts`. **Decided** (user, 2026-12-30):
+forwards are dumb and trust doesn't depend on the path, so a write proves itself
+who wrote it. Every write on its way to a document's home is signed, on every
+channel, lossy ones included, unless the channel says `signed: false`. The home
+checks it before it applies it or passes it on. Signatures end there: they aren't
+carried on to subscribers, and the home signs nothing (see [who speaks for a
+home](#who-speaks-for-a-home)).
 
 - **Keys.** Every peer has a pair (`peer.keys`), as text that names its
   algorithm: `ed25519:<base64url of the raw key>`. Given in `identity.keys`, or
@@ -1927,26 +1982,142 @@ state, snapshots) signed by it, and whether lossy values are.
   to its tabs, ahead of the tabs' writes; a tab shows its own on a direct link.
   **Decided** (supervising session, 2026-12-31).
 - **What is signed**: all fields of the op as its writer sent it, except the ack
-  id, as JSON with sorted keys. The writes one message carries have one signature,
-  repeated on each, so a set that lost, gained or reordered a write proves
-  nothing (`Signer.signWrites`). Moves and removals of unsaved documents want no
-  ack and are signed one by one: the document may have been saved at the home
-  meanwhile. The home refuses any other write to a saved document that is not
-  signed, whether it asks for an ack or not.
+  id, as JSON with sorted keys. The writes with an ack that one message carries
+  have one signature, repeated on each, so a set that lost, gained or reordered a
+  write proves nothing (`Signer.signWrites`). Each write without an ack has its
+  own, since each may be passed on alone.
+- **When.** An op is signed before it is sent to anyone (`deliver`, `signMine`).
+  `encode` keeps the text per object, so a message must not change once it was
+  sent: the home could get the text without the signature.
+- **`signed: false`.** Such values are only as trustworthy as the servers they
+  pass through: any of them can change one or make one up. It is meant for
+  streams that can't afford signing. Measured: a check takes about 0.08 ms with
+  node:crypto and about 0.33 ms in a browser with the default library. For one
+  avatar at 120 frames/s that is about 1 % of a core on a server, 4 % in a
+  browser and 17 % on a slow laptop. A signature adds 64 bytes, 88 characters as
+  text. vspark will set it on its pose and blendshape streams; its previews stay
+  signed.
+- **Moves and removals** are signed on every channel, also with `signed: false`:
+  they act on the whole document, which may have been saved at the home since. So
+  the channel a write names never decides whether something saved may change.
 - **Passing on.** A server sends a write toward its home as it came (`asSent`),
   not as it understood it: corrections are made by the home again, and clock
   fields stay on the writer's clock, with `OpEnvelope.skew` saying what to add.
-  Its other subscribers get its own version, without the signature.
+  Its other subscribers get its own version, without the signature. A write
+  without an ack that its writer didn't sign for it (it came to the server as a
+  subscriber) is not passed on: the home takes it from the writer.
+- **Sent again** (`sendAgain`): what a server sends for its tabs after a reconnect
+  is put together from several of their writes, so the server signs it. The home
+  accepts a server's key only for values of its tabs that nobody saves, not for
+  a move or removal.
 - **Refusals**: `unsigned`, `unknown-key: '<writer>'`, `bad-signature`; the whole
-  set, like for any refusal.
+  set, like for any refusal. A value without an ack is dropped, and on a reliable
+  channel its sender is told what stands.
 - **Algorithms.** `MeshPeerConfig.signatures` adds one, or replaces the built-in
   Ed25519 (`@noble/curves`; browser WebCrypto is asynchronous and missing on
   plain HTTP). A Node host should pass node:crypto's, as
   `test/nodeEd25519.ts` does: measured on 400 bytes, sign 0.03 ms and verify
-  0.09 ms instead of 0.29 and 1.2 ms.
+  0.09 ms instead of 0.29 and 1.2 ms (in Node; in Chromium the built-in one is
+  faster, see `signed: false` above).
+
+<a id="who-speaks-for-a-home"></a>
+**Who speaks for a home** (`speaksFor`, `maySay` in `peer.ts`). **Decided** (0.4
+M8; narrows how far signatures reach, not that a write proves itself whatever
+path it took): the home checks every write, and a peer takes a home's documents,
+removals, drops, acks and snapshots only from that home (for a tab's home, also
+from the tab's server), or, a tab, from its own server. State has no forwarders:
+a third server is never a relay ([principle
+8](#8-every-subscription-takes-the-most-direct-path)), and a tab's own server is
+its trust anchor already. What anyone else sends of them is ignored, also while
+the home is away, and also a write its writer signed: the home hasn't said yes to
+it. At the home itself a signed write counts whoever brings it.
+
+- **Precondition for relays (decided)**: if relays, or offline sources of a
+  home's documents, are ever added, documents signed by their home have to come
+  first. `SnapshotDoc.sig` is kept free for that (a signature that names its
+  algorithm, like every other) and ignored now, so it needs no protocol break.
+- **Direct links**: a peer takes from a writer directly that writer's own values
+  that nobody saves.
+- **Home not known**: the source is taken at its word only for documents already
+  here, or being recovered, whose parent is gone. Of a parent the peer isn't
+  shown, the source [says whose it is](#parents-the-subscriber-isnt-shown). A new
+  document below a parent nobody told of isn't admitted, as no grant covers it.
 
 Blob access is not a stored grant: it is derived from the documents that
-reference the blob, at egress — see [Blobs](#blobs).
+reference the blob — see [Blobs](#blobs).
+
+## Wire shapes
+
+Code: `shapes.ts` (`Shapes`, `roundFloats`), `ShapeMsg` / `ShapeCol` and
+`encodeFrame` / `decodeFrame` in `wire.ts`, `transmit` / `onFrame` / `onValues` in
+`peer.ts`. Tests: `wireShapes.test.ts`, and one each in the transports'
+`ws.test.ts` and `webrtc.test.ts`. 0.4 decision 26: values that keep their keys are
+sent as binary frames, the keys once, in a `ShapeMsg`.
+
+- **Frame.** `[u32 BE header length][JSON header][bitmap][numbers][JSON list]`. The
+  header is the op's envelope without `data`, plus the number of its `shape`. The
+  bitmap says which columns are there; numbers are little-endian, 8 bytes (`n`) or
+  4 (`f`); the list holds the rest (`j`). A column that never changed (`c`) has its
+  value in the shape.
+- **Lossless.** A frame says what the JSON would, so signatures are made and
+  checked over the same values. Precision is lost only where the writer rounded
+  (`@wire`). The order of keys isn't kept, which signatures don't mind. The order
+  of the paths in a list of writes is, as they do mind that: a list in another
+  order starts a new shape (`Walk.disordered`).
+- **A shape** is the hull of what was seen of one (type, document, operation, path,
+  channel), so a key that drops out for a while changes nothing. Per document, not
+  per type (chosen in the build): a shape holds the keys and constant values of what
+  was seen, and must not show one document's to who may only read another.
+
+**When** (constants in `shapes.ts`):
+
+- From the third frame in a row that fits one shape (`SETTLED`). Each further
+  shape has to wait twice as long, up to 256 frames, so what never settles stays
+  JSON. Until the new shape is out, what fits the old one still goes by it.
+- A column not seen for 1000 frames goes with the next shape.
+- JSON: fewer than 3 columns, more than 4096, a `__proto__` key, and lists of writes
+  with removals, stamps of their own or paths that overlap.
+- Only ops sent alone are framed. `tx`, mail and snapshots are JSON.
+
+**Origin and servers:**
+
+- Only the origin of a write encodes it. It numbers its shapes, from a random start,
+  since others may still know those of its last run.
+- A server decodes a frame once, on arrival, and passes on the bytes of its values
+  unchanged (**decided**, supervising session, 2026-12-31: it holds the document, so
+  it needs every value anyway). It may write the header anew: readers get no
+  signature. What it got as JSON, or changed (clock fields), goes on as JSON.
+- The `ShapeMsg` goes reliably ahead of the first frame on each link, and again
+  after a reconnect. A lossy frame that overtakes it waits, up to 32 per link.
+- Shapes are kept per link, so one sender can't redefine another's.
+
+**`@wire({ precision, mode, keepOrder })`** on a field (`WireOptions`):
+
+- `precision: 'float32'` rounds its numbers when they are written to a channel that
+  isn't saved, at the writer too, since that is what gets signed. What is written to
+  a saved channel stays exact. Not allowed with `@clockField`. It is part of the
+  [declaration hash](#compatibility-check-version-message); the other two aren't.
+- `mode`: `'json'` never frames, `'binary'` from the first one on. In a write of
+  several fields, one field's mode counts for all of it.
+- `keepOrder`: receivers see an object's keys in the order they were written in. By
+  default it may differ.
+
+**Transports.** The encoder lives in the core (**decided**, 2026-12-31): a server needs
+the origin's shapes on every link, and transports don't know of each other. They
+only get `PeerLink.sendFrame?(frame, lossy)`, in order with `send`, or like
+`sendLossy`; it arrives at `TransportHandlers.binary`. Without it, values go as
+JSON. Unlike `sendBinary` (bytes of [blobs](#blobs)) it isn't paced. A test that taps
+a link must tap `sendFrame` / `binary` too: frames bypass `send` / `message`.
+
+**Measured** (one machine, Node):
+
+| | JSON | full precision | float32 |
+|---|---|---|---|
+| Pose of 55 bones | 5395 B | 2042 B | 1161 B |
+| 52 blendshapes | 2231 B | 677 B | 469 B |
+
+The pose's shape is 6.7 KB, once. Per pose frame its origin takes 18 us (JSON: 20),
+a server 14 us to decode it and pass it on (JSON: 39 to parse and write again).
 
 ## Mailboxes
 
@@ -2023,9 +2194,11 @@ box.subscribe((mail) => …, { name?, keepMs = 60_000, signal? }): { state, unsu
 Sending needs `create`, subscribing `read` on the *message type*, by a grant
 rooted at or above the mailbox. The mailbox document itself is read like any
 other (type `mailbox`); who opens it by id with `home` needs no read of it.
-The home checks the sender's grant, its signature on reliable messages (see
+The home checks the sender's grant, its signature (see
 [Signed writes](#signed-writes)) and the model's `validate`, which the sender ran
-too. **Known limit**: a tab that hosts a mailbox can check the signature of
+too. The mailbox's channel decides whether a message has to be signed, on a lossy
+one too; `noAck` in the message only says that it may get lost. A sender that
+doesn't hold the mailbox document can't know its channel and always signs. **Known limit**: a tab that hosts a mailbox can check the signature of
 another server's tab only if its grant names that tab's key.
 
 ### Storage
@@ -2069,6 +2242,30 @@ only once every caller waiting for the same blob has cancelled; a caller
 without a signal never does, nor does serving the blob on to another peer.
 Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
 
+**How long they stay.** **Decided** (0.4 decision 25). Tests:
+`blobLifetime.test.ts`.
+
+- **At a document's home**, the blobs a saved document refers to are kept as long
+  as a reference exists, whatever their lifetime and the store's size (they don't
+  count toward `maxBytes`). After the last reference they have the default 10
+  minutes, so undoing a removal later than that can find the bytes gone.
+- Values on channels that aren't saved, unsaved documents and messages don't
+  count: those blobs have their lifetime only.
+- **At any other peer** a blob is a copy: LRU with a lifetime, and can be fetched
+  again.
+- **The home fetches what it lacks** when it takes the reference, and again when
+  a source links up or someone sends the reference. It warns once if it can't.
+  So a write that refers to a large blob makes the home download it, up to
+  `maxBlobBytes`; one larger than the store's whole `maxBytes` (256 MB by
+  default) can't be fetched into the built-in stores (`too_large`).
+
+Code: `noteChanged` in `peer.ts` (called by `Collection.notify`), `noteDoc` and
+`noteUnloaded` in `blobs.ts`. What the store has to do: `refer`, under Stores
+below.
+
+Documents may be hydrated (`put`) in any order: one whose home isn't known yet is
+counted once what it is in arrives (`homeless` in `peer.ts`).
+
 **Access — derived at egress.** **Decided (user, 2026-12-07).** In
 `MeshPeer.transmit`, after the egress filter, a non-lossy message whose content
 references a blob grants the recipient fetch access to it (`noteEgress`):
@@ -2078,9 +2275,15 @@ references a blob grants the recipient fetch access to it (`noteEgress`):
 - a **message** of a mailbox, or a reply: for 10 minutes from when it was sent
   on (`UNRETAINED_ACCESS_MS`).
 
+A document's home also serves a blob to whoever may read a saved document that
+refers to it, though it never sent it that reference (e.g. the peer's own write;
+`mayFetch`).
+
 **Routing.** Sources are noted at ingress (`noteIngress`, on `op` and
 `sub_ok`): a peer fetches a hash from the peers that sent it a reference, most
-recent first, then from its upstream. A peer asked for a blob it doesn't hold
+recent first, then from its upstream. A document's home, or the server it is
+reached through, is one more source for what a peer sends it a reference to,
+asked after those that sent one (`keeps`). A peer asked for a blob it doesn't hold
 fetches it in its own name and serves it from its cache (**pull-through**), so
 bytes only pass the two endpoints' servers (principle 8). The hash is verified
 before caching. Idle timeout per source 15 s (`BLOB_IDLE_TIMEOUT_MS`), then the
@@ -2109,6 +2312,17 @@ of `@fennsorenn/mesh`), updated chunk by chunk; injectable via
 written as they arrive, never preallocated. `LruStore` is the exported base
 (TTL per entry, default 10 min `DEFAULT_BLOB_TTL_MS`, LRU cap, `dropped()`
 hook). Pluggable via `MeshPeerConfig.blobStore`.
+
+`refer(doc, hashes)` (optional) tells the store which blobs a saved document of
+this peer's home refers to: all of them, whenever they change and when the
+document is loaded; none when it is gone; nothing when it is only unloaded.
+`LruStore` keeps this in memory. A store that outlasts the process has to keep
+the references too, since after a restart it hears of a document only once that
+is loaded. A storage adapter (planned, M9) that deletes documents that aren't
+loaded has to call it with none for them. A store without `refer` behaves as if
+nothing referred to its blobs: they end with their lifetime, and the home doesn't
+fetch what it lacks.
+
 - `MemoryBlobStore` — default, 256 MB cap.
 - `BlobObjectStore` — holds `Blob` / `File` objects (the browser keeps big
   Blobs on disk itself); `putBlob`, `blobOf`.
@@ -2127,7 +2341,7 @@ with a free-space check before receiving.
 **Wire.** JSON `blob_get {rid, hash, offset, window}` / `blob_more {rid, upTo}`
 / `blob_cancel {rid}` / `blob_err {rid, reason}` plus binary frames
 `[u32 BE header length][JSON header {t:'blob_chunk', rid, i, n, size, mime}][payload]`
-(`encodeFrame` / `decodeFrame`), 32 KB chunks (`BLOB_CHUNK_BYTES`, under the
+(`encodeFrame` / `decodeFrame` in `wire.ts`), 32 KB chunks (`BLOB_CHUNK_BYTES`, under the
 WebRTC 64 KB message limit).
 
 **Flow control.** The receiver grants a window of chunks (`BLOB_WINDOW_CHUNKS`
@@ -2141,12 +2355,13 @@ once.
 loopback transport, `WsServerTransport` / `WsBackendTransport` (ws binary
 frames, `binaryType = 'arraybuffer'`) and `WebRtcTransport` (paced by
 `BinaryPacer` on `bufferedAmount`, `packages/mesh-transports/src/pacing.ts`,
-export `@fennsorenn/mesh-transports/pacing`). Binary frames are not ordered
+export `@fennsorenn/mesh-transports/pacing`). Blob frames are not ordered
 relative to JSON messages (the pacer may hold them); the blob protocol doesn't
-depend on that ordering.
+depend on that ordering. Document values go through `sendFrame` instead (see [Wire
+shapes](#wire-shapes)); both arrive at `binary`, told apart by the header's `t`.
 
 Tests: `packages/mesh/test/blobs.test.ts` (incl. streaming, flow control,
-compat, cancellation), `packages/mesh-transports/test/{ws,webrtc,pacing}.test.ts`.
+compat, cancellation), `blobLifetime.test.ts`, `packages/mesh-transports/test/{ws,webrtc,pacing}.test.ts`.
 
 ## Client authentication (WS transport)
 
@@ -2303,9 +2518,11 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
     decides is committing join that set, as do the removals below a removed
     document and the creates of a restore, whatever their channel. They are
     rolled back with the set and settle with it.
-  - What such a tap writes to another home's documents is a part for that home.
-    If the set came in from another peer and is refused, it is taken back too. In
-    a batch made here it stands, like any other part.
+  - What such a tap writes to another home's documents is a part of its own
+    (`OpenSet.tap`), refused with what this peer decides: the tap wrote it because
+    of that (**decided**, supervising session, 2026-12-31). What the batch itself
+    wrote to that home stays, also in the same document (`takeOutWrite`).
+    Accepted, both go out as one set.
   - On a peer that doesn't decide the set, a tap's writes are sets of their
     own (*inferred*).
   - Writes from an `afterCommit` callback are a set of their own: the set that
@@ -2317,8 +2534,8 @@ The writes to documents in a `tx`, on whatever channel, are taken as a set. Its
 layers are applied after it, on the documents as it leaves them. If anything
 else is in it, all of it is handled op by op. A write to a document that arrives
 alone takes the same path as a set of one (`handleOp` → `applySet`), except a
-value for a held document on a lossy channel, which is just applied and passed
-on (`handleFrame`). Then:
+value for a held document on a lossy channel, which is just checked, applied and
+passed on (`handleFrame`). Then:
 
 1. *Who decides.* This is worked out before anything is applied, because a
    remove's place in the index is gone afterwards. Creates are placed in the
@@ -2327,7 +2544,8 @@ on (`handleFrame`). Then:
    decider, else the whole set is refused (`cross-home`); a sender makes a message
    per home, so this doesn't come from a batch. *Inferred:* the
    guarded ops here are the ones that carry an ack.
-2. *Check.* For every op in order, the peer runs:
+2. *Check.* First who wrote and who sent it (see [Signed
+   writes](#signed-writes)). Then, for every op in order, the peer runs:
    - admission (grants, `admitOp`);
    - the place (see [Placement](#placement)), against the tree as the set's
      earlier ops leave it;
@@ -2658,7 +2876,7 @@ BATCH_FUZZ_FROM=2001 BATCH_FUZZ_SEEDS=500 BATCH_FUZZ_STEPS=25 pnpm exec vitest r
 ```
 
 **Known gap** (about 1 `batchFuzz` seed in 100, as often as before M7 with batches
-of one home): peers differ after a write that crosses the refusal of what it is
+of one home; with taps as often): peers differ after a write that crosses the refusal of what it is
 below. The seeds are a todo in `divergences.test.ts`, for 0.4 M11.
 
 **Known gap** (for 0.4 M11; older than M7): a tab removes document `d`, then
@@ -2666,12 +2884,9 @@ creates a document of another type with the same id in another home. If the home
 refuses the removal, putting `d` back throws `id-in-use` inside the ack handler,
 and acks are left hanging.
 
-**Known gap:** a document created below a parent that a subscriber isn't shown
-(its type isn't granted) reaches it with the next snapshot, not at once, unless
-that parent is the root of its grant. The same goes for edits of a document that
-sits below such a parent. The source does send them; the subscriber refuses
-them because it can't tell whose tree the parent is in. (A `todo` in
-`units.test.ts`.)
+**Known gap** (for 0.4 M11; older than M7): an undo or redo that times out
+(`reverted`) is reported, but its step stays on the other stack, as if it had
+been done: `expirePending` doesn't call `replayRefused`.
 
 ## Data shapes
 
@@ -2741,7 +2956,8 @@ it); `modelOf(cls)` compiles a class to the `ModelDecl` the mesh works with. Tes
 - `@model(rtype, { lazy?, channels?, unit?, parents?, ordered?, abstract? })` on the class; `@field(kind)` on each
   stored field, with a storage hint (`'string' | 'number' | 'boolean' |
   'uuid' | 'json' | 'timestamp'`) kept in `ModelDecl.fields` for storage
-  adapters; `@clockField()` for `clockFields`.
+  adapters; `@clockField()` for `clockFields`; `@wire({ precision?, mode?,
+  keepOrder? })` for how its values are sent (see [Wire shapes](#wire-shapes)).
 - Statics `validate`, `reads`, `mountOf`, `load` become the matching
   `ModelDecl` entries. They receive the document's fields
   (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` drive lazy
@@ -2964,11 +3180,12 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
   document types.
 - `packages/mesh/src/channels.ts` — `defineChannel`, the built-in channels,
   `LayerOrder`.
-- `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`, frames.
+- `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`.
 - `packages/mesh/src/sync.ts`, `containment.ts` (`Place`, `TreeApi`),
   `fracIndex.ts` — core model.
+- `packages/mesh/src/shapes.ts` — `Shapes`, `WireOptions`, `roundFloats`.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol
-  (`MESH_PROTOCOL`), SPI, test transport.
+  (`MESH_PROTOCOL`, `encodeFrame`), SPI, test transport.
 - `packages/mesh-react/src/index.ts` — hooks.
 - `packages/mesh-transports/src/` — `wsServer.ts`, `wsClient.ts`, `webrtc.ts`,
   `browser.ts` (`browserTransports`), `pacing.ts` (`BinaryPacer`).

@@ -299,7 +299,7 @@ describe('the home checks who wrote it', () => {
         key: new Signer().keys.public,
       });
       const detour: Tamper = (m, from) => {
-        if (m.t !== 'op' || !m.ack || (to === 'S' && from !== 'S#a')) return m;
+        if (m.t !== 'op' || (to === 'S' && from !== 'S#a')) return m;
         send(m);
         return null;
       };
@@ -311,6 +311,18 @@ describe('the home checks who wrote it', () => {
       await w.flush();
       expect(nodes(at).get(id)?.x).toBe(5);
       expect(nodes(w.b).get(id)?.x).toBe(5);
+      // Those nobody answers, too.
+      nodes(w.a).set(id, 'x', 6, { channel: 'runtime' });
+      nodes(w.a).create(
+        { id: 'u', x: 1 },
+        { parent: { rtype: 'node', id }, channel: 'preview' }
+      );
+      for (let i = 0; i < 3; i++) {
+        await w.flush();
+        await x.flush();
+      }
+      expect(nodes(at).get(id)?.x).toBe(6);
+      expect(nodes(at).get('u')?.x).toBe(1);
     }
   );
 

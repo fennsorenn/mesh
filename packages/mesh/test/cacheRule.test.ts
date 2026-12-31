@@ -55,7 +55,6 @@ const MODELS: Record<string, ModelDecl<any>> = {
   live: { channels: ['runtime'] },
 };
 const TYPES = ['note', 'live'];
-const READ = { read: true };
 
 /** Wraps a transport: `onSend` sees what the wrapped side sends (return
  *  false to drop it), `onRecv` what it receives. */
@@ -89,7 +88,6 @@ function wrap(
 
 interface Opts {
   withT?: boolean;
-  withC?: boolean;
 }
 
 async function topology(opts: Opts = {}) {
@@ -101,7 +99,6 @@ async function topology(opts: Opts = {}) {
   };
   const ab1 = pair('A', 'B');
   const ab2 = pair('A', 'B'); // the restarted A's link; idle until then
-  const cb = pair('C', 'B');
   const bt = pair('B', 'B#t');
   const flush = async (ms = 20) => {
     for (let i = 0; i < 4; i++) {
@@ -143,31 +140,12 @@ async function topology(opts: Opts = {}) {
       types: TYPES,
       rights: RUCD,
     });
-    // C may write A's runtime state (it reaches A only through B).
-    a.grants.grant({
-      grantee: 'C',
-      root: home('A'),
-      types: ['live'],
-      rights: RUCD,
-    });
     return a;
   };
   let a = startA(ab1.a);
-  const c = createMeshPeer({
-    identity: { peerId: 'C' },
-    transports: opts.withC ? [cb.a] : [],
-    ...cfg,
-  });
-  for (const rtype of TYPES) placed<Doc>(c, rtype, { parent });
-  c.grants.grant({
-    grantee: 'B',
-    root: home('A'),
-    types: ['live'],
-    rights: READ,
-  });
   const b = createMeshPeer({
     identity: { peerId: 'B' },
-    transports: [bSide(ab1.b), bSide(ab2.b), cb.b, bt.a],
+    transports: [bSide(ab1.b), bSide(ab2.b), bt.a],
     ...cfg,
   });
   for (const rtype of TYPES) placed<Doc>(b, rtype, { parent });
@@ -197,7 +175,6 @@ async function topology(opts: Opts = {}) {
       return a;
     },
     b,
-    c,
     t,
     ctl,
     flush,
@@ -219,7 +196,7 @@ async function topology(opts: Opts = {}) {
       await flush();
     },
     close() {
-      for (const p of [a, b, c, t]) p.close();
+      for (const p of [a, b, t]) p.close();
     },
   };
 }
@@ -275,7 +252,7 @@ describe('a complete snapshot (from the home)', () => {
   });
 
   it('keeps what changed here after the subscription went out: our write, or an op over another link', async () => {
-    const x = await topology({ withC: true });
+    const x = await topology({ withT: true });
     try {
       let wrote = false;
       x.ctl.onSub = () => {
@@ -283,16 +260,16 @@ describe('a complete snapshot (from the home)', () => {
         wrote = true;
         // Ours, applied before the snapshot arrives…
         x.live(x.b).create({ id: 'p1', x: 1 });
-        // …and C's (A lets C write there), which reaches B over its own
-        // link first; B passes it on to A.
-        x.live(x.c).create({ id: 'fromC', x: 1 });
+        // …and its tab's, which reaches B over another link; B passes it on
+        // to A.
+        x.live(x.t).create({ id: 'fromT', x: 1 });
       };
       await x.restartA();
       x.ctl.onSub = undefined;
       expect(wrote).toBe(true);
       expect(x.live(x.b).get('p1')).toMatchObject({ x: 1 });
-      expect(x.live(x.b).get('fromC')).toMatchObject({ x: 1 });
-      expect(x.live(x.a).get('fromC')).toMatchObject({ x: 1 });
+      expect(x.live(x.b).get('fromT')).toMatchObject({ x: 1 });
+      expect(x.live(x.a).get('fromT')).toMatchObject({ x: 1 });
     } finally {
       x.close();
     }
@@ -485,14 +462,14 @@ describe('unsubscribing and losing a grant', () => {
 
 describe('drops (DropMsg)', () => {
   it('a drop from a peer we do not subscribe to for those documents is ignored', async () => {
-    const x = await topology({ withC: true });
+    const x = await topology({ withT: true });
     try {
       x.note(x.a).create({ id: 'n1' });
       await x.flush();
-      // B subscribes to C for `live` only; C "drops" a note.
+      // B serves its tab, and subscribes to nothing there.
       (
         x.b as unknown as { onMessage(from: string, m: MeshMessage): void }
-      ).onMessage('C', { t: 'drop', docs: [{ rtype: 'note', id: 'n1' }] });
+      ).onMessage('B#t', { t: 'drop', docs: [{ rtype: 'note', id: 'n1' }] });
       await x.flush();
       expect(x.note(x.b).get('n1')).toBeDefined();
     } finally {

@@ -43,7 +43,9 @@ import type {
   BlobMoreMsg,
   MeshMessage,
 } from './wire.js';
-import { encode } from './wire.js';
+import type { NodeRef } from './sync.js';
+import { withoutBlobs } from './shapes.js';
+import { decodeFrame, encode, encodeFrame } from './wire.js';
 
 /** A reference to bytes, as it appears inside a document. */
 export interface BlobRef {
@@ -148,38 +150,6 @@ export interface BlobChunkHeader {
   mime: string;
 }
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-/** `[u32 BE header length][header JSON][payload]`. */
-export function encodeFrame(header: object, payload: Uint8Array): Uint8Array {
-  const h = enc.encode(JSON.stringify(header));
-  const out = new Uint8Array(4 + h.length + payload.length);
-  new DataView(out.buffer).setUint32(0, h.length);
-  out.set(h, 4);
-  out.set(payload, 4 + h.length);
-  return out;
-}
-
-export function decodeFrame(
-  frame: Uint8Array
-): { header: Record<string, unknown>; payload: Uint8Array } | null {
-  if (frame.length < 4) return null;
-  const len = new DataView(
-    frame.buffer,
-    frame.byteOffset,
-    frame.byteLength
-  ).getUint32(0);
-  if (4 + len > frame.length) return null;
-  try {
-    const header = JSON.parse(dec.decode(frame.subarray(4, 4 + len)));
-    if (!header || typeof header !== 'object') return null;
-    return { header, payload: frame.subarray(4 + len) };
-  } catch {
-    return null;
-  }
-}
-
 // --- store -------------------------------------------------------------------------
 
 /** A whole blob in memory (`fetch()`'s answer). */
@@ -225,6 +195,14 @@ export interface BlobStore {
   /** Start receiving a blob of `size` bytes. Throws
    *  `BlobError('too_large')` when the store has no room for it. */
   writer(size: number, mime: string): BlobWriter;
+  /** Which blobs saved document `doc` of this peer's home refers to, all of
+   *  them, held already or not; none: it doesn't any more, or was removed.
+   *  Said whenever that changes, and when `doc` is loaded, but not when it is
+   *  only unloaded. Keep a blob as long as some document refers to it, then for
+   *  its lifetime as any other. A store that outlasts the process keeps this
+   *  too: after a restart it hears of a document only once that is loaded.
+   *  Without it, what documents refer to ends like anything else. */
+  refer?(doc: NodeRef, hashes: readonly string[]): void;
 }
 
 /** A source over a `Blob` / `File` (browser or Node ≥ 18); slices are read
@@ -246,10 +224,14 @@ export function bytesSource(bytes: Uint8Array): BlobSource {
 }
 
 /** Shared LRU / TTL bookkeeping of the stores (the backend's disk store
- *  extends it too). */
+ *  extends it too). What a document refers to neither ends nor counts toward
+ *  `maxBytes`. */
 export abstract class LruStore<E extends { size: number; mime: string }> {
   protected readonly entries = new Map<string, E & { expiresAt: number }>();
   protected bytes = 0;
+  /** By document id, the blobs it refers to; by blob, how many refer to it. */
+  private readonly referred = new Map<string, ReadonlySet<string>>();
+  private readonly kept = new Map<string, number>();
   /** Bytes promised to writers that have not committed yet. */
   protected reserved = 0;
 
@@ -257,6 +239,23 @@ export abstract class LruStore<E extends { size: number; mime: string }> {
     protected readonly maxBytes: number,
     protected readonly now: () => number
   ) {}
+
+  refer({ id }: NodeRef, hashes: readonly string[]): void {
+    const had = this.referred.get(id) ?? new Set();
+    const now = new Set(hashes);
+    if (now.size) this.referred.set(id, now);
+    else this.referred.delete(id);
+    for (const h of now) if (!had.has(h)) this.kept.set(h, (this.kept.get(h) ?? 0) + 1);
+    for (const h of had) {
+      if (now.has(h)) continue;
+      const n = this.kept.get(h)! - 1;
+      if (n) this.kept.set(h, n);
+      else {
+        this.kept.delete(h);
+        this.extend(h, DEFAULT_BLOB_TTL_MS);
+      }
+    }
+  }
 
   stat(hash: string): BlobStat | undefined {
     const e = this.use(hash);
@@ -306,15 +305,21 @@ export abstract class LruStore<E extends { size: number; mime: string }> {
   }
 
   private evict(keep?: string): void {
+    let over = this.bytes + this.reserved - this.maxBytes;
+    if (over <= 0) return;
+    for (const h of this.kept.keys()) over -= this.entries.get(h)?.size ?? 0;
     for (const [h, e] of this.entries) {
-      if (this.bytes + this.reserved <= this.maxBytes) break;
-      if (h !== keep) this.drop(h, e);
+      if (over <= 0) break;
+      if (h === keep || this.kept.has(h)) continue;
+      over -= e.size;
+      this.drop(h, e);
     }
   }
 
   private sweep(): void {
     const now = this.now();
-    for (const [h, e] of this.entries) if (e.expiresAt <= now) this.drop(h, e);
+    for (const [h, e] of this.entries)
+      if (e.expiresAt <= now && !this.kept.has(h)) this.drop(h, e);
   }
 
   private drop(hash: string, e: E): void {
@@ -480,6 +485,9 @@ export interface BlobHost {
   /** May `peer` currently see this document (read any of it, or decide
    *  writes to it)? */
   canRead(peer: string, rtype: string, id: string): boolean;
+  /** Is `peer` this document's home, or the server it is reached through? What
+   *  it refers to is kept there. */
+  keeps?(peer: string, rtype: string, id: string): boolean;
   now(): number;
   uuid(): string;
 }
@@ -628,6 +636,11 @@ export class BlobService implements MeshBlobs {
   >();
   /** hash → serves passing on a fetch of ours that is still arriving. */
   private readonly pulls = new Map<string, Set<string>>();
+  /** By document id: the blobs it refers to, for the documents of this peer's
+   *  home it holds. */
+  private readonly referred = new Map<string, { doc: NodeRef; is: string }>();
+  /** Those of them that aren't here. */
+  private readonly missing = new Set<string>();
   /** Scans of outgoing messages, per message object (a fan-out sends one
    *  object to many peers). */
   private readonly scanned = new WeakMap<object, Map<string, BlobRef>>();
@@ -797,8 +810,13 @@ export class BlobService implements MeshBlobs {
     } else if (msg.t === 'op') {
       const refs = this.refsOf(msg, msg.data);
       if (!refs.size) return;
-      for (const hash of refs.keys())
+      const kept = this.host.keeps?.(peer, msg.rtype, msg.id);
+      for (const hash of refs.keys()) {
         this.allow(peer, hash, { doc: { rtype: msg.rtype, id: msg.id } });
+        // Asked last: who sent us the reference has it now.
+        const from = this.sources.get(hash) ?? [];
+        if (kept && !from.includes(peer)) this.sources.set(hash, [peer, ...from]);
+      }
     } else if (msg.t === 'mail') {
       const { body } = msg;
       if (!('data' in body)) return;
@@ -831,6 +849,7 @@ export class BlobService implements MeshBlobs {
       const list = (this.sources.get(hash) ?? []).filter((p) => p !== sender);
       list.push(sender);
       this.sources.set(hash, list.slice(-8));
+      if (this.missing.has(hash)) this.getMissing(hash);
     }
     if (this.sources.size > 4096) {
       const oldest = this.sources.keys().next().value;
@@ -943,6 +962,63 @@ export class BlobService implements MeshBlobs {
     f.chain.catch((e) => this.finish(h.rid, e as Error));
   }
 
+  /** Saved document `doc` of this peer's home is (now) this; undefined: gone.
+   *  Its blobs stay here from now on, so the ones that aren't are fetched. */
+  noteDoc(doc: NodeRef, body: unknown): void {
+    const refs = body === undefined ? [] : [...collectBlobRefs(body).keys()].sort();
+    const is = refs.join(' ');
+    if (is === (this.referred.get(doc.id)?.is ?? '')) return;
+    if (is) this.referred.set(doc.id, { doc, is });
+    else this.referred.delete(doc.id);
+    if (!this.store.refer) return;
+    this.store.refer(doc, refs);
+    for (const h of this.missing) if (!this.refersTo(h)) this.missing.delete(h);
+    for (const h of refs)
+      if (!this.missing.has(h) && !this.store.stat(h)) {
+        this.missing.add(h);
+        this.getMissing(h, true);
+      }
+  }
+
+  /** A saved document here that refers to `hash`, for which `ok`. */
+  private refersTo(
+    hash: string,
+    ok: (doc: NodeRef) => boolean = () => true
+  ): NodeRef | undefined {
+    for (const { doc, is } of this.referred.values())
+      if (is.includes(hash) && ok(doc)) return doc;
+    return undefined;
+  }
+
+  /** Document `id` isn't in memory any more, but still there. */
+  noteUnloaded(id: string): void {
+    this.referred.delete(id);
+  }
+
+  /** `peer` is linked: it may have what is missing. */
+  peerLinked(peer: string): void {
+    for (const h of this.missing)
+      if (this.candidates(h).includes(peer)) this.getMissing(h);
+  }
+
+  private getMissing(hash: string, first = false): void {
+    // (Who wrote the reference may put the bytes next.)
+    void Promise.resolve()
+      .then(() => this.ensure(hash))
+      .then(
+        () => this.missing.delete(hash),
+        (e) => {
+          const by = this.refersTo(hash);
+          if (!by) return;
+          if (this.store.stat(hash)) this.missing.delete(hash);
+          else if (first)
+            console.warn(
+              `[mesh] ${by.rtype} '${by.id}' refers to a blob that isn't here: ${(e as Error).message}`
+            );
+        }
+      );
+  }
+
   peerGone(peer: string): void {
     for (const [rid, f] of this.fetches)
       if (f.from === peer) this.finish(rid, new BlobError('unreachable'));
@@ -961,8 +1037,9 @@ export class BlobService implements MeshBlobs {
     let refs = this.scanned.get(key);
     if (!refs) {
       // Cheap pre-check on the encoding the transport makes anyway.
-      refs =
-        'data' in key || 'docs' in key
+      refs = withoutBlobs((key as { data?: unknown }).data)
+        ? new Map()
+        : 'data' in key || 'docs' in key
           ? encode(key as MeshMessage).includes('"$blob"')
             ? collectBlobRefs(value)
             : new Map()
@@ -986,14 +1063,16 @@ export class BlobService implements MeshBlobs {
   }
 
   private mayFetch(peer: string, hash: string): boolean {
-    const list = this.access.get(peer)?.get(hash);
-    if (!list) return false;
     const now = this.host.now();
-    return list.some((a) =>
+    const was = this.access.get(peer)?.get(hash)?.some((a) =>
       a.doc
         ? this.host.canRead(peer, a.doc.rtype, a.doc.id)
         : (a.expiresAt ?? 0) > now
     );
+    if (was) return true;
+    // What it may read here refers to it, though it wasn't sent that (its own
+    // write).
+    return !!this.refersTo(hash, (d) => this.host.canRead(peer, d.rtype, d.id));
   }
 
   /** Start sending `msg.hash` to `peer`: what the store holds (`st`), or,

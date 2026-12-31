@@ -59,8 +59,9 @@ export interface OpEnvelope {
   ch: string;
   /** opId — present when the writer wants the authority's ack. */
   ack?: string;
-  /** Its writer's signature (signing.ts): over all writes with an `ack` it sent
-   *  together, on each of them; a move or removal without one has its own. Whoever passes one on leaves it as it came. */
+  /** Its writer's signature (signing.ts), on the way to the document's home:
+   *  over all writes with an `ack` it sent together, on each of them; one
+   *  without has its own. Whoever passes one on leaves it as it came. */
   sig?: string;
   /** With `sig`: what to add to its clock fields (`ModelDecl.clockFields`) to
    *  have them on the sender's clock, since they still are on the writer's. */
@@ -125,6 +126,10 @@ export interface SnapshotDoc {
   by?: string;
   /** Its values on other channels. */
   layers?: Record<string, LayerWrite[]>;
+  /** Kept free, and not looked at: a signature of the document's home over it,
+   *  with its algorithm's name like every other (`ed25519:…`). It is what a
+   *  document needs to be taken from anybody else than its home. */
+  sig?: string;
 }
 
 export interface SnapshotTombstone {
@@ -172,6 +177,16 @@ export interface SubOkMsg {
   /** The subscriber already gets that unit, by this subscription of its:
    *  `docs` is empty. (This one itself: only what is `above` changed.) */
   same?: string;
+}
+
+/** What documents sit below that the receiver isn't shown, but has documents
+ *  under (of a type it wasn't granted or doesn't subscribe). Comes before the
+ *  first of those, and again when something above changes. */
+export interface AboveMsg {
+  t: 'above';
+  /** `up`: from nearest to the home `of` is in, which ends it. What no grant of
+   *  the receiver covers is left out. */
+  docs: { of: NodeRef; up: NodeRef[] }[];
 }
 
 export interface SubErrMsg {
@@ -397,8 +412,9 @@ export interface MailMsg {
 
 export type MailBody =
   /** A message for the mailbox. `waitMs`: a request, whose sender waits that
-   *  long. `sig`: its sender's signature (signing.ts), which the home checks; one
-   *  that may get lost (`noAck`) has none. */
+   *  long. `sig`: its sender's signature (signing.ts), which the home checks,
+   *  unless the mailbox's channel isn't signed. `noAck`: it may get lost, and
+   *  only a refusal is said. */
   | {
       k: 'send';
       type: string;
@@ -474,7 +490,27 @@ export interface VersionMsg {
  *  their meaning that an older peer would misread. */
 export const MESH_PROTOCOL = 7;
 
+/** One value of a shape: where it is (keys of objects, indices of arrays;
+ *  first the path, in a list of writes), and how it is sent: a number in 8
+ *  bytes or, rounded to that by its writer, 4 (`f`); as JSON; or not at all,
+ *  being always the same. */
+export type ShapeCol =
+  | [at: (string | number)[], as: 'n' | 'f' | 'j']
+  | [at: (string | number)[], as: 'c', is: unknown];
+
+/** What the frames say that `of` numbers `n` (shapes.ts). Before the first of
+ *  them on a link. */
+export interface ShapeMsg {
+  t: 'shape';
+  of: string;
+  n: number;
+  /** The data is a list of writes. */
+  list?: boolean;
+  cols: ShapeCol[];
+}
+
 export type MeshMessage =
+  | ShapeMsg
   | TxMsg
   | DropMsg
   | GoneMsg
@@ -493,6 +529,7 @@ export type MeshMessage =
   | OpEnvelope
   | SubscribeMsg
   | SubOkMsg
+  | AboveMsg
   | SubErrMsg
   | UnsubMsg
   | AckMsg
@@ -514,4 +551,38 @@ export function encode(msg: MeshMessage): string {
     encoded.set(msg, s);
   }
   return s;
+}
+
+// --- binary frames ----------------------------------------------------------------
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/** `[u32 BE header length][header JSON][payload]`. */
+export function encodeFrame(header: object, payload: Uint8Array): Uint8Array {
+  const h = enc.encode(JSON.stringify(header));
+  const out = new Uint8Array(4 + h.length + payload.length);
+  new DataView(out.buffer).setUint32(0, h.length);
+  out.set(h, 4);
+  out.set(payload, 4 + h.length);
+  return out;
+}
+
+export function decodeFrame(
+  frame: Uint8Array
+): { header: Record<string, unknown>; payload: Uint8Array } | null {
+  if (frame.length < 4) return null;
+  const len = new DataView(
+    frame.buffer,
+    frame.byteOffset,
+    frame.byteLength
+  ).getUint32(0);
+  if (4 + len > frame.length) return null;
+  try {
+    const header = JSON.parse(dec.decode(frame.subarray(4, 4 + len)));
+    if (!header || typeof header !== 'object') return null;
+    return { header, payload: frame.subarray(4 + len) };
+  } catch {
+    return null;
+  }
 }

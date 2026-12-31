@@ -10,7 +10,7 @@ and persist from `onCommitted`.
 
 | Package | What |
 |---|---|
-| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels as layers of a document, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). Mailboxes (`peer.mailboxes`: messages consumed once, requests, queues). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
+| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels as layers of a document, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control; kept at a document's home as long as something saved refers to them). Mailboxes (`peer.mailboxes`: messages consumed once, requests, queues). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
 | `@fennsorenn/mesh-transports` | `./wsServer` (Node, `ws`), `./wsClient` (browser), `./webrtc` (tab↔tab, doubling redial backoff capped by `maxRedialMs`), `./browser` (`browserTransports`: both for a tab), `./pacing` (`BinaryPacer` for binary frames) |
 | `@fennsorenn/mesh-react` | React hooks (`useMeshDoc`, `useMeshField`, …) |
 | `@fennsorenn/mesh-svelte` | Svelte 5 rune bindings (`meshDoc(...).current`, `meshField`, …) |
@@ -137,6 +137,19 @@ lamps.set('l1', 'level', 5);                         // the commit ends the prev
 - `defineChannel(name, { type, ...overrides })` makes one of your own from the
   settings of a built-in one. Without `channels` a model has `committed` and
   `preview`.
+- Writes are signed by who makes them, and checked by the home. For a stream that
+  can't afford it, a channel says `signed: false`: its values are then only as
+  trustworthy as the servers they pass through.
+- Values that keep their keys (a pose) are sent as binary frames, by themselves.
+  `@wire` on a field adjusts that:
+
+  ```ts
+  @wire({ precision: 'float32' }) @field('json') pose!: Pose;
+  ```
+
+  This rounds its numbers on channels that aren't saved; saved values stay exact.
+  `mode: 'json' | 'binary'` forces one or the other, `keepOrder: true` keeps the
+  order of an object's keys.
 - `layers(id, path)` lists what each channel has, `isLive(id, path)` tells
   whether something lies over the document, `resolve(id, path, fn)` combines them.
 - A document lives on the channel it was created on. `save(id)` saves one that

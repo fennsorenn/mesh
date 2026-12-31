@@ -110,6 +110,10 @@ export class WsBackendTransport implements MeshTransport {
             if (ws.readyState === WebSocket.OPEN)
               ws.send(frame as BufferSource);
           },
+          sendFrame: (frame: Uint8Array) => {
+            if (ws.readyState === WebSocket.OPEN)
+              ws.send(frame as BufferSource);
+          },
         };
         this.announced = true;
         this.handlers?.peerConnected(this.opts.serverPeerId, link);

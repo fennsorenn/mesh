@@ -7,7 +7,7 @@
  * dial, and the offer/answer travel through the mesh (tab → server → server →
  * tab) as signals.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   createLoopbackPair,
   createMeshPeer,
@@ -225,6 +225,30 @@ describe('WebRtcTransport', () => {
     expect(got.bytes).toEqual(bytes);
     expect(FakeChannel.binarySent).toBeGreaterThan(before);
   });
+
+  it('values that keep their keys go as binary frames, on the lossy channel', async () => {
+    const t = world();
+    t.s1Docs.create({ id: 'd1', x: 1 }, under);
+    await t.settle();
+    await t.s2.subscribe(sub);
+    await t.a.subscribe(sub);
+    await t.b.subscribe(sub);
+    await t.settle();
+    const sent: string[] = [];
+    const send = FakeChannel.prototype.send;
+    FakeChannel.prototype.send = function (data) {
+      if (typeof data !== 'string') sent.push(this.label);
+      send.call(this, data);
+    };
+    onTestFinished(() => void (FakeChannel.prototype.send = send));
+    const pose = (i: number) => ({ a: i, b: i / 3, c: [i, 'x'] });
+    for (let i = 0; i < 6; i++)
+      t.a.collection(Doc).set('d1', 'pose', pose(i), { channel: 'preview' });
+    await t.settle();
+    expect((t.bDocs.get('d1') as any)?.pose).toEqual(pose(5));
+    expect(sent).toEqual(['mesh-lossy', 'mesh-lossy', 'mesh-lossy', 'mesh-lossy']);
+  });
+
   it('the link goes when the share does', async () => {
     const t = world();
     await t.settle();

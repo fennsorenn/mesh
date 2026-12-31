@@ -221,6 +221,10 @@ export class WebRtcTransport implements MeshTransport {
           if (ch.readyState === 'open') ch.send(encode(m));
         },
         sendBinary: (frame: Uint8Array) => pacer.send(frame),
+        sendFrame: (frame: Uint8Array, lossy: boolean) => {
+          const ch = lossy && link.lossy?.readyState === 'open' ? link.lossy : dc;
+          if (ch.readyState === 'open') ch.send(frame as Uint8Array<ArrayBuffer>);
+        },
       });
     };
     dc.onclose = () => {
@@ -234,7 +238,7 @@ export class WebRtcTransport implements MeshTransport {
       if (!link.announced) return;
       if (typeof e.data !== 'string') {
         const frame = asBytes(e.data);
-        if (frame && dc === link.reliable) this.handlers?.binary?.(id, frame);
+        if (frame) this.handlers?.binary?.(id, frame);
         return;
       }
       let msg: MeshMessage;

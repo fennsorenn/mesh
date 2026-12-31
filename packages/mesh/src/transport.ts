@@ -16,13 +16,17 @@ export interface PeerLink {
   /** Reliable, ordered with `send`: one binary frame (blob bytes, see
    *  blobs.ts). A transport paces these itself under backpressure. */
   sendBinary?(frame: Uint8Array): void;
+  /** One message as a binary frame (values, see shapes.ts): in order with
+   *  `send`, or, if `lossy`, as `sendLossy` would (any order, may get lost).
+   *  Not paced. Without it, values are sent as JSON. */
+  sendFrame?(frame: Uint8Array, lossy: boolean): void;
 }
 
 export interface TransportHandlers {
   peerConnected(peerId: string, link: PeerLink): void;
   peerDisconnected(peerId: string): void;
   message(peerId: string, msg: MeshMessage): void;
-  /** A binary frame arrived (see `PeerLink.sendBinary`). */
+  /** A binary frame arrived (see `PeerLink.sendBinary` and `sendFrame`). */
   binary?(peerId: string, frame: Uint8Array): void;
   /** For transports that dial peers themselves (direct links): whom to dial,
    *  and a channel to them for link setup before the link exists. */

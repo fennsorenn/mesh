@@ -460,7 +460,7 @@ describe('relay carries the validated (localized) doc to subscribers', () => {
     // localization), and T (B's "tab") subscribes to B. T must see B's
     // re-scoped projectId, not A's.
     const ab = createLoopbackPair('A', 'B');
-    const bt = createLoopbackPair('B', 'T');
+    const bt = createLoopbackPair('B', 'B#t');
     const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [ab.a] });
     const b = createMeshPeer({
       models: placedModels({
@@ -472,7 +472,7 @@ describe('relay carries the validated (localized) doc to subscribers', () => {
       identity: { peerId: 'B' },
       transports: [ab.b],
     });
-    const t = createMeshPeer({ models: MODELS, identity: { peerId: 'T' }, transports: [bt.b] });
+    const t = createMeshPeer({ models: MODELS, identity: { peerId: 'B#t' }, transports: [bt.b] });
     b.addTransport(bt.a);
 
     interface Doc {
@@ -497,7 +497,7 @@ describe('relay carries the validated (localized) doc to subscribers', () => {
     });
     // B lets T do everything with what it holds of A's tree.
     b.grants.grant({
-      grantee: 'T',
+      grantee: 'B#t',
       root: home('A'),
       types: ['node'],
       rights: RUCD,
