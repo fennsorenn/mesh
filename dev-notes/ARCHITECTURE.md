@@ -32,6 +32,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Wire (0.4, M8): signing, ids of hidden parents, blob lifetime, wire shapes (values that keep their keys as binary frames, `@wire`) | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` | implemented (on dev, unreleased) | [signing](modules/mesh.md#signed-writes), [hidden parents](modules/mesh.md#parents-the-subscriber-isnt-shown), [blobs](modules/mesh.md#blobs), [wire shapes](modules/mesh.md#wire-shapes) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
+| Storage adapters (0.4, M9): optional package for peers that store their tree; one generic JSON table (`/json`) or one table per document type (`/typed`) | `@fennsorenn/mesh-storage` (new) | WIP (on `feature/mesh-0.4-storage`, nothing built yet) | [modules/mesh.md](modules/mesh.md#storage-adapters) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
 | TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
@@ -76,6 +77,10 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
 ## Key decisions
 
 - Durability is never in the package (hydrate + tap) — apps own storage.
+- Storage adapters are one optional package outside the core. The mesh's own facts
+  decide what is stored where, and the app passes a small SQL interface, so there
+  is no new dependency (**decided**, user, 2026-12-31;
+  [details](modules/mesh.md#storage-adapters)).
 - The parent is mesh-managed, not an app field; models list allowed parent types
   as plain data, and a document that names no parent goes under the writing
   peer's home (**decided**, user, 2026-12-30).

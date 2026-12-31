@@ -21,6 +21,9 @@ shapes](#wire-shapes).
 **0.4, phase M3 (on `dev`):** a channel is
 a layer of a document. See [Channels and layers](#channels-and-layers).
 
+**0.4, phase M9 (WIP, on `feature/mesh-0.4-storage`):** storage adapters, in a new
+package. See [Storage adapters](#storage-adapters).
+
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
 whitelist grants checked per document at one egress point, and an ack lifecycle
@@ -278,6 +281,9 @@ documents.
 - `useMeshStatus(peer)`, `useCanWrite(peer, collection)`,
   `useMeshCanWrite(collection)` — connection/ack status and reachability of
   the deciding peer.
+
+**`@fennsorenn/mesh-storage`** (WIP, 0.4 M9, not built yet) — storage adapters,
+subpaths `/json` and `/typed`. See [Storage adapters](#storage-adapters).
 
 **`@fennsorenn/mesh-transports`** — transport implementations, one subpath
 export each (no root export, so `ws` stays out of browser bundles):
@@ -3131,6 +3137,41 @@ residency this repo had before 4f4fa8b. **Decided** design points (user,
   without taps, tombstones or messages; its ancestors become incomplete;
   `onUnload` fires.
 - **Removals** don't load what they remove (see [Removals](#removals)).
+
+## Storage adapters
+
+**Status:** WIP (0.4, M9). Nothing of the package exists yet; this is what is
+**decided** (user, 2026-12-31).
+
+`@fennsorenn/mesh-storage` is an optional package outside the core, for peers that
+store their tree. Two adapters over a shared part:
+
+- `/json`: one generic table of JSON documents (rpg_manager's shape).
+- `/typed`: one table per document type (vspark's shape). The columns are derived
+  from the fields of the [model class](#model-classes). A type can override that:
+  rename columns, or bring its own load, save and delete, e.g. for a document that
+  spans several tables. These settings live on the server's side, not in the model
+  class, which browsers share.
+
+**What is stored where** follows from what the mesh knows, with no rule per type:
+
+| Document | Stored in |
+|---|---|
+| saved, of this server's home | its type's table |
+| mounted from another server (cached) | a cache table |
+| anything else | not stored |
+
+An app that wants to refuse a document does so in its check.
+
+**Database access** goes through a small SQL interface the app passes: run, query
+and transaction, synchronous or asynchronous, for SQLite or Postgres. The package
+adds no dependency. It gives its table definitions as SQL, for the app's own
+migrations.
+
+What other sections leave to M9: [mailbox queues](#mailboxes), [blob
+references](#blobs) that outlast the process, and [removing
+subtrees](#moving-and-removing-subtrees) that are partly in storage.
+Older draft: [store-adapters.md](../plans/store-adapters.md).
 
 ## Not in the code since 4f4fa8b
 
