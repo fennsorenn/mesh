@@ -30,7 +30,7 @@ import { rawSigner } from './raw.js';
 const MODELS = placedModels({
   doc: {},
   other: {},
-  cmd: { channels: ['control'] },
+  cmd: { message: true },
 });
 
 interface Doc {
@@ -243,23 +243,29 @@ describe('link state', () => {
     expect(t.bDocs.get('d1')?.x).toBe(9);
   });
 
-  it('an addressed message takes the direct link when there is one', async () => {
+  it("a message to a mailbox of the other end takes the direct link when there is one", async () => {
     const t = await shared();
-    const aCmds = colOf<Doc>(t.a, 'cmd');
-    const bCmds = colOf<Doc>(t.b, 'cmd');
-    colOf<Doc>(t.s1, 'cmd');
-    colOf<Doc>(t.s2, 'cmd');
-    t.s1.grants.grant(grant('S2', 'cmd', { read: true }));
+    // (B isn't linked to S1, whose word on A's key it would need.)
+    t.b.grants.grant({
+      ...grant('S1#a', 'cmd', { create: true }, 'S2#b'),
+      key: t.a.keys.public,
+    });
+    const got: string[] = [];
+    t.b.mailboxes.create('cmd', { id: 'box' }).subscribe((m) => void got.push(m.id));
+    const box = t.a.mailboxes.open('cmd', 'box', { home: 'S2#b' });
+    const ways = () =>
+      t.atB.filter(({ msg }) => msg.t === 'mail').map(({ from }) => from);
+    const relayed = box.send({ id: 'one' }).ack;
+    await t.flush();
+    expect(await relayed).toEqual({ status: 'acked' });
+    expect(ways()).toEqual(['S2']);
     t.linkDirect();
     await t.flush();
-    const got: unknown[] = [];
-    bCmds.observe('**', (c) => got.push(c.doc));
     t.atB.length = 0;
-    aCmds.set('go', '', { id: 'go' }, { channel: 'control', to: 'S2#b' });
+    void box.send({ id: 'two' });
     await t.flush();
-    expect(got).toHaveLength(1);
-    expect(arrived(t.atB, 'S1#a', 'S1#a', 'control')).toBe(1);
-    expect(arrived(t.atB, 'S2', 'S1#a', 'control')).toBe(0);
+    expect(ways()).toEqual(['S1#a']);
+    expect(got).toEqual(['one', 'two']);
   });
 });
 
@@ -289,8 +295,7 @@ describe('direct links and grants', () => {
       data: 666,
       origin: 'S3#c',
       ch: 'preview',
-      qe: 1,
-      q: 1,
+      v: { t: Date.now(), c: 0, n: 'S3#c' },
     };
     lb.a.start({
       peerConnected: (_id, link) => link.send(forged),

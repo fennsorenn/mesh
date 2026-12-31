@@ -47,14 +47,6 @@ export interface WriteHandle {
   ack: Promise<WriteOutcome>;
 }
 
-/** How a {@link Collection.request} ended. Delivery is at most once, so a
- *  request that is lost or never answered ends in `timeout`. */
-export type RequestOutcome =
-  | { status: 'replied'; data: unknown }
-  | { status: 'timeout' }
-  | { status: 'unreachable' }
-  | { status: 'error'; reason: string };
-
 export interface WriteOpts {
   /** The channel to write on (channels.ts). Default: the one the document is
    *  based on; for a new document, the lowest its type lists. */
@@ -68,9 +60,6 @@ export interface WriteOpts {
    *  edit. Such a write still replicates, persists and acks exactly as normal —
    *  the only thing it skips is the undo entry. */
   undo?: boolean;
-  /** Deliver to this one participant only (on `control`: commands are
-   *  addressed, state is shared). Routed toward it and applied only there. */
-  to?: string;
 }
 
 /** Where a document goes: a parent and one position under it (`at`, `before`
@@ -137,6 +126,10 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
   /** No document of this type itself: only a base for others. Creating one
    *  is refused, on every peer. */
   abstract?: boolean;
+  /** Its instances are messages: sent to a mailbox (mailbox.ts), never documents
+   *  in the tree. `parents` says where its mailboxes may sit, `channels` which
+   *  they may use (default `['runtime']`). */
+  message?: boolean;
   /** The types a document of this one may sit under. A document's parent
    *  is mesh-managed: given at `create`, read through `peer.tree`, never an
    *  app field. A create or move under any other type is refused. Default:
@@ -144,8 +137,8 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
    *  decides a write is the home the document's tree ends at. */
   parents?: readonly string[];
   /** Keep a sibling order (default true): every document gets an order key
-   *  among all children of its parent, whatever their type. Always off for a
-   *  type that only carries commands. */
+   *  among all children of its parent, whatever their type. Always off for
+   *  messages. */
   ordered?: boolean;
   /** Checks — and may correct — the document a committed write would leave
    *  behind. It always receives the whole composed document, whatever shape
@@ -250,12 +243,6 @@ export interface LocalWrite {
   partOf?: { v?: HLC };
   /** hydration: apply with this restored stamp; never acked; taps skip it. */
   hydrateV?: HLC;
-  /** addressed delivery (see WriteOpts.to). */
-  to?: string;
-  /** request id (set by the peer for Collection.request). */
-  mid?: string;
-  /** reply to request `re` (Collection.reply). */
-  re?: string;
 }
 
 /** A document of a removed subtree, as it was. */
@@ -274,11 +261,6 @@ export interface PeerCore {
   now(): number;
   readonly channels: ChannelRegistry;
   localWrite<T extends object>(col: Collection<T>, w: LocalWrite): WriteHandle;
-  request<T extends object>(
-    col: Collection<T>,
-    w: LocalWrite,
-    timeoutMs: number
-  ): Promise<RequestOutcome>;
   connected(peerId: string): boolean;
   /** Who decides a committed write to (col, id): 'self' or a peer address. */
   deciderFor(col: Collection<any>, id?: string): string;
@@ -382,19 +364,17 @@ export class Collection<T extends object> {
     this.asInstances = !!cfg.instances && !!cfg.ctor;
   }
 
-  /** @internal Does it hold documents (or only carry commands)? */
+  /** @internal Does it hold documents? Those of a message type go to mailboxes
+   *  (mailbox.ts) and are none. */
   get stores(): boolean {
-    return this.order.main !== undefined;
+    return !this.cfg.message;
   }
 
   /** The channel document `id` is based on: the one it was created on, or
    *  saved to since. For one that isn't held, the one a new document gets. */
   baseOf(id: string): string {
     const m = this.holder(id) ?? this;
-    const ch = m.replica.baseOf(id) ?? m.order.main;
-    if (ch === undefined)
-      throw new Error(`${this.rtype}: carries commands, holds no documents`);
-    return ch;
+    return m.replica.baseOf(id) ?? m.order.main;
   }
 
   /** @internal Is `id` held, and saved: based on a persisted channel? */
@@ -601,7 +581,6 @@ export class Collection<T extends object> {
       at: placeOpts(opts),
       channel: m.writeChannel(opts),
       undo: opts?.undo,
-      to: opts?.to,
     });
   }
 
@@ -618,7 +597,7 @@ export class Collection<T extends object> {
         op: 'upsert',
         id,
         data: doc,
-        channel: m.requireMain('save'),
+        channel: m.order.main,
         undo: opts?.undo,
       });
     });
@@ -638,8 +617,7 @@ export class Collection<T extends object> {
         data: gone ? writes : data,
         channel,
         undo: opts?.undo,
-        to: opts?.to,
-      });
+        });
     });
   }
 
@@ -659,8 +637,7 @@ export class Collection<T extends object> {
         data: whole ? m.plain(value) : write?.gone ? [write] : value,
         channel,
         undo: opts?.undo,
-        to: opts?.to,
-      });
+        });
     });
   }
 
@@ -703,38 +680,6 @@ export class Collection<T extends object> {
     );
   }
 
-  /** Send `data` to one participant on a command channel (default
-   *  `control`) and await its answer. The receiver sees the op with
-   *  `change.request` set and answers with {@link reply}. */
-  request(
-    id: string,
-    data: unknown,
-    opts: { to: string; channel?: string; timeoutMs?: number; parent?: NodeRef }
-  ): Promise<RequestOutcome> {
-    const channel = opts.channel ?? 'control';
-    this.requireMessage(channel, 'request');
-    return this.peer.request(
-      this,
-      { op: 'upsert', id, data, channel, to: opts.to, at: placeOpts(opts) },
-      opts.timeoutMs ?? 5000
-    );
-  }
-
-  /** Answer a request (a change carrying `request`) with `data`. */
-  reply(change: AppliedChange<T>, data: unknown): void {
-    if (!change.request)
-      throw new Error(`${this.rtype}: change is not a request`);
-    const m = this.members.find((x) => x.rtype === change.rtype) ?? this;
-    this.peer.localWrite(m, {
-      op: 'upsert',
-      id: change.id,
-      data,
-      channel: change.channel,
-      to: change.request.from,
-      re: change.request.mid,
-    });
-  }
-
   /** Remove `id` and everything below it, of whatever type and channel, on
    *  every peer. One write, one undo step, decided by the home of the tree,
    *  which also takes what this peer can't see; only `delete` on `id` itself
@@ -747,8 +692,7 @@ export class Collection<T extends object> {
         id,
         channel: m.removeChannel(opts, id),
         undo: opts?.undo,
-        to: opts?.to,
-      })
+        })
     );
   }
 
@@ -774,7 +718,7 @@ export class Collection<T extends object> {
       op: 'upsert',
       id,
       data: m.plain(doc),
-      channel: m.requireMain('put'),
+      channel: m.order.main,
       hydrateV: opts.v,
       place: opts.place,
     });
@@ -790,7 +734,7 @@ export class Collection<T extends object> {
     this.peer.localWrite(this, {
       op: 'remove',
       id,
-      channel: this.requireMain('putTombstone'),
+      channel: this.order.main,
       hydrateV: v,
     });
     if (ancestors?.length) this.peer.noteRemoved(id, [id, ...ancestors]);
@@ -860,30 +804,10 @@ export class Collection<T extends object> {
     id: string,
     path: string | undefined,
     data: unknown,
-    v: HLC | undefined,
+    v: HLC,
     meta: ApplyMeta,
     place?: Place
   ): AppliedChange<T> | null {
-    if (v === undefined) {
-      // A command: delivered to observers, never kept. Its document is placed
-      // by the parent the op names, so subtree subscriptions and grants match
-      // it; the peer takes the entry out again once the op has been routed.
-      if (place && !this.replica.has(id))
-        this.peer.placeUnstored(this.rtype, id, place);
-      const { by: _by, via: _via, ...about } = meta;
-      const change: AppliedChange<T> = {
-        op: 'message',
-        rtype: this.rtype,
-        id,
-        path: path ?? '',
-        doc: (path
-          ? setPath(this.replica.raw(id) ?? {}, path, data)
-          : data) as T,
-        ...about,
-      };
-      this.notify(change);
-      return change;
-    }
     let change: AppliedChange<T> | null;
     let preChain: string[] | undefined;
     const had = this.replica.has(id);
@@ -1006,7 +930,6 @@ export class Collection<T extends object> {
     if (
       !this.order.persisted(change.channel) ||
       change.op === 'layer' ||
-      change.op === 'message' ||
       change.hydrate ||
       change.restored
     )
@@ -1154,16 +1077,11 @@ export class Collection<T extends object> {
     const ch =
       opts?.channel !== undefined
         ? channelName(opts.channel)
-        : id !== undefined && this.stores
+        : id !== undefined
           ? this.baseOf(id)
           : this.order.main;
-    if (!ch)
-      throw new Error(
-        `${this.rtype}: carries commands only — pass an explicit { channel }`
-      );
     if (!this.allowedChannels.includes(ch))
       throw new Error(`${this.rtype}: channel '${ch}' not allowed`);
-    if (opts?.to !== undefined) this.requireMessage(ch, 'an addressed write');
     return ch;
   }
 
@@ -1178,21 +1096,6 @@ export class Collection<T extends object> {
     return this.baseOf(id);
   }
 
-  /** Addressing belongs to commands: shared state is never per-recipient. */
-  private requireMessage(ch: string, what: string): void {
-    if (!this.allowedChannels.includes(ch))
-      throw new Error(`${this.rtype}: channel '${ch}' not allowed`);
-    if (!this.peer.channels.get(ch)?.message)
-      throw new Error(
-        `${this.rtype}: ${what} needs a command channel; '${ch}' carries state`
-      );
-  }
-
-  private requireMain(what: string): string {
-    if (!this.order.main)
-      throw new Error(`${this.rtype}: ${what}: it holds no documents`);
-    return this.order.main;
-  }
 }
 
 function refused(reason: string): WriteHandle {

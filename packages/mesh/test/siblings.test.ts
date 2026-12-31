@@ -118,8 +118,8 @@ class DirectNet {
 
 const parent = homeParent('S');
 const models = {
-  doc: { channels: ['committed', 'runtime', 'preview', 'control'], parent },
-  locked: { channels: ['committed', 'preview', 'control'], parent },
+  doc: { channels: ['committed', 'runtime', 'preview'], parent },
+  locked: { channels: ['committed', 'preview'], parent },
 };
 const peers: MeshPeer[] = [];
 afterEach(() => {
@@ -158,8 +158,8 @@ function world(
     types: ['locked'],
     rights: { read: true },
   });
-  colOf<Doc>(s, 'doc');
-  colOf<Doc>(s, 'locked');
+  colOf<Doc>(s, 'doc').create({ id: 'm', n: 0 });
+  let streamed = 0;
   const tab = (name: string) => {
     const id = `S#${name}`;
     const lb = createLoopbackPair('S', id, { delayMs: opts.legMs ?? 15 });
@@ -184,7 +184,7 @@ function world(
     [a, b].map((t) =>
       t.peer.subscribe({
         types: ['doc', 'locked'],
-        channels: ['runtime', 'preview', 'control'],
+        channels: ['runtime', 'preview'],
       })
     )
   );
@@ -194,16 +194,16 @@ function world(
       await net.flush();
     }
   };
-  /** A sends `n` addressed control messages to B; resolves with how many B
-   *  got and how many took the direct link. */
+  /** A streams `n` values of a document to B; resolves with how many B got and
+   *  how many took the direct link. */
   const stream = async (n: number) => {
     const got: string[] = [];
     const off = b.docs.observe('**', (c) => {
-      if (c.channel === 'control') got.push(c.origin);
+      if (c.id === 'm' && c.channel === 'preview') got.push(c.origin);
     });
     const before = net.seen.length;
     for (let i = 0; i < n; i++)
-      a.docs.set('m', '', { id: 'm', n: i }, { channel: 'control', to: 'S#b' });
+      a.docs.set('m', 'n', ++streamed, { channel: 'preview' });
     await flush();
     off();
     const direct = net.seen
@@ -236,7 +236,7 @@ describe('sibling direct links', () => {
     expect(t.net.linked('S#a', 'S#b')).toBe(false);
   });
 
-  it('a costly relay with a stream links the pair; addressed traffic then goes direct', async () => {
+  it('a costly relay with a stream links the pair; its values then go direct', async () => {
     const t = world();
     await t.measured();
     const first = await t.stream(10);
@@ -250,7 +250,7 @@ describe('sibling direct links', () => {
     expect(next.direct).toBe(5);
   });
 
-  it('a one-off command or a shared collection links nobody', async () => {
+  it('a value or two or a shared collection links nobody', async () => {
     const t = world();
     await t.measured();
     await t.stream(2);
@@ -401,7 +401,7 @@ describe('sibling direct links', () => {
     const c = t.tab('c');
     await t.measured();
     await t.stream(10);
-    c.docs.set('m', '', { id: 'm' }, { channel: 'control', to: 'S#a' });
+    c.docs.set('m', 'n', -1, { channel: 'preview' });
     await t.flush();
     expect(t.net.linked('S#a', 'S#b')).toBe(true);
     expect(t.net.linked('S#a', 'S#c')).toBe(false);

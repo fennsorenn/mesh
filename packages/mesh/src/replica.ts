@@ -55,14 +55,12 @@ export interface ApplyMeta {
   hydrate?: boolean;
   /** local rollback of an unacked optimistic write — taps skip it too. */
   restored?: boolean;
-  /** this op is a request: answer it with `Collection.reply(change, data)`. */
-  request?: { mid: string; from: string };
 }
 
 export interface AppliedChange<T> {
   /** `layer`: values on a channel above (or below) the document's base were
-   *  written, cleared, or went; `message`: a command, not kept. */
-  op: DocOp | 'message';
+   *  written, cleared, or went. */
+  op: DocOp;
   /** The document's type: in a base class's collection, which one it is. */
   rtype: string;
   id: string;
@@ -89,8 +87,6 @@ export interface AppliedChange<T> {
   /** remove only: the removed doc's ancestor ids, nearest first, as they were
    *  before the removal (a durable peer persists them with the tombstone). */
   ancestors?: string[];
-  /** this op is a request: answer it with `Collection.reply(change, data)`. */
-  request?: { mid: string; from: string };
   /** remove only: the document was forgotten locally, not removed — no
    *  stamp, no tombstone; it still exists wherever its home holds it. This
    *  peer stopped holding it because nothing covers it any more: an
@@ -1332,13 +1328,11 @@ function metaFields(meta: ApplyMeta): {
   channel: string;
   hydrate?: boolean;
   restored?: boolean;
-  request?: { mid: string; from: string };
 } {
   return {
     origin: meta.origin,
     channel: meta.channel,
     hydrate: meta.hydrate,
     restored: meta.restored,
-    ...(meta.request ? { request: meta.request } : {}),
   };
 }

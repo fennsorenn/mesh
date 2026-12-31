@@ -27,7 +27,7 @@ import type { Collection } from '../src/collection.js';
 import { home, homeParent, placed, placedModels } from './grantShapes.js';
 import { colOf } from './declare.js';
 
-const MODELS = placedModels({ cue: { channels: ['control'] }, doc: {}, cmd: { channels: ['control'] } });
+const MODELS = placedModels({ cue: { message: true }, doc: {} });
 
 interface Doc {
   id: string;
@@ -63,7 +63,7 @@ const under = (server: string, rtype: string) => ({
   types: [rtype],
 });
 
-/** Server S with tabs S#t1, S#t2; `cue` on control, `doc` committed. */
+/** Server S with tabs S#t1, S#t2; a mailbox of `cue`, `doc` committed. */
 function star(opts: { now?: () => number; store?: BlobStore } = {}) {
   const s = createMeshPeer({
     models: MODELS,
@@ -73,7 +73,7 @@ function star(opts: { now?: () => number; store?: BlobStore } = {}) {
     blobStore: opts.store,
   });
   const parent = homeParent('S');
-  const sCue = placed<Doc>(s, 'cue', { parent });
+  const cues = s.mailboxes.create('cue', { id: 'cues' });
   const sDoc = placed<Doc>(s, 'doc', { parent });
   const gids: Record<string, string> = {};
   for (const rtype of ['cue', 'doc'])
@@ -84,7 +84,7 @@ function star(opts: { now?: () => number; store?: BlobStore } = {}) {
     });
   const flushes: (() => Promise<void>)[] = [];
   const tabs: Record<string, MeshPeer> = {};
-  const cols: Record<string, { cue: Collection<Doc>; doc: Collection<Doc> }> =
+  const cols: Record<string, { doc: Collection<Doc> }> =
     {};
   for (const name of ['t1', 't2']) {
     const id = `S#${name}`;
@@ -96,7 +96,6 @@ function star(opts: { now?: () => number; store?: BlobStore } = {}) {
       transports: [lb.b],
     });
     cols[name] = {
-      cue: placed<Doc>(peer, 'cue', { parent }),
       doc: placed<Doc>(peer, 'doc', { parent }),
     };
     tabs[name] = peer;
@@ -106,10 +105,14 @@ function star(opts: { now?: () => number; store?: BlobStore } = {}) {
     for (let i = 0; i < 3; i++) for (const f of flushes) await f();
   };
   const subscribe = async (name: string, rtype: string) => {
+    if (rtype === 'cue') {
+      tabs[name].mailboxes.open('cue', 'cues').subscribe(() => {});
+      return flush();
+    }
     const p = tabs[name].subscribe({ types: [rtype] });
     await settle(p, flush);
   };
-  return { s, sCue, sDoc, gids, tabs, cols, flush, subscribe };
+  return { s, cues, sDoc, gids, tabs, cols, flush, subscribe };
 }
 
 describe('blob refs and frames', () => {
@@ -151,7 +154,7 @@ describe('MemoryBlobStore', () => {
 
 describe('blobs over the mesh', () => {
   it('a tab fetches a multi-chunk blob it was sent a reference to', async () => {
-    const { s, sCue, tabs, flush, subscribe } = star();
+    const { s, cues, tabs, flush, subscribe } = star();
     await subscribe('t1', 'cue');
     const bytes = bytesOf(BLOB_CHUNK_BYTES * 3 + 17);
     const ref = await s.blobs.put(bytes, 'audio/wav');
@@ -160,7 +163,7 @@ describe('blobs over the mesh', () => {
       mime: 'audio/wav',
       size: bytes.length,
     });
-    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    void cues.send({ id: 'p1', audio: ref });
     await flush();
     const got = await settle(tabs.t1.blobs.fetch(ref), flush);
     expect(got.mime).toBe('audio/wav');
@@ -170,20 +173,20 @@ describe('blobs over the mesh', () => {
   });
 
   it('an empty blob travels as one empty chunk', async () => {
-    const { s, sCue, tabs, flush, subscribe } = star();
+    const { s, cues, tabs, flush, subscribe } = star();
     await subscribe('t1', 'cue');
     const ref = await s.blobs.put(new Uint8Array(0), 'audio/wav');
-    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    void cues.send({ id: 'p1', audio: ref });
     await flush();
     const got = await settle(tabs.t1.blobs.fetch(ref), flush);
     expect(got.bytes.length).toBe(0);
   });
 
   it('a peer that was never sent the reference is refused', async () => {
-    const { s, sCue, tabs, flush, subscribe } = star();
+    const { s, cues, tabs, flush, subscribe } = star();
     await subscribe('t1', 'cue');
     const ref = await s.blobs.put(bytesOf(100), 'audio/wav');
-    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    void cues.send({ id: 'p1', audio: ref });
     await flush();
     // t2 never subscribed, so S never sent it the cue.
     await expect(settle(tabs.t2.blobs.fetch(ref), flush)).rejects.toMatchObject(
@@ -195,12 +198,12 @@ describe('blobs over the mesh', () => {
 
   it('access from an unretained message lapses', async () => {
     let now = 1_000_000;
-    const { s, sCue, tabs, flush, subscribe } = star({ now: () => now });
+    const { s, cues, tabs, flush, subscribe } = star({ now: () => now });
     await subscribe('t1', 'cue');
     const ref = await s.blobs.put(bytesOf(100), 'audio/wav', {
       ttlMs: UNRETAINED_ACCESS_MS * 10,
     });
-    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    void cues.send({ id: 'p1', audio: ref });
     await flush();
     now += UNRETAINED_ACCESS_MS + 1;
     await expect(settle(tabs.t1.blobs.fetch(ref), flush)).rejects.toMatchObject(
@@ -236,10 +239,10 @@ describe('blobs over the mesh', () => {
       put: () => {},
       writer: (size, mime) => mem.writer(size, mime),
     };
-    const { sCue, tabs, flush, subscribe } = star({ store: liar });
+    const { cues, tabs, flush, subscribe } = star({ store: liar });
     await subscribe('t1', 'cue');
     const ref: BlobRef = { $blob: hash, mime: 'audio/wav', size: 100 };
-    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    void cues.send({ id: 'p1', audio: ref });
     await flush();
     await expect(settle(tabs.t1.blobs.fetch(ref), flush)).rejects.toMatchObject(
       {
@@ -262,9 +265,7 @@ describe('blobs over the mesh', () => {
       identity: { peerId: 'B#t' },
       transports: [bt.b],
     });
-    const aCue = colOf<Doc>(a, 'cue');
-    colOf<Doc>(b, 'cue');
-    const tCue = colOf<Doc>(t, 'cue');
+    const cues = a.mailboxes.create('cue', { id: 'cues' });
     a.grants.grant({
       grantee: 'B',
       ...under('A', 'cue'),
@@ -281,14 +282,14 @@ describe('blobs over the mesh', () => {
         await bt.flush();
       }
     };
-    await settle(b.subscribe({ types: ['cue'] }), flush);
-    await settle(t.subscribe({ types: ['cue'] }), flush);
-
     const seen: Doc[] = [];
-    tCue.observe('**', (c) => c.doc && seen.push(c.doc));
+    t.mailboxes
+      .open('cue', 'cues', { home: 'A' })
+      .subscribe((m) => void seen.push(m.data as Doc));
+    await flush();
     const bytes = bytesOf(BLOB_CHUNK_BYTES + 5);
     const ref = await a.blobs.put(bytes, 'audio/wav');
-    aCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    void cues.send({ id: 'p1', audio: ref });
     await flush();
     expect(seen.at(-1)?.audio).toEqual(ref);
 
@@ -333,25 +334,19 @@ describe('streaming blobs', () => {
   it('a tab uploads a large blob from a Blob and the server streams it in', async () => {
     const { s, tabs, flush } = star();
     await flush(); // links up (hello) and grants delivered before the request
-    const sCmd = colOf<Doc>(s, 'cmd');
     s.grants.grant({
       grantee: 'S',
-      ...under('S', 'cmd'),
-      rights: { read: true, create: true, update: true },
+      ...under('S', 'cue'),
+      rights: { create: true },
     });
     const progress: number[] = [];
     let got: Uint8Array | undefined;
-    sCmd.observe('**', (change) => {
-      if (!change.request || !change.doc?.audio) return;
-      const ref = change.doc.audio;
-      void s.blobs
-        .ensure(ref, { onProgress: (g) => progress.push(g) })
-        .then(async (st) => {
-          got = await s.blobs.read(ref.$blob, 0, st.size);
-          sCmd.reply(change, { id: change.id, ok: true });
-        });
+    s.mailboxes.open('cue', 'cues').subscribe(async (m) => {
+      const ref = m.data.audio as BlobRef;
+      const st = await s.blobs.ensure(ref, { onProgress: (g) => progress.push(g) });
+      got = await s.blobs.read(ref.$blob, 0, st.size);
+      m.reply!({ ok: true });
     });
-    const tCmd = colOf<Doc>(tabs.t1, 'cmd');
     // More than one window, not a multiple of the chunk size.
     const bytes = bytesOf(BLOB_CHUNK_BYTES * (BLOB_WINDOW_CHUNKS + 5) + 999, 3);
     const ref = await tabs.t1.blobs.putStream(
@@ -360,11 +355,9 @@ describe('streaming blobs', () => {
     );
     expect(ref.$blob).toBe(await sha256Hex(bytes));
     const out = await settle(
-      tCmd.request(
-        'c1',
-        { id: 'c1', audio: ref },
-        { to: 'S', timeoutMs: 10_000 }
-      ),
+      tabs.t1.mailboxes
+        .open('cue', 'cues')
+        .request({ id: 'c1', audio: ref }, { timeoutMs: 10_000 }),
       flush
     );
     expect(out.status).toBe('replied');
@@ -385,7 +378,6 @@ describe('blob flow control', () => {
       send: (_p, m) => void sent.push(m),
       sendBinary: (_p, f) => (frames.push(f), true),
       canRead: () => true,
-      retained: () => false,
       now: () => Date.now(),
       uuid: () => 'r',
     };
@@ -400,11 +392,8 @@ describe('blob flow control', () => {
     const ref = await b.svc.put(bytes, 'x');
     // Grant 'T' access as an unretained reference would.
     b.svc.noteEgress('T', {
-      t: 'op',
-      ch: 'control',
-      rtype: 'cue',
-      id: 'c',
-      data: { audio: ref },
+      t: 'mail',
+      body: { k: 'mail', data: { audio: ref } },
     } as never);
     return { ...b, ref, bytes };
   }
@@ -462,7 +451,6 @@ describe('cancelling a fetch', () => {
       send: (_p, m) => void sent.push(m as { t: string }),
       sendBinary: () => true,
       canRead: () => true,
-      retained: () => false,
       now: () => Date.now(),
       uuid: () => `r${n++}`,
     };
@@ -502,11 +490,11 @@ describe('cancelling a fetch', () => {
   });
 
   it('a blob fetched in full resolves every caller', async () => {
-    const { s, sCue, tabs, flush, subscribe } = star();
+    const { s, cues, tabs, flush, subscribe } = star();
     await subscribe('t1', 'cue');
     const bytes = bytesOf(BLOB_CHUNK_BYTES * 2 + 5);
     const ref = await s.blobs.put(bytes, 'x');
-    sCue.set('p1', '', { id: 'p1', audio: ref }, { channel: 'control' });
+    void cues.send({ id: 'p1', audio: ref });
     await flush();
     const st = await settle(
       tabs.t1.blobs.ensure(ref, { signal: new AbortController().signal }),
@@ -533,7 +521,6 @@ describe('streamed pull-through', () => {
         return true;
       },
       canRead: () => true,
-      retained: () => false,
       now: () => Date.now(),
       uuid: () => `u${n++}`,
     };
@@ -545,11 +532,8 @@ describe('streamed pull-through', () => {
       size,
     };
     const op = {
-      t: 'op',
-      ch: 'control',
-      rtype: 'cue',
-      id: 'c',
-      data: { audio: ref },
+      t: 'mail',
+      body: { k: 'mail', data: { audio: ref } },
     } as never;
     svc.noteIngress('O', op);
     for (const p of ['T1', 'T2']) svc.noteEgress(p, op);
@@ -620,11 +604,8 @@ describe('streamed pull-through', () => {
   it('the peer our fetch waits on asks too: we move on to another source and serve it', async () => {
     const m = await middle(BLOB_CHUNK_BYTES * 2);
     const op = {
-      t: 'op',
-      ch: 'control',
-      rtype: 'cue',
-      id: 'c',
-      data: { audio: m.ref },
+      t: 'mail',
+      body: { k: 'mail', data: { audio: m.ref } },
     } as never;
     // Two sources, O the most recent: our fetch goes to O first.
     m.svc.noteIngress('P', op);
@@ -670,11 +651,8 @@ describe('streamed pull-through', () => {
     const m = await middle(BLOB_CHUNK_BYTES * 2);
     void m.svc.ensure(m.ref.$blob).catch(() => {});
     m.svc.noteEgress('O', {
-      t: 'op',
-      ch: 'control',
-      rtype: 'cue',
-      id: 'c',
-      data: { audio: m.ref },
+      t: 'mail',
+      body: { k: 'mail', data: { audio: m.ref } },
     } as never);
     m.svc.handleGet('O', {
       t: 'blob_get',

@@ -260,7 +260,7 @@ describe('model lists per peer', () => {
 });
 
 describe('types nobody declared', () => {
-  const odd = declare({ odd: { channels: ['committed', 'control'] } });
+  const odd = declare({ odd: { channels: ['committed'] } });
   const more = [Project, ...odd];
   /** S and its tab, one with a type the other doesn't have, which hides that. */
   async function rogue(who: 'S' | 'S#t' = 'S#t') {
@@ -349,18 +349,6 @@ describe('types nobody declared', () => {
       expect(o).toMatchObject({ status: 'rejected' });
     expect(s.collection(Project).get('p')).toBeUndefined();
     expect(t.collection(Project).get('p')).toBeUndefined();
-  });
-
-  it('a request on one is answered with the error, not left to time out', async () => {
-    const { t, flush, parent } = await rogue();
-    const r = t
-      .collection('odd')
-      .request('x', { id: 'x' }, { to: 'S', parent, timeoutMs: 4000 });
-    await flush();
-    expect(await r).toEqual({
-      status: 'error',
-      reason: "unknown-type: 'odd'",
-    });
   });
 
   it('a snapshot document of one is skipped with an error, the rest applies', async () => {

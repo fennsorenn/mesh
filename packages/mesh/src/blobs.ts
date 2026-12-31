@@ -480,8 +480,6 @@ export interface BlobHost {
   /** May `peer` currently see this document (read any of it, or decide
    *  writes to it)? */
   canRead(peer: string, rtype: string, id: string): boolean;
-  /** Is this channel retained (a document's state, not a one-shot)? */
-  retained(channel: string): boolean;
   now(): number;
   uuid(): string;
 }
@@ -799,15 +797,15 @@ export class BlobService implements MeshBlobs {
     } else if (msg.t === 'op') {
       const refs = this.refsOf(msg, msg.data);
       if (!refs.size) return;
-      const retained = this.host.retained(msg.ch);
       for (const hash of refs.keys())
-        this.allow(
-          peer,
-          hash,
-          retained
-            ? { doc: { rtype: msg.rtype, id: msg.id } }
-            : { expiresAt: this.host.now() + UNRETAINED_ACCESS_MS }
-        );
+        this.allow(peer, hash, { doc: { rtype: msg.rtype, id: msg.id } });
+    } else if (msg.t === 'mail') {
+      const { body } = msg;
+      if (!('data' in body)) return;
+      for (const hash of this.refsOf(msg, body.data).keys())
+        this.allow(peer, hash, {
+          expiresAt: this.host.now() + UNRETAINED_ACCESS_MS,
+        });
     } else if (msg.t === 'sub_ok') {
       for (const d of msg.docs) {
         const refs = this.refsOf(d, [d.doc, d.layers]);
@@ -825,6 +823,7 @@ export class BlobService implements MeshBlobs {
     }
     let value: unknown;
     if (msg.t === 'op') value = msg.data;
+    else if (msg.t === 'mail') value = 'data' in msg.body ? msg.body.data : undefined;
     else if (msg.t === 'sub_ok') value = msg.docs;
     else return;
     const refs = this.refsOf(msg, value);

@@ -1,28 +1,21 @@
 /**
- * The `control` channel: commands, delivered once, optionally addressed to one
- * participant, optionally answered.
+ * Commands over mailboxes (mailbox.ts): requests and their replies, and the way
+ * they take between peers. What a mailbox keeps, for whom and how long:
+ * mailbox.test.ts.
  *
- * Topology: one server S with tabs T1, T2, T3 (`S#t1` …) — the star that the
- * routing seam (`nextHop`) resolves today. Tabs hold S as their home.
+ * Topology: one server S with tabs T1, T2, T3 (`S#t1` …), and where a mailbox is
+ * another server's, H beside S.
  */
-import { describe, expect, it } from 'vitest';
-import { createLoopbackPair } from '../src/loopback.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
+import type { Mail, MailSubscribeOptions } from '../src/mailbox.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Rights } from '../src/sync.js';
-import type { Collection } from '../src/collection.js';
-import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent, placed, placedModels } from './grantShapes.js';
-import { colOf } from './declare.js';
+import { home } from './grantShapes.js';
+import { declare } from './declare.js';
 
-const MODELS = placedModels({ cmd: { channels: ['control'] }, doc: {} });
-
-interface Cmd {
-  id: string;
-  action?: string;
-  n?: number;
-  [k: string]: unknown;
-}
+const MODELS = declare({ cmd: { message: true }, doc: {} });
 
 /** Wraps a transport so every message it delivers arrives twice — the
  *  situation two delivery paths create. */
@@ -40,276 +33,284 @@ function doubled(t: MeshTransport): MeshTransport {
   };
 }
 
+const peers: MeshPeer[] = [];
+afterEach(() => {
+  for (const p of peers.splice(0)) p.close();
+  vi.restoreAllMocks();
+});
+
+/** `owner` ('S', or 'H' beside it) has the mailbox `box`; everyone sends to it
+ *  there. */
 function star(
-  opts: { tabRights?: Rights; double?: string } = {}
+  opts: { rights?: Rights; double?: string; owner?: 'S' | 'H' | 'S#t3' } = {}
 ) {
-  const s = createMeshPeer({ models: MODELS, identity: { peerId: 'S' }, transports: [] });
-  const sCol = placed<Cmd>(s, 'cmd', {
-    parent: homeParent('S'),
-  });
-  // A grant to S's own id covers its tabs.
-  s.grants.grant({
-    grantee: 'S',
-    root: home('S'),
-    types: ['cmd'],
-    rights: opts.tabRights ?? { read: true, update: true, create: true },
-  });
-  const flushes: (() => Promise<void>)[] = [];
-  const tabs: Record<string, { peer: MeshPeer; col: Collection<Cmd> }> = {};
-  for (const name of ['t1', 't2', 't3']) {
-    const id = `S#${name}`;
-    const lb = createLoopbackPair('S', id);
-    s.addTransport(lb.a);
-    const peer = createMeshPeer({
-      models: MODELS,
-      identity: { peerId: id },
-      transports: [opts.double === name ? doubled(lb.b) : lb.b],
+  const owner = opts.owner ?? 'S';
+  const links = new Map<string, LoopbackPair>();
+  const link = (a: MeshPeer, b: MeshPeer) => {
+    const lb = createLoopbackPair(a.id, b.id);
+    links.set(b.id, lb);
+    a.addTransport(lb.a);
+    b.addTransport(opts.double === b.id ? doubled(lb.b) : lb.b);
+  };
+  const peer = (id: string) => {
+    const p = createMeshPeer({ models: MODELS, identity: { peerId: id }, transports: [] });
+    peers.push(p);
+    return p;
+  };
+  const s = peer('S');
+  const h = peer('H');
+  const [t1, t2, t3] = ['S#t1', 'S#t2', 'S#t3'].map(peer);
+  const at = { S: s, H: h, 'S#t3': t3 }[owner];
+  // A grant to S covers its tabs; one of a tab's names them.
+  for (const grantee of owner === 'S#t3' ? ['S#t1', 'S#t2'] : ['S'])
+    at.grants.grant({
+      grantee,
+      root: home(owner),
+      types: ['cmd'],
+      rights: opts.rights ?? { read: true, create: true },
     });
-    const col = placed<Cmd>(peer, 'cmd', {
-      parent: homeParent('S'),
-    });
-    tabs[name] = { peer, col };
-    flushes.push(lb.flush);
-  }
+  at.mailboxes.create('cmd', { id: 'box' });
+  for (const t of [t1, t2, t3]) link(s, t);
+  link(s, h);
   const flush = async () => {
-    for (let i = 0; i < 3; i++) for (const f of flushes) await f();
+    for (let i = 0; i < 8; i++) {
+      for (const l of links.values()) await l.flush();
+      await Promise.resolve();
+    }
   };
-  const subscribeAll = async () => {
-    for (const t of Object.values(tabs))
-      await t.peer.subscribe({ types: ['cmd'] });
+  const box = (p: MeshPeer) =>
+    p.mailboxes.open('cmd', 'box', owner === 'S' ? {} : { home: owner });
+  const record = (p: MeshPeer, opts?: MailSubscribeOptions) => {
+    const seen: string[] = [];
+    const sub = box(p).subscribe((m) => void seen.push(m.id), opts);
+    return { seen, sub };
   };
-  return { s, sCol, tabs, flush, subscribeAll };
+  const answer = (p: MeshPeer, fn: (m: Mail<any>) => unknown) =>
+    box(p).subscribe((m) => m.reply?.(fn(m)));
+  return { s, h, t1, t2, t3, at, link: (id: string) => links.get(id)!, flush, box, record, answer };
 }
 
-function record(col: Collection<Cmd>): AppliedChange<Cmd>[] {
-  const seen: AppliedChange<Cmd>[] = [];
-  col.observe('**', (c) => seen.push(c));
-  return seen;
-}
-
-describe('control: delivered once', () => {
-  it('a command that arrives twice is applied once', async () => {
-    const { sCol, tabs, flush, subscribeAll } = star({ double: 't1' });
-    await subscribeAll();
-    const seen = record(tabs.t1.col);
-    sCol.set(
-      'door',
-      '',
-      { id: 'door', action: 'open' },
-      { channel: 'control' }
-    );
-    sCol.set(
-      'door',
-      '',
-      { id: 'door', action: 'close' },
-      { channel: 'control' }
-    );
+describe('commands', () => {
+  it('one that arrives twice is taken once', async () => {
+    const { s, t1, flush, box, record } = star({ double: 'S#t1' });
+    const { seen } = record(t1);
     await flush();
-    expect(seen.map((c) => c.doc?.action)).toEqual(['open', 'close']);
+    void box(s).send({ id: 'open' });
+    void box(s).send({ id: 'close' });
+    await flush();
+    expect(seen).toEqual(['open', 'close']);
   });
 
-  it('a broadcast command reaches every subscribed tab', async () => {
-    const { sCol, tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    const seen = [
-      record(tabs.t1.col),
-      record(tabs.t2.col),
-      record(tabs.t3.col),
-    ];
-    sCol.set(
-      'door',
-      '',
-      { id: 'door', action: 'open' },
-      { channel: 'control' }
-    );
+  it('leave no document behind', async () => {
+    const { s, t1, flush, box, record } = star();
+    record(t1);
     await flush();
-    expect(seen.map((s) => s.length)).toEqual([1, 1, 1]);
+    void box(s).send({ id: 'open' });
+    await flush();
+    for (const p of [s, t1]) expect(p.tree.parentOf('open')).toBeNull();
   });
 });
 
-describe('control: addressed', () => {
-  it('reaches only its addressee, through the server, without applying there', async () => {
-    const { sCol, tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    const atServer = record(sCol);
-    const at2 = record(tabs.t2.col);
-    const at3 = record(tabs.t3.col);
-    tabs.t1.col.set(
-      'door',
-      '',
-      { id: 'door', action: 'open' },
-      {
-        channel: 'control',
-        to: 'S#t2',
-      }
-    );
+describe('request / reply', () => {
+  it('a tab asks, another tab answers', async () => {
+    const { t1, t2, flush, box, answer } = star();
+    answer(t2, (m) => ({ n: m.data.n * 2, from: m.from }));
     await flush();
-    expect(at2.map((c) => c.doc?.action)).toEqual(['open']);
-    expect(at3).toHaveLength(0);
-    expect(atServer).toHaveLength(0);
+    const pending = box(t1).request({ id: 'calc', n: 21 });
+    await flush();
+    expect(await pending).toEqual({ status: 'replied', data: { n: 42, from: 'S#t1' } });
   });
 
-  it('the server can address one of its tabs', async () => {
-    const { sCol, tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    const at1 = record(tabs.t1.col);
-    const at2 = record(tabs.t2.col);
-    sCol.set(
-      'door',
-      '',
-      { id: 'door', action: 'open' },
-      { channel: 'control', to: 'S#t1' }
-    );
+  it('the server asks its tab, and itself', async () => {
+    const { s, t1, flush, box, answer } = star();
+    const sub = answer(t1, () => 'pong');
     await flush();
-    expect(at1).toHaveLength(1);
-    expect(at2).toHaveLength(0);
+    const one = box(s).request({});
+    await flush();
+    expect(await one).toEqual({ status: 'replied', data: 'pong' });
+    sub.unsubscribe();
+    answer(s, () => 'me');
+    await flush();
+    expect(await box(s).request({})).toEqual({ status: 'replied', data: 'me' });
   });
 
-  it('refuses addressing on a channel that carries state', () => {
-    const p = createMeshPeer({ models: MODELS, identity: { peerId: 'P' } });
-    const col = colOf<Cmd>(p, 'doc');
-    expect(() => col.set('x', '', { id: 'x' }, { to: 'Q' })).toThrow(
-      /needs a command channel/
-    );
+  it('the reply reaches one who may only send', async () => {
+    const { s, t1, flush, box, answer } = star({ rights: { create: true } });
+    answer(s, () => 'done');
+    await flush();
+    const pending = box(t1).request({ id: 'job' });
+    await flush();
+    expect(await pending).toEqual({ status: 'replied', data: 'done' });
   });
 
-  it('is relayed only for a sender allowed to write the collection', async () => {
-    const { tabs, flush, subscribeAll } = star({ tabRights: { read: true } });
-    await subscribeAll();
-    const at2 = record(tabs.t2.col);
-    tabs.t1.col.set(
-      'door',
-      '',
-      { id: 'door', action: 'open' },
-      {
-        channel: 'control',
-        to: 'S#t2',
-      }
-    );
+  it('every subscriber gets it, the first answer counts', async () => {
+    const { t1, t2, t3, flush, box, record } = star();
+    const replies: (() => void)[] = [];
+    for (const [t, name] of [[t2, 'two'], [t3, 'three']] as const)
+      box(t).subscribe((m) => void replies.push(() => m.reply!(name)));
+    const { seen } = record(t1);
     await flush();
-    expect(at2).toHaveLength(0);
+    const pending = box(t1).request({ id: 'q' });
+    await flush();
+    expect(replies).toHaveLength(2);
+    expect(seen).toEqual(['q']);
+    replies[1]();
+    await flush();
+    replies[0]();
+    await flush();
+    expect(await pending).toEqual({ status: 'replied', data: 'three' });
+  });
+
+  it('a subscriber that fails answers with its error', async () => {
+    const { t1, t2, flush, box } = star();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    box(t2).subscribe(async () => {
+      throw new Error('no such scene');
+    });
+    await flush();
+    const pending = box(t1).request({ id: 'q' });
+    await flush();
+    expect(await pending).toEqual({ status: 'error', reason: 'no such scene' });
+  });
+
+  it('one the mailbox refuses ends with the reason', async () => {
+    const { t1, flush, box } = star({ rights: { read: true } });
+    await flush();
+    const pending = box(t1).request({ id: 'q' });
+    await flush();
+    expect(await pending).toEqual({ status: 'error', reason: 'denied' });
+  });
+
+  it('one nobody answers times out, and is not kept longer', async () => {
+    const { t1, t2, flush, box, record } = star();
+    await flush();
+    const pending = box(t1).request({ id: 'q' }, { timeoutMs: 40 });
+    await flush();
+    expect(await pending).toEqual({ status: 'timeout' });
+    await new Promise((r) => setTimeout(r, 30));
+    const { seen } = record(t2);
+    await flush();
+    expect(seen).toEqual([]);
+  });
+
+  it('one that subscribes while the sender waits can still answer', async () => {
+    const { t1, t2, flush, box, answer } = star();
+    await flush();
+    const pending = box(t1).request({ id: 'q' });
+    await flush();
+    answer(t2, () => 'late');
+    await flush();
+    expect(await pending).toEqual({ status: 'replied', data: 'late' });
+  });
+
+  it('only a subscriber answers', async () => {
+    const { t1, t2, t3, flush, box, record } = star();
+    record(t2);
+    await flush();
+    const pending = box(t1).request({ id: 'q' }, { timeoutMs: 60 });
+    await flush();
+    // T3 forges an answer, as itself and as T2.
+    const reply = { k: 'reply' as const, name: 'x', id: 'q', data: 'forged' };
+    for (const from of ['S#t3', 'S#t2'])
+      t3['transmit']('S', { t: 'mail', to: 'S', from, box: 'box', body: reply });
+    t3['transmit']('S', {
+      t: 'mail',
+      to: 'S#t1',
+      from: 'S',
+      box: 'box',
+      body: { k: 'answer', id: 'q', data: 'forged' },
+    });
+    await flush();
+    expect(await pending).toEqual({ status: 'timeout' });
   });
 });
 
-describe('control: request / reply', () => {
-  it('a tab asks another tab and gets its answer', async () => {
-    const { tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    tabs.t2.col.observe('**', (c) => {
-      if (c.request) tabs.t2.col.reply(c, { id: c.id, n: (c.doc?.n ?? 0) * 2 });
-    });
-    const pending = tabs.t1.col.request(
-      'calc',
-      { id: 'calc', n: 21 },
-      { to: 'S#t2' }
-    );
+describe('a mailbox somewhere else', () => {
+  it.each(['H', 'S#t3'] as const)('at %s: sent, taken and answered by way of the server', async (owner) => {
+    const { t1, t2, flush, box, answer, record } = star({ owner });
+    answer(t2, () => 'ok');
+    const { seen, sub } = record(t1);
     await flush();
-    expect(await pending).toEqual({
-      status: 'replied',
-      data: { id: 'calc', n: 42 },
-    });
+    expect(sub.state).toBe('active');
+    const pending = box(t1).request({ id: 'q' });
+    await flush();
+    expect(await pending).toEqual({ status: 'replied', data: 'ok' });
+    expect(seen).toEqual(['q']);
   });
 
-  it('the server asks a tab', async () => {
-    const { sCol, tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    tabs.t1.col.observe('**', (c) => {
-      if (c.request) tabs.t1.col.reply(c, { id: c.id, action: 'pong' });
-    });
-    const pending = sCol.request('ping', { id: 'ping' }, { to: 'S#t1' });
+  it.each(['H', 'S#t3'] as const)('at %s: nothing goes there while its link is down, and all goes on after', async (owner) => {
+    const { t1, t2, at, flush, box, record, link } = star({ owner });
+    const { seen, sub } = record(t1);
     await flush();
-    expect(await pending).toMatchObject({
-      status: 'replied',
-      data: { action: 'pong' },
-    });
+    link(owner).disconnect();
+    await flush();
+    expect(sub.state).toBe('offline');
+    const late = record(t2);
+    const [sent, asked] = [box(t1).send({ id: 'x' }).ack, box(t1).request({ id: 'y' })];
+    void box(at).send({ id: 'one' });
+    await flush();
+    expect(late.sub.state).toBe('offline');
+    expect(await sent).toEqual({ status: 'rejected', reason: 'unreachable' });
+    expect(await asked).toEqual({ status: 'unreachable' });
+    link(owner).connect();
+    await flush();
+    expect(sub.state).toBe('active');
+    expect(late.sub.state).toBe('active');
+    void box(at).send({ id: 'two' });
+    await flush();
+    expect(seen).toEqual(['one', 'two']);
+    expect(late.seen).toEqual(['one', 'two']);
   });
 
-  it('a reply reaches the requester under a home-rooted grant that does not cover it', async () => {
-    // Tabs may only create commands under S's home: no read, so no grant
-    // covers the answer coming back (nor would one: a reply sits in no
-    // tree). Replies travel toward their addressee regardless.
-    const { sCol, tabs, flush } = star({ tabRights: { create: true } });
+  it.each(['H', 'S#t3'] as const)('at %s: its home hears that a subscriber behind the server is away', async (owner) => {
+    const { t1, at, flush, box, record, link } = star({ owner });
+    const { seen } = record(t1, { keepMs: 40 });
     await flush();
-    sCol.observe('**', (c) => {
-      if (c.request) sCol.reply(c, { id: c.id, action: 'done' });
-    });
-    const pending = tabs.t1.col.request('job', { id: 'job' }, { to: 'S' });
+    const positions = () => at['mail']['boxes'].get('box')!.positions.size;
+    link('S#t1').disconnect();
     await flush();
-    expect(await pending).toMatchObject({
-      status: 'replied',
-      data: { action: 'done' },
-    });
+    void box(at).send({ id: 'one' });
+    await flush();
+    expect(positions()).toBe(1);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(positions()).toBe(0);
+    link('S#t1').connect();
+    await flush();
+    expect(seen).toEqual(['one']);
   });
 
-  it('a request to nobody reachable resolves unreachable', async () => {
-    const { s, sCol, tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    expect(await sCol.request('x', { id: 'x' }, { to: 'nobody' })).toEqual({
-      status: 'unreachable',
-    });
-    // From a tab: forwarded to the server, which reports it back.
-    const pending = tabs.t1.col.request('x', { id: 'x' }, { to: 'S#gone' });
+  it('nobody reachable: said at once', async () => {
+    const { s, t1, flush } = star();
+    const to = (p: MeshPeer, home: string) =>
+      p.mailboxes.open('cmd', 'x', { home }).request({});
+    expect(await to(s, 'nobody')).toEqual({ status: 'unreachable' });
+    const pending = to(t1, 'S#gone');
     await flush();
     expect(await pending).toEqual({ status: 'unreachable' });
-    expect(s.id).toBe('S');
   });
 
-  it('an unanswered request times out', async () => {
-    const { tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    const pending = tabs.t1.col.request(
-      'x',
-      { id: 'x' },
-      { to: 'S#t2', timeoutMs: 30 }
-    );
+  it('a server passes on for its own participants only', async () => {
+    const { s, h, t1, flush, record } = star();
+    const { seen } = record(t1);
     await flush();
-    expect(await pending).toEqual({ status: 'timeout' });
-  });
-
-  it('a reply from anyone but the addressee is ignored', async () => {
-    const { tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    let mid = '';
-    tabs.t2.col.observe('**', (c) => {
-      if (c.request) mid = c.request.mid;
+    const relay = vi.spyOn(s as any, 'sendMail');
+    h['transmit']('S', {
+      t: 'mail',
+      to: 'nobody',
+      from: 'H',
+      box: 'box',
+      body: { k: 'unsub', name: 'x' },
     });
-    const pending = tabs.t1.col.request(
-      'x',
-      { id: 'x' },
-      { to: 'S#t2', timeoutMs: 60 }
-    );
+    // Nor does it take a word for someone who isn't behind the sender.
+    h['transmit']('S', {
+      t: 'mail',
+      to: 'S#t1',
+      from: 'S',
+      box: 'box',
+      body: { k: 'wait', name: 'x' },
+    });
     await flush();
-    // T3 forges an answer to T1's request.
-    tabs.t3.col.reply(
-      {
-        op: 'upsert',
-        rtype: 'cmd',
-        id: 'x',
-        origin: 'S#t1',
-        channel: 'control',
-        request: { mid, from: 'S#t1' },
-      },
-      { id: 'x', action: 'forged' }
-    );
-    await flush();
-    expect(await pending).toEqual({ status: 'timeout' });
-  });
-});
-
-describe('control: delivered, not stored', () => {
-  it('a command reaches observers and leaves nothing in the replica', async () => {
-    const { sCol, tabs, flush, subscribeAll } = star();
-    await subscribeAll();
-    const seen = record(tabs.t1.col);
-    sCol.set(
-      'door',
-      '',
-      { id: 'door', action: 'open' },
-      { channel: 'control' }
-    );
-    await flush();
-    expect(seen.map((c) => c.doc?.action)).toEqual(['open']);
-    expect(tabs.t1.col.get('door')).toBeUndefined();
-    expect(sCol.get('door')).toBeUndefined();
+    expect(relay).not.toHaveBeenCalled();
+    expect(seen).toEqual([]);
   });
 });
