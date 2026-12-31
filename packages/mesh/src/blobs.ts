@@ -44,7 +44,8 @@ import type {
   MeshMessage,
 } from './wire.js';
 import type { NodeRef } from './sync.js';
-import { encode } from './wire.js';
+import { withoutBlobs } from './shapes.js';
+import { decodeFrame, encode, encodeFrame } from './wire.js';
 
 /** A reference to bytes, as it appears inside a document. */
 export interface BlobRef {
@@ -147,38 +148,6 @@ export interface BlobChunkHeader {
   n: number;
   size: number;
   mime: string;
-}
-
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-/** `[u32 BE header length][header JSON][payload]`. */
-export function encodeFrame(header: object, payload: Uint8Array): Uint8Array {
-  const h = enc.encode(JSON.stringify(header));
-  const out = new Uint8Array(4 + h.length + payload.length);
-  new DataView(out.buffer).setUint32(0, h.length);
-  out.set(h, 4);
-  out.set(payload, 4 + h.length);
-  return out;
-}
-
-export function decodeFrame(
-  frame: Uint8Array
-): { header: Record<string, unknown>; payload: Uint8Array } | null {
-  if (frame.length < 4) return null;
-  const len = new DataView(
-    frame.buffer,
-    frame.byteOffset,
-    frame.byteLength
-  ).getUint32(0);
-  if (4 + len > frame.length) return null;
-  try {
-    const header = JSON.parse(dec.decode(frame.subarray(4, 4 + len)));
-    if (!header || typeof header !== 'object') return null;
-    return { header, payload: frame.subarray(4 + len) };
-  } catch {
-    return null;
-  }
 }
 
 // --- store -------------------------------------------------------------------------
@@ -1068,8 +1037,9 @@ export class BlobService implements MeshBlobs {
     let refs = this.scanned.get(key);
     if (!refs) {
       // Cheap pre-check on the encoding the transport makes anyway.
-      refs =
-        'data' in key || 'docs' in key
+      refs = withoutBlobs((key as { data?: unknown }).data)
+        ? new Map()
+        : 'data' in key || 'docs' in key
           ? encode(key as MeshMessage).includes('"$blob"')
             ? collectBlobRefs(value)
             : new Map()

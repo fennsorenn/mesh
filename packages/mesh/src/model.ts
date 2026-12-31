@@ -36,6 +36,7 @@ import {
   type ChannelRef,
 } from './channels.js';
 import { HOME_RTYPE } from './home.js';
+import type { WireOptions } from './shapes.js';
 import type {
   LoadRequest,
   ModelDecl,
@@ -81,6 +82,8 @@ export interface FieldDecl {
   /** The field holds a wall-clock time on the writer's clock (see
    *  `ModelDecl.clockFields`). */
   clock?: boolean;
+  /** How it is sent (`@wire`). */
+  wire?: WireOptions;
 }
 
 export interface ModelOptions {
@@ -247,6 +250,16 @@ export function clockField() {
   };
 }
 
+/** How a field's values are sent: rounded to `float32` on channels that aren't
+ *  saved, always or never as a binary frame, with the order of its keys kept.
+ *  Only what differs from the default needs saying; which keys a value has
+ *  never does. */
+export function wire(options: WireOptions) {
+  return (_v: undefined, ctx: ClassFieldDecoratorContext): void => {
+    fieldEntry(need(ctx.metadata), ctx.name).wire = { ...options };
+  };
+}
+
 /** Is `x` a class decorated with `@model` (directly or through a base)? */
 export function isModelClass(x: unknown): x is ModelClass {
   return typeof x === 'function' && metaOf(x)?.rtype !== undefined;
@@ -303,6 +316,9 @@ export function modelOf<T extends object>(
   if (cls.reads)
     decl.reads = (doc: F, ctx: ReadsContext<F>) => cls.reads!(doc, ctx);
   if (cls.load) decl.load = (req) => cls.load!(req);
+  for (const f of fields)
+    if (f.clock && f.wire?.precision)
+      throw new Error(`${meta.rtype}: a time ('${f.name}') doesn't fit ${f.wire.precision}`);
   const clock = fields.filter((f) => f.clock).map((f) => f.name);
   if (clock.length) decl.clockFields = clock;
   if (meta.options.channels) decl.channels = [...meta.options.channels];
@@ -429,7 +445,7 @@ export function declarationHash(
         d.ordered ?? true,
         !!d.lazy,
         byName(
-          (d.fields ?? []).map((f) => [f.name, f.kind, !!f.clock] as const)
+          (d.fields ?? []).map((f) => [f.name, f.kind, !!f.clock, f.wire?.precision ?? null] as const)
         ),
       ] as const
   );

@@ -144,7 +144,8 @@ import type {
   UnitRequest,
   UnsaveRequest,
 } from './wire.js';
-import { MESH_PROTOCOL } from './wire.js';
+import { decodeFrame, MESH_PROTOCOL } from './wire.js';
+import { roundFloats, Shapes } from './shapes.js';
 import { UNIT_IDLE_MS, Units, type UnitInterest } from './units.js';
 import { Lazy, LazyRefusal, type LazyApi, type MeshLoader } from './lazy.js';
 import {
@@ -872,6 +873,10 @@ export class MeshPeer implements PeerCore {
       (peer) => this.namedKeys(peer),
       () => this.now()
     );
+    this.shapes = new Shapes({
+      id: this.id,
+      fields: (rtype) => this.collections.get(rtype)?.cfg.fields,
+    });
     this.blobService = new BlobService(
       {
         id: this.id,
@@ -1026,7 +1031,7 @@ export class MeshPeer implements PeerCore {
       peerDisconnected: (peerId) => this.onPeerDisconnected(peerId),
       message: (peerId, msg) => this.onMessage(peerId, msg),
       binary: (peerId, frame) => {
-        if (this.links.has(peerId)) this.blobService.handleFrame(peerId, frame);
+        if (this.links.has(peerId)) this.onFrame(peerId, frame);
       },
       directory: this.directory,
     });
@@ -6002,6 +6007,8 @@ export class MeshPeer implements PeerCore {
     let ch = this.channels.get(w.channel);
     if (!ch) throw new Error(`unknown channel '${w.channel}'`);
     if (!w.hydrateV) {
+      if (!ch.persisted)
+        w = { ...w, data: roundFloats(col.cfg.fields, w.op, w.path, w.data) };
       const base = col.replica.baseOf(w.id);
       const value = w.op === 'upsert' || w.op === 'patch' || w.op === 'fields';
       if (base === undefined) {
@@ -6529,6 +6536,7 @@ export class MeshPeer implements PeerCore {
     if (!this.links.has(peerId)) return; // never opened: nothing to undo
     this.links.delete(peerId);
     this.hiddenTold.delete(peerId);
+    this.shapes.forget(peerId);
     this.inSubs.delete(peerId);
     this.pendingIn.delete(peerId);
     this.directLinks.delete(peerId);
@@ -6556,6 +6564,25 @@ export class MeshPeer implements PeerCore {
     this.notifyStatus();
   }
 
+  /** A binary frame: bytes of a blob, or a document's values (shapes.ts). */
+  private onFrame(senderId: string, bytes: Uint8Array): void {
+    const frame = decodeFrame(bytes);
+    if (frame?.header.t !== 'op')
+      return this.blobService.handleFrame(senderId, bytes);
+    this.onValues(senderId, () => [this.shapes.decode(senderId, frame) ?? []].flat());
+  }
+
+  private onValues(senderId: string, read: () => OpEnvelope[]): void {
+    let msgs: OpEnvelope[];
+    try {
+      msgs = read();
+    } catch (e) {
+      console.warn(`[mesh] dropped a frame from ${senderId}: ${errMsg(e)}`);
+      return;
+    }
+    for (const msg of msgs) this.onMessage(senderId, msg);
+  }
+
   private onMessage(senderId: string, msg: MeshMessage): void {
     if (msg.t === 'version') return this.handleVersion(senderId, msg);
     if (!this.links.has(senderId)) {
@@ -6569,6 +6596,8 @@ export class MeshPeer implements PeerCore {
       return;
     }
     switch (msg.t) {
+      case 'shape':
+        return this.onValues(senderId, () => this.shapes.learn(senderId, msg));
       case 'blob_get':
         return this.blobService.handleGet(senderId, msg);
       case 'blob_err':
@@ -10299,6 +10328,9 @@ export class MeshPeer implements PeerCore {
   // which filters it through the recipient's grants. Per document: a
   // recipient gets a document whole or not at all.
 
+  /** The shapes of what is sent and received. */
+  private readonly shapes: Shapes;
+
   private transmit(peerId: string, msg: MeshMessage, lossy = false): void {
     const link = this.links.get(peerId);
     if (!link) return;
@@ -10306,7 +10338,11 @@ export class MeshPeer implements PeerCore {
     if (!out) return;
     if (!lossy) this.blobService.noteEgress(peerId, out);
     this.tellParents(peerId, out);
-    if (lossy && link.sendLossy) link.sendLossy(out);
+    const framed = link.sendFrame && this.shapes.encode(peerId, out);
+    if (framed) {
+      if (framed.shape) link.send(framed.shape);
+      link.sendFrame!(framed.frame, lossy);
+    } else if (lossy && link.sendLossy) link.sendLossy(out);
     else link.send(out);
   }
 

@@ -14,13 +14,12 @@ import {
   type BlobHost,
   UNRETAINED_ACCESS_MS,
   collectBlobRefs,
-  decodeFrame,
-  encodeFrame,
   isBlobRef,
   sha256Hex,
   type BlobRef,
   type BlobStore,
 } from '../src/blobs.js';
+import { decodeFrame, encodeFrame } from '../src/wire.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';

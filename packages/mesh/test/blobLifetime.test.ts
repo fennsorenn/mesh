@@ -3,7 +3,15 @@
  * something saved refers to them; anywhere else, and for anything else, their
  * lifetime.
  */
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import {
   BlobObjectStore,
   DEFAULT_BLOB_TTL_MS,
@@ -12,7 +20,11 @@ import {
   type BlobStore,
 } from '../src/blobs.js';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
-import { createMeshPeer, type MeshPeer, type MeshPeerConfig } from '../src/peer.js';
+import {
+  createMeshPeer,
+  type MeshPeer,
+  type MeshPeerConfig,
+} from '../src/peer.js';
 import { colOf, declare } from './declare.js';
 import { atHome, home, RUCD } from './grantShapes.js';
 
@@ -25,7 +37,10 @@ interface Doc {
 const TYPES = ['part', 'doc', 'scene'];
 const models = declare({
   scene: { lazy: true },
-  doc: { parents: ['home', 'doc', 'scene'], channels: ['committed', 'runtime'] },
+  doc: {
+    parents: ['home', 'doc', 'scene'],
+    channels: ['committed', 'runtime'],
+  },
   part: { parents: ['doc'] },
 } as never);
 const docs = (p: MeshPeer, t = 'doc') => colOf<Doc>(p, t);
@@ -33,7 +48,9 @@ const LONG = DEFAULT_BLOB_TTL_MS * 3;
 let now = 0;
 beforeEach(() => void (now = Date.now()));
 let warn: ReturnType<typeof vi.spyOn>;
-beforeEach(() => void (warn = vi.spyOn(console, 'warn').mockImplementation(() => {})));
+beforeEach(
+  () => void (warn = vi.spyOn(console, 'warn').mockImplementation(() => {}))
+);
 afterEach(() => void warn.mockRestore());
 
 const links: LoopbackPair[] = [];
@@ -64,8 +81,10 @@ const join = (x: MeshPeer, y: MeshPeer) => {
   return l;
 };
 const bytes = (n: number, size = 100) => new Uint8Array(size).fill(n);
-const put = (p: MeshPeer, n: number, size?: number) => p.blobs.put(bytes(n, size), 'image/png');
-const has = (p: MeshPeer, ...refs: BlobRef[]) => refs.map((r) => !!p.blobs.stat(r.$blob));
+const put = (p: MeshPeer, n: number, size?: number) =>
+  p.blobs.put(bytes(n, size), 'image/png');
+const has = (p: MeshPeer, ...refs: BlobRef[]) =>
+  refs.map((r) => !!p.blobs.stat(r.$blob));
 
 describe('at the home of what refers to it, a blob stays', () => {
   it('until the last reference goes, and its lifetime after that', async () => {
@@ -93,7 +112,10 @@ describe('at the home of what refers to it, a blob stays', () => {
     const h = peer('H');
     const a = await put(h, 1);
     docs(h).create({ id: 'd' });
-    docs(h, 'part').create({ id: 'p', pic: a }, { parent: { rtype: 'doc', id: 'd' } });
+    docs(h, 'part').create(
+      { id: 'p', pic: a },
+      { parent: { rtype: 'doc', id: 'd' } }
+    );
     docs(h).remove('d');
     now += DEFAULT_BLOB_TTL_MS / 2;
     h.undo();
@@ -109,7 +131,9 @@ describe('at the home of what refers to it, a blob stays', () => {
     const ref = await put(peer('X'), 1);
     docs(h).create({ id: 'd', pic: ref });
     await settle();
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/doc 'd' refers to a blob that isn't here/));
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/doc 'd' refers to a blob that isn't here/)
+    );
     await put(h, 1);
     now += LONG;
     expect(has(h, ref)).toEqual([true]);
@@ -120,8 +144,14 @@ describe('at the home of what refers to it, a blob stays', () => {
     const [a, b, c, d] = await Promise.all([1, 2, 3, 4].map((n) => put(h, n)));
     docs(h).create({ id: 'd', x: 1 });
     docs(h).set('d', 'pic', a, { channel: 'runtime' });
-    docs(h).create({ id: 'u', pic: b }, { channel: 'runtime', parent: home('H') });
-    docs(h).create({ id: 's', pic: d }, { channel: 'runtime', parent: home('H') });
+    docs(h).create(
+      { id: 'u', pic: b },
+      { channel: 'runtime', parent: home('H') }
+    );
+    docs(h).create(
+      { id: 's', pic: d },
+      { channel: 'runtime', parent: home('H') }
+    );
     const off = docs(h).onCommitted(() => {
       throw new Error('no');
     });
@@ -164,7 +194,10 @@ describe('the home fetches what it is to keep', () => {
   it.each(['t', 'u'] as const)('from who wrote it: %s', async (who) => {
     const w = await world();
     const ref = await put(w[who], 1, 100_000);
-    const wrote = docs(w[who]).create({ id: 'd', pic: ref }, { parent: home('H') });
+    const wrote = docs(w[who]).create(
+      { id: 'd', pic: ref },
+      { parent: home('H') }
+    );
     await settle();
     expect((await wrote.ack).status).toBe('acked');
     expect(has(w.h, ref)).toEqual([true]);
@@ -192,7 +225,10 @@ describe('the home fetches what it is to keep', () => {
     docs(w.h).create({ id: 'd', pic: secret });
     await settle();
     const fetched = async (p: MeshPeer) => {
-      const got = p.blobs.fetch(secret).then(() => true, (e) => e.reason);
+      const got = p.blobs.fetch(secret).then(
+        () => true,
+        (e) => e.reason
+      );
       await settle();
       return got;
     };
@@ -251,7 +287,9 @@ describe('what the store is told', () => {
     const store = new MemoryBlobStore(undefined, () => now);
     const refer = store.refer.bind(store);
     store.refer = (d, hs) => {
-      said.push(`${d.rtype} ${d.id}: ${hs.map((h) => h.slice(0, 4)).join(' ')}`);
+      said.push(
+        `${d.rtype} ${d.id}: ${hs.map((h) => h.slice(0, 4)).join(' ')}`
+      );
       refer(d, hs);
     };
     return { store, said };
@@ -265,9 +303,15 @@ describe('what the store is told', () => {
       loader: {
         load: async (req) => {
           if (req.id !== 's' && req.id !== 'd') return null;
-          docs(h, 'scene').put({ id: 's' }, { v: { t: 1, c: 0, n: 'H' }, place: { parent: home('H'), order: 'V' } } as never);
+          docs(h, 'scene').put({ id: 's' }, {
+            v: { t: 1, c: 0, n: 'H' },
+            place: { parent: home('H'), order: 'V' },
+          } as never);
           if (db)
-            docs(h).put(db, { v: { t: 1, c: 0, n: 'H' }, place: { parent: { rtype: 'scene', id: 's' }, order: 'V' } } as never);
+            docs(h).put(db, {
+              v: { t: 1, c: 0, n: 'H' },
+              place: { parent: { rtype: 'scene', id: 's' }, order: 'V' },
+            } as never);
         },
       },
     });
@@ -275,10 +319,16 @@ describe('what the store is told', () => {
     const [ha, hb] = [a, b].map((r) => r.$blob.slice(0, 4));
     docs(h, 'scene').create({ id: 's' });
     await settle();
-    await docs(h).create({ id: 'd', pic: a }, { parent: { rtype: 'scene', id: 's' } }).ack;
+    await docs(h).create(
+      { id: 'd', pic: a },
+      { parent: { rtype: 'scene', id: 's' } }
+    ).ack;
     await docs(h).set('d', 'x', 1).ack;
     await docs(h).set('d', 'pics', [b]).ack;
-    expect(said.splice(0)).toEqual([`doc d: ${ha}`, `doc d: ${[ha, hb].sort().join(' ')}`]);
+    expect(said.splice(0)).toEqual([
+      `doc d: ${ha}`,
+      `doc d: ${[ha, hb].sort().join(' ')}`,
+    ]);
     db = docs(h).get('d');
     expect(h.lazy.unload({ rtype: 'scene', id: 's' }).unloaded).toBe(true);
     now += LONG;
@@ -297,7 +347,8 @@ describe('what the store is told', () => {
     const h = peer('H', { blobStore: store });
     const a = await put(h, 1);
     const v = { t: 1, c: 0, n: 'H' };
-    const at = (rtype: string, id: string) => ({ v, place: { parent: { rtype, id }, order: 'V' } }) as never;
+    const at = (rtype: string, id: string) =>
+      ({ v, place: { parent: { rtype, id }, order: 'V' } }) as never;
     docs(h, 'part').put({ id: 'p', pic: a }, at('doc', 'd'));
     docs(h).put({ id: 'd' }, at('doc', 'top'));
     expect(said).toEqual([]);

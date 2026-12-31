@@ -71,6 +71,13 @@ export function createLoopbackPair(
         if (connected) handlers()?.binary?.(fromId, copy);
       });
     },
+    sendFrame: (frame: Uint8Array) => {
+      if (!connected) return;
+      const copy = frame.slice();
+      post(() => {
+        if (connected) handlers()?.binary?.(fromId, copy);
+      });
+    },
     // Loopback never backpressures; lossy === reliable here.
   });
 

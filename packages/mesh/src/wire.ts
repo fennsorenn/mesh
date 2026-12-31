@@ -490,7 +490,27 @@ export interface VersionMsg {
  *  their meaning that an older peer would misread. */
 export const MESH_PROTOCOL = 7;
 
+/** One value of a shape: where it is (keys of objects, indices of arrays;
+ *  first the path, in a list of writes), and how it is sent: a number in 8
+ *  bytes or, rounded to that by its writer, 4 (`f`); as JSON; or not at all,
+ *  being always the same. */
+export type ShapeCol =
+  | [at: (string | number)[], as: 'n' | 'f' | 'j']
+  | [at: (string | number)[], as: 'c', is: unknown];
+
+/** What the frames say that `of` numbers `n` (shapes.ts). Before the first of
+ *  them on a link. */
+export interface ShapeMsg {
+  t: 'shape';
+  of: string;
+  n: number;
+  /** The data is a list of writes. */
+  list?: boolean;
+  cols: ShapeCol[];
+}
+
 export type MeshMessage =
+  | ShapeMsg
   | TxMsg
   | DropMsg
   | GoneMsg
@@ -531,4 +551,38 @@ export function encode(msg: MeshMessage): string {
     encoded.set(msg, s);
   }
   return s;
+}
+
+// --- binary frames ----------------------------------------------------------------
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/** `[u32 BE header length][header JSON][payload]`. */
+export function encodeFrame(header: object, payload: Uint8Array): Uint8Array {
+  const h = enc.encode(JSON.stringify(header));
+  const out = new Uint8Array(4 + h.length + payload.length);
+  new DataView(out.buffer).setUint32(0, h.length);
+  out.set(h, 4);
+  out.set(payload, 4 + h.length);
+  return out;
+}
+
+export function decodeFrame(
+  frame: Uint8Array
+): { header: Record<string, unknown>; payload: Uint8Array } | null {
+  if (frame.length < 4) return null;
+  const len = new DataView(
+    frame.buffer,
+    frame.byteOffset,
+    frame.byteLength
+  ).getUint32(0);
+  if (4 + len > frame.length) return null;
+  try {
+    const header = JSON.parse(dec.decode(frame.subarray(4, 4 + len)));
+    if (!header || typeof header !== 'object') return null;
+    return { header, payload: frame.subarray(4 + len) };
+  } catch {
+    return null;
+  }
 }

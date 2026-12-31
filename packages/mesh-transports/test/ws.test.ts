@@ -4,7 +4,7 @@
  * through WsServerTransport ↔ WsBackendTransport.
  */
 import { createServer, type Server } from 'http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   blobSource,
   createMeshPeer,
@@ -155,6 +155,23 @@ describe('ws transport blobs', () => {
     await tabNodes.update('n1', { thumb: upRef }).ack;
     const back = await backend.blobs.fetch(upRef);
     expect(back.bytes).toEqual(up);
+  });
+
+  it('values that keep their keys go as binary frames, both ways', async () => {
+    serverNodes.set('n1', 'x', 1);
+    await waitFor(() => tabNodes.get('n1') !== undefined);
+    for (const [from, to, name] of [
+      [tabNodes, backend, 'pose'],
+      [serverNodes, tab, 'pose2'],
+    ] as const) {
+      const frames = vi.spyOn(to as any, 'onFrame');
+      for (let i = 0; i < 6; i++)
+        from.set('n1', name, { a: i, b: i / 3, c: [i, 'x'] }, { channel: 'preview' });
+      const at = to === tab ? tabNodes : serverNodes;
+      await waitFor(() => (at.get('n1') as any)?.[name]?.a === 5);
+      expect((at.get('n1') as any)[name]).toEqual({ a: 5, b: 5 / 3, c: [5, 'x'] });
+      expect(frames).toHaveBeenCalledTimes(4);
+    }
   });
 
   it('streams a blob past the old 64 MB cap from a tab to the server', async () => {

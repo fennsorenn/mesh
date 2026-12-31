@@ -133,6 +133,9 @@ export class WsServerTransport implements MeshTransport {
           sendBinary: (frame) => {
             if (ws.readyState === ws.OPEN) ws.send(frame, { binary: true });
           },
+          sendFrame: (frame) => {
+            if (ws.readyState === ws.OPEN) ws.send(frame, { binary: true });
+          },
         };
         this.handlers?.peerConnected(pid, link);
         return;

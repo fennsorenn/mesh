@@ -49,10 +49,12 @@ export {
   model,
   field,
   clockField,
+  wire,
   modelOf,
   isModelClass,
   metadataOf,
 } from './model.js';
+export type { WireOptions } from './shapes.js';
 export type {
   FieldKind,
   FieldDecl,
