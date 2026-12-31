@@ -288,7 +288,10 @@ describe('undoing a removal', () => {
       await x.flush();
       errors.mockClear();
       expect(x.peers[t].undo()).toBe(false);
-      expect(errors).toHaveBeenCalledWith('[mesh] undo refused: denied');
+      await x.flush();
+      expect(errors).toHaveBeenCalledWith(
+      expect.stringContaining('[mesh] undo refused: denied (')
+    );
       expect(x.peers[t].canRedo()).toBe(false);
       await x.flush();
       expect(x.order()).toBe('p0 p1 n2 p2');
@@ -304,7 +307,9 @@ describe('undoing a removal', () => {
     expect(x.peers['A#t'].undo()).toBe(true); // it hasn't heard yet
     expect(x.peers['A#t'].canRedo()).toBe(true);
     await x.flush();
-    expect(errors).toHaveBeenCalledWith('[mesh] undo refused: denied');
+    expect(errors).toHaveBeenCalledWith(
+      expect.stringContaining('[mesh] undo refused: denied (')
+    );
     expect(x.peers['A#t'].canRedo()).toBe(false);
     expect(x.order()).toBe('p0 p1 n2 p2');
   });

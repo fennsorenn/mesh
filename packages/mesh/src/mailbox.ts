@@ -24,7 +24,13 @@
  */
 import type { ChannelProps, ChannelRef } from './channels.js';
 import { channelName, MESSAGE_CHANNELS } from './channels.js';
-import type { ModelDecl, StoreView, WriteHandle, WriteOutcome } from './collection.js';
+import type {
+  ModelDecl,
+  StoreView,
+  WriteHandle,
+  WriteInfo,
+  WriteOutcome,
+} from './collection.js';
 import { HOME_RTYPE } from './home.js';
 import type { ModelClass, ModelFields } from './model.js';
 import { participantServer, randomUUID, type HLC, type NodeRef } from './sync.js';
@@ -56,6 +62,8 @@ export interface MailboxOptions {
   /** How long messages are kept (ms); Infinity: until every subscriber has
    *  them. Default: 60 s, on a persisted channel Infinity. */
   timeoutMs?: number;
+  /** See `WriteOpts.quiet`. */
+  quiet?: boolean;
 }
 
 /** How a request ended. */
@@ -111,7 +119,8 @@ export type MailData<T> = Omit<T, 'id'> & { id?: string };
 
 export interface Mailbox<T> {
   readonly id: string;
-  send(data: MailData<T>, opts?: { id?: string }): SendHandle;
+  /** A refusal is told to `MeshPeer.onOutcome`, unless `quiet`. */
+  send(data: MailData<T>, opts?: { id?: string; quiet?: boolean }): SendHandle;
   /** Send and wait for the first reply (default 5 s). The message is kept no
    *  longer than that. */
   request(
@@ -211,6 +220,8 @@ export interface MailNet {
   sign(msg: MailMsg): void;
   /** Why a message can't be from whom it says, if so. */
   unproven(msg: MailMsg): string | undefined;
+  /** Report how `h` ends, if not well. */
+  watch(h: WriteHandle, write: WriteInfo): void;
   readonly store?: MailStore;
   readonly ackTimeoutMs: number;
   /** Above how many messages a queue nobody empties is reported. */
@@ -456,7 +467,18 @@ export class Mailboxes {
       (typeof data?.id === 'string' && data.id ? data.id : randomUUID());
     return {
       id,
-      send: (data, opts) => this.post(type, id, to(), data, idOf(data, opts)),
+      send: (data, opts) => {
+        const h = this.post(type, id, to(), data, idOf(data, opts));
+        if (!opts?.quiet)
+          this.net.watch(h, {
+            rtype: type,
+            id: h.id,
+            op: 'send',
+            channel: this.net.doc(id)?.channel ?? '',
+            mailbox: id,
+          });
+        return h;
+      },
       request: (data, opts) =>
         this.request(type, id, to(), data, idOf(data, opts), opts?.timeoutMs),
       subscribe: (fn, opts) => this.subscribe(type, id, home, fn, opts),

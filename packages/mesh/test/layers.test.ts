@@ -547,7 +547,9 @@ describe('layers: undoing a save (decision 50)', () => {
     const said = vi.spyOn(console, 'error').mockImplementation(() => {});
     w.b.peer.undo();
     await w.flush();
-    expect(said).toHaveBeenCalledWith('[mesh] undo refused: disk full');
+    expect(said).toHaveBeenCalledWith(
+      expect.stringContaining('[mesh] undo refused: disk full (')
+    );
     said.mockRestore();
     expect(bases(w)).toEqual(Array(4).fill('committed'));
     expect(read(w.all, 'v')).toEqual([2, 2, 2, 2]);
@@ -574,7 +576,9 @@ describe('layers: undoing a save (decision 50)', () => {
     const said = vi.spyOn(console, 'error').mockImplementation(() => {});
     w.a.peer.undo();
     await w.flush();
-    expect(said).toHaveBeenCalledWith('[mesh] undo refused: denied');
+    expect(said).toHaveBeenCalledWith(
+      expect.stringContaining('[mesh] undo refused: denied (')
+    );
     said.mockRestore();
     expect(w.s.nodes.baseOf('v')).toBe('committed');
   });
