@@ -21,7 +21,16 @@ import {
   type StoredPosition,
   type StoredSibling,
 } from '@fennsorenn/mesh';
-import { chunks, marks, q, query, run, type Dialect, type Row, type Steps } from './sql.js';
+import {
+  chunks,
+  marks,
+  q,
+  query,
+  run,
+  type Dialect,
+  type Row,
+  type Steps,
+} from './sql.js';
 
 export type Doc = Record<string, unknown>;
 
@@ -32,9 +41,19 @@ export interface Bodies {
   /** Has `rtype` a table of its own? */
   has(rtype: string): boolean;
   /** Store the document; returns what `load` would not give back. */
-  save(rtype: string, id: string, doc: Doc, parent: NodeRef | null, order: string): Steps<Doc | undefined>;
+  save(
+    rtype: string,
+    id: string,
+    doc: Doc,
+    parent: NodeRef | null,
+    order: string
+  ): Steps<Doc | undefined>;
   /** The documents that are there, by id. `rest`: what `save` returned. */
-  load(rtype: string, ids: readonly string[], rest: ReadonlyMap<string, Doc>): Steps<Map<string, Doc>>;
+  load(
+    rtype: string,
+    ids: readonly string[],
+    rest: ReadonlyMap<string, Doc>
+  ): Steps<Map<string, Doc>>;
   remove(rtype: string, ids: readonly string[]): Steps;
 }
 
@@ -120,7 +139,12 @@ export class Docs {
     const big = this.dialect === 'postgres' ? 'BIGINT' : 'INTEGER';
     // Order keys and ids are compared byte by byte, as in memory.
     const text = this.dialect === 'postgres' ? 'TEXT COLLATE "C"' : 'TEXT';
-    const index = (name: string, on: string, cols: string, where = ''): string =>
+    const index = (
+      name: string,
+      on: string,
+      cols: string,
+      where = ''
+    ): string =>
       `CREATE INDEX IF NOT EXISTS ${q(`${this.prefix}${name}`)} ON ${on} (${cols})${where}`;
     return [
       `CREATE TABLE IF NOT EXISTS ${this.docs} (
@@ -139,7 +163,12 @@ export class Docs {
       index('docs_parent', this.docs, 'parent_id, ord'),
       index('docs_type', this.docs, 'rtype'),
       index('docs_share', this.docs, 'share', ' WHERE share IS NOT NULL'),
-      index('docs_removed', this.docs, 'removed_by', ' WHERE removed_by IS NOT NULL'),
+      index(
+        'docs_removed',
+        this.docs,
+        'removed_by',
+        ' WHERE removed_by IS NOT NULL'
+      ),
       `CREATE TABLE IF NOT EXISTS ${this.mail} (
   box TEXT NOT NULL,
   seq ${big} NOT NULL,
@@ -186,7 +215,9 @@ export class Docs {
          removed_at = NULL, removed_by = NULL, ancestors = NULL${
            // A copy of another home's never replaces a document of ours that
            // isn't in memory.
-           own ? '' : ` WHERE ${this.docs}.share IS NOT NULL OR ${this.docs}.removed_at IS NOT NULL`
+           own
+             ? ''
+             : ` WHERE ${this.docs}.share IS NOT NULL OR ${this.docs}.removed_at IS NOT NULL`
          }`,
       id,
       rtype,
@@ -245,13 +276,18 @@ export class Docs {
     const above = new Map<string, string[]>([[r.id, r.ancestors]]);
     if (this.bodies)
       for (const d of [...docs].reverse())
-        if (this.bodies.has(d.rtype)) yield* this.bodies.remove(d.rtype, [d.id]);
+        if (this.bodies.has(d.rtype))
+          yield* this.bodies.remove(d.rtype, [d.id]);
     for (const d of docs) {
       const up = d.parent && above.get(d.parent.id);
       if (d.id !== r.id) above.set(d.id, up ? [d.parent!.id, ...up] : []);
       let { v } = d.id === r.id ? r : r.of;
       if (d.id !== r.id)
-        for (const s of [d.meta.v, d.meta.place, ...Object.values(d.meta.paths ?? {})])
+        for (const s of [
+          d.meta.v,
+          d.meta.place,
+          ...Object.values(d.meta.paths ?? {}),
+        ])
           if (s && newer(s, v)) v = s;
       yield* run(
         `UPDATE ${this.docs} SET meta = ?, data = ?, removed_at = ?, removed_by = ?, ancestors = ? WHERE id = ?`,
@@ -320,7 +356,10 @@ export class Docs {
 
   *cached(share: string): Steps<StoredDoc[]> {
     return yield* this.read(
-      yield* query(`SELECT ${COLUMNS} FROM ${this.docs} d WHERE d.share = ?`, share)
+      yield* query(
+        `SELECT ${COLUMNS} FROM ${this.docs} d WHERE d.share = ?`,
+        share
+      )
     );
   }
 
@@ -336,7 +375,8 @@ export class Docs {
     if (!target) return [];
     if (target.removed_at !== null) return yield* this.read([target]);
     const root =
-      path.find((r) => lazy.includes(r.rtype as string)) ?? path[path.length - 1];
+      path.find((r) => lazy.includes(r.rtype as string)) ??
+      path[path.length - 1];
     const rows = yield* this.below(root.id as string, { until: lazy });
     return yield* this.read([...path, ...rows]);
   }
@@ -370,7 +410,11 @@ export class Docs {
     );
   }
 
-  *siblings(parent: string, at: Position, except: string): Steps<StoredSibling[]> {
+  *siblings(
+    parent: string,
+    at: Position,
+    except: string
+  ): Steps<StoredSibling[]> {
     const from = `SELECT id, ord FROM ${this.docs}
       WHERE parent_id = ? AND share IS NULL AND removed_at IS NULL AND ord <> '' AND id <> ?`;
     const out = (rows: Row[]): StoredSibling[] =>
@@ -378,12 +422,21 @@ export class Docs {
     if (typeof at === 'string') {
       const way = at === 'start' ? '' : ' DESC';
       return out(
-        yield* query(`${from} ORDER BY ord${way}, id${way} LIMIT 1`, parent, except)
+        yield* query(
+          `${from} ORDER BY ord${way}, id${way} LIMIT 1`,
+          parent,
+          except
+        )
       );
     }
     const back = 'before' in at;
     const named = out(
-      yield* query(`${from} AND id = ?`, parent, except, back ? at.before : at.after)
+      yield* query(
+        `${from} AND id = ?`,
+        parent,
+        except,
+        back ? at.before : at.after
+      )
     );
     if (!named.length) return [];
     const way = back ? ' DESC' : '';
@@ -453,15 +506,22 @@ export class Docs {
     if (!this.bodies) return docs;
     const own = new Map<string, StoredDoc[]>();
     for (const d of docs) {
-      if (d.removed || d.share !== undefined || !this.bodies.has(d.rtype)) continue;
+      if (d.removed || d.share !== undefined || !this.bodies.has(d.rtype))
+        continue;
       const list = own.get(d.rtype);
       if (list) list.push(d);
       else own.set(d.rtype, [d]);
     }
     for (const [rtype, list] of own)
       for (const part of chunks(list)) {
-        const rest = new Map(part.flatMap((d) => (d.doc ? [[d.id, d.doc]] : [])));
-        const found = yield* this.bodies.load(rtype, part.map((d) => d.id), rest);
+        const rest = new Map(
+          part.flatMap((d) => (d.doc ? [[d.id, d.doc]] : []))
+        );
+        const found = yield* this.bodies.load(
+          rtype,
+          part.map((d) => d.id),
+          rest
+        );
         for (const d of part) d.doc = found.get(d.id);
       }
     return docs;
@@ -469,7 +529,9 @@ export class Docs {
 
   // --- the queues of mailboxes ---------------------------------------------------
 
-  *box(box: string): Steps<{ messages: StoredMail[]; positions: StoredPosition[] }> {
+  *box(
+    box: string
+  ): Steps<{ messages: StoredMail[]; positions: StoredPosition[] }> {
     const mail = yield* query(
       `SELECT mail FROM ${this.mail} WHERE box = ? ORDER BY seq`,
       box

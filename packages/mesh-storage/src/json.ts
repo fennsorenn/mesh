@@ -13,8 +13,14 @@
 import type { AsyncDatabase, Database, SyncDatabase } from './sql.js';
 import { AsyncStorage, SyncStorage, type StorageOptions } from './storage.js';
 
-export function jsonStorage(db: SyncDatabase, opts?: StorageOptions): SyncStorage;
-export function jsonStorage(db: AsyncDatabase, opts?: StorageOptions): AsyncStorage;
+export function jsonStorage(
+  db: SyncDatabase,
+  opts?: StorageOptions
+): SyncStorage;
+export function jsonStorage(
+  db: AsyncDatabase,
+  opts?: StorageOptions
+): AsyncStorage;
 export function jsonStorage(
   db: Database,
   opts: StorageOptions = {}
@@ -22,7 +28,12 @@ export function jsonStorage(
   return db.sync ? new SyncStorage(db, opts) : new AsyncStorage(db, opts);
 }
 
-export type { AsyncStorage, StorageConfig, StorageOptions, SyncStorage } from './storage.js';
+export type {
+  AsyncStorage,
+  StorageConfig,
+  StorageOptions,
+  SyncStorage,
+} from './storage.js';
 export type {
   AsyncConnection,
   AsyncDatabase,

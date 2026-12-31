@@ -75,7 +75,15 @@ export class Cue {
   @field('string') id!: string;
   @field('number') n!: number;
 }
-export const MODELS: ModelClass[] = [Project, Scene, Node, Light, Clip, Mount, Cue];
+export const MODELS: ModelClass[] = [
+  Project,
+  Scene,
+  Node,
+  Light,
+  Clip,
+  Mount,
+  Cue,
+];
 
 const one = <T>(rows: Row[] | Promise<Row[]>, fn: (rows: Row[]) => T) =>
   Array.isArray(rows) ? fn(rows) : rows.then(fn);
@@ -114,7 +122,9 @@ export const clips: OwnMapping<any> = {
     ];
     return steps.reduce<unknown>(
       (p, [sql, params]) =>
-        p instanceof Promise ? p.then(() => db.run(sql, params)) : db.run(sql, params),
+        p instanceof Promise
+          ? p.then(() => db.run(sql, params))
+          : db.run(sql, params),
       undefined
     );
   },
@@ -124,7 +134,13 @@ export const clips: OwnMapping<any> = {
 
 export const TABLES: (TableMapping | OwnMapping<any>)[] = [
   { model: Project, table: 'projects' },
-  { model: Scene, table: 'scenes', parent: 'project_id', order: 'sort_key', columns: { width: 'w' } },
+  {
+    model: Scene,
+    table: 'scenes',
+    parent: 'project_id',
+    order: 'sort_key',
+    columns: { width: 'w' },
+  },
   { model: Node, table: 'nodes', parent: 'parent_id' },
   clips,
 ];
@@ -156,6 +172,9 @@ export class Disk {
     if (kind === 'typed') for (const sql of APP_TABLES) this.raw.exec(sql);
   }
 
+  schema: (sql: string[]) => Promise<void> = async (sql) => {
+    for (const x of sql) this.raw.exec(x);
+  };
   rows(sql: string, ...params: unknown[]): Row[] {
     return this.raw.prepare(sql).all(...(params as string[])) as Row[];
   }
@@ -253,15 +272,20 @@ export async function start(
     disk.kind === 'json'
       ? jsonStorage(db as never, all)
       : typedStorage(db as never, { ...all, models: MODELS, tables: TABLES });
-  for (const sql of storage.schema()) disk.raw.exec(sql);
+  await disk.schema(storage.schema());
   const blobStore = rest.blobStore && storage.keepBlobs(rest.blobStore);
-  const peer = plain(id, { ...storage.config, ...rest, ...(blobStore ? { blobStore } : {}) });
+  const peer = plain(id, {
+    ...storage.config,
+    ...rest,
+    ...(blobStore ? { blobStore } : {}),
+  });
   await storage.open(peer);
   const s: Server = {
     peer,
     storage,
     stored: async () => {
-      if (disk.way === 'async') await (storage as unknown as AsyncStorage).idle();
+      if (disk.way === 'async')
+        await (storage as unknown as AsyncStorage).idle();
     },
     stop: async () => {
       running.delete(s);

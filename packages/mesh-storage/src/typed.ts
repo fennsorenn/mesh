@@ -76,8 +76,9 @@ export interface OwnMapping<Db extends Connection = Connection> {
   remove(id: string, db: Db): unknown;
 }
 
-export interface TypedOptions<Db extends Connection = Connection>
-  extends StorageOptions {
+export interface TypedOptions<
+  Db extends Connection = Connection,
+> extends StorageOptions {
   /** The app's models, as the peer has them. */
   models: readonly ModelClass[];
   tables: readonly (TableMapping | OwnMapping<Db>)[];
@@ -131,7 +132,8 @@ class Table {
       ...[map.parent, map.order, this.type].filter((c) => c !== undefined),
     ];
     const twice = all.find((c, i) => all.indexOf(c) !== i);
-    if (twice) throw new Error(`${map.table}: two things for column '${twice}'`);
+    if (twice)
+      throw new Error(`${map.table}: two things for column '${twice}'`);
   }
 
   schema(): string {
@@ -199,7 +201,8 @@ class Table {
         const doc: Doc = { id, ...rest.get(id) };
         for (const c of this.columns) {
           const v = row[c.column];
-          if (v !== null && v !== undefined) doc[c.field] = this.decode(c.kind, v);
+          if (v !== null && v !== undefined)
+            doc[c.field] = this.decode(c.kind, v);
         }
         return [id, doc];
       })
@@ -253,12 +256,16 @@ class Tables implements Bodies {
   constructor({ models, tables }: TypedOptions<any>, dialect: Dialect) {
     const all = new Map(models.map((m) => [modelOf(m).rtype, modelOf(m).decl]));
     const entries = new Map<string, TableMapping | OwnMapping<any>>();
-    const types = new Map<TableMapping | OwnMapping<any>, Map<string, readonly FieldDecl[]>>();
+    const types = new Map<
+      TableMapping | OwnMapping<any>,
+      Map<string, readonly FieldDecl[]>
+    >();
     for (const t of tables) {
       const { rtype } = modelOf(t.model);
       if (!all.has(rtype))
         throw new Error(`tables: '${rtype}' is none of the models`);
-      if (entries.has(rtype)) throw new Error(`tables: '${rtype}' is there twice`);
+      if (entries.has(rtype))
+        throw new Error(`tables: '${rtype}' is there twice`);
       entries.set(rtype, t);
       types.set(t, new Map());
     }
@@ -266,10 +273,12 @@ class Tables implements Bodies {
       let at: string | undefined = rtype;
       while (at !== undefined && !entries.has(at)) at = all.get(at)?.base;
       const entry = at === undefined ? undefined : entries.get(at)!;
-      if (entry && !decl.abstract) types.get(entry)!.set(rtype, decl.fields ?? []);
+      if (entry && !decl.abstract)
+        types.get(entry)!.set(rtype, decl.fields ?? []);
     }
     for (const [entry, of] of types) {
-      if ('load' in entry) for (const rtype of of.keys()) this.own.set(rtype, entry);
+      if ('load' in entry)
+        for (const rtype of of.keys()) this.own.set(rtype, entry);
       else {
         const table = new Table(entry, of, dialect);
         for (const rtype of of.keys()) this.tables.set(rtype, table);
@@ -333,13 +342,21 @@ export function typedStorage(
   db: Database,
   opts: TypedOptions<any>
 ): SyncStorage | AsyncStorage {
-  const tables = new Tables(opts, db.dialect ?? (db.sync ? 'sqlite' : 'postgres'));
+  const tables = new Tables(
+    opts,
+    db.dialect ?? (db.sync ? 'sqlite' : 'postgres')
+  );
   return db.sync
     ? new SyncStorage(db, opts, tables)
     : new AsyncStorage(db, opts, tables);
 }
 
-export type { AsyncStorage, StorageConfig, StorageOptions, SyncStorage } from './storage.js';
+export type {
+  AsyncStorage,
+  StorageConfig,
+  StorageOptions,
+  SyncStorage,
+} from './storage.js';
 export type {
   AsyncConnection,
   AsyncDatabase,

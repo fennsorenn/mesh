@@ -58,9 +58,7 @@ export function* query(sql: string, ...params: unknown[]): Steps<Row[]> {
 }
 
 /** A step the app does itself. */
-export function* call<T>(
-  fn: (db: Connection) => T | Promise<T>
-): Steps<T> {
+export function* call<T>(fn: (db: Connection) => T | Promise<T>): Steps<T> {
   return (yield { call: fn }) as T;
 }
 

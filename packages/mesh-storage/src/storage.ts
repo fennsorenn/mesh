@@ -194,7 +194,10 @@ export abstract class Storage {
       const { v, ancestors = [], removal } = c;
       const at = this.now();
       this.write(() =>
-        this.docs.remove({ rtype, id, v, ancestors, of: removal ?? { id, v } }, at)
+        this.docs.remove(
+          { rtype, id, v, ancestors, of: removal ?? { id, v } },
+          at
+        )
       );
     }
   }
@@ -237,7 +240,10 @@ export abstract class Storage {
     const { keepRemovedMs = 24 * HOUR, keepTombstonesMs = 30 * 24 * HOUR } =
       this.opts;
     const now = this.now();
-    const gone = yield* this.docs.purge(now - keepTombstonesMs, now - keepRemovedMs);
+    const gone = yield* this.docs.purge(
+      now - keepTombstonesMs,
+      now - keepRemovedMs
+    );
     // Those the peer itself still keeps, it ends later.
     for (const doc of gone) yield* this.ending(doc);
   }
@@ -302,8 +308,7 @@ export abstract class Storage {
   protected holds(id: string, rtype: string, live = false): boolean {
     const col = this.collection(rtype);
     return (
-      !!col &&
-      (col.replica.has(id) || (!live && col.replica.isTombstoned(id)))
+      !!col && (col.replica.has(id) || (!live && col.replica.isTombstoned(id)))
     );
   }
 
@@ -330,7 +335,9 @@ export abstract class Storage {
         col.put(d.doc, { v, paths, place, mountedAt });
       }
       if (!col.replica.has(d.id))
-        console.error(`[mesh-storage] ${d.rtype} '${d.id}' could not be loaded`);
+        console.error(
+          `[mesh-storage] ${d.rtype} '${d.id}' could not be loaded`
+        );
     }
   }
 
@@ -512,10 +519,16 @@ export class AsyncStorage extends Storage {
         // Queues are read before the documents are given to the peer: no write
         // may come between.
         for (const d of docs)
-          if (d.rtype === MAILBOX_RTYPE && !d.removed && !this.holds(d.id, d.rtype))
+          if (
+            d.rtype === MAILBOX_RTYPE &&
+            !d.removed &&
+            !this.holds(d.id, d.rtype)
+          )
             this.boxes.set(d.id, await this.ask(() => this.docs.box(d.id)));
         // Something here was removed meanwhile, or written and unloaded again.
-      } while (docs.some((d) => since.has(d.id) && !this.holds(d.id, d.rtype, true)));
+      } while (
+        docs.some((d) => since.has(d.id) && !this.holds(d.id, d.rtype, true))
+      );
       runNow(this.bringIn(docs));
     } finally {
       this.reads.delete(since);

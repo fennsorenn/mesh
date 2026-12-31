@@ -34,7 +34,9 @@ const ways: [Kind, Way][] = [
 ];
 
 let error: ReturnType<typeof vi.spyOn>;
-beforeEach(() => void (error = vi.spyOn(console, 'error').mockImplementation(() => {})));
+beforeEach(
+  () => void (error = vi.spyOn(console, 'error').mockImplementation(() => {}))
+);
 afterEach(() => void error.mockRestore());
 
 /** p1 ⊃ s1 ⊃ n1 ⊃ n2, k1 (clip); p1 ⊃ s2 ⊃ n3 */
@@ -42,10 +44,19 @@ async function tree(s: Server): Promise<void> {
   const { peer: p } = s;
   const all = [
     col(p, 'project').create({ id: 'p1', name: 'P' }),
-    col(p, 'scene').create({ id: 's1', name: 'One', width: 2.5, hidden: true, look: { a: [1] } }, at('project', 'p1')),
-    col(p, 'node').create({ id: 'n1', name: 'a', at: { x: 1, y: 2 } }, at('scene', 's1')),
+    col(p, 'scene').create(
+      { id: 's1', name: 'One', width: 2.5, hidden: true, look: { a: [1] } },
+      at('project', 'p1')
+    ),
+    col(p, 'node').create(
+      { id: 'n1', name: 'a', at: { x: 1, y: 2 } },
+      at('scene', 's1')
+    ),
     col(p, 'light').create({ id: 'n2', name: 'b', power: 3 }, at('node', 'n1')),
-    col(p, 'clip').create({ id: 'k1', name: 'k', keys: { u: 1, w: 2 } }, at('scene', 's1')),
+    col(p, 'clip').create(
+      { id: 'k1', name: 'k', keys: { u: 1, w: 2 } },
+      at('scene', 's1')
+    ),
     col(p, 'scene').create({ id: 's2', name: 'Two' }, at('project', 'p1')),
     col(p, 'node').create({ id: 'n3', name: 'c' }, at('scene', 's2')),
   ];
@@ -62,7 +73,9 @@ const has = (p: MeshPeer, rtype: string, id: string) =>
   p.collection(rtype).replica.has(id);
 const doc = (p: MeshPeer, rtype: string, id: string) =>
   p.collection(rtype).replica.raw(id);
-const acked = async (w: { ack: Promise<{ status: string; reason?: string }> }) => {
+const acked = async (w: {
+  ack: Promise<{ status: string; reason?: string }>;
+}) => {
   const r = await w.ack;
   expect([r.status, r.reason]).toEqual(['acked', undefined]);
 };
@@ -112,7 +125,8 @@ describe.each(ways)('%s, %s', (kind, way) => {
       expect(want[1][2].paths).toBeDefined();
       s = await again(s, disk);
       await load(s.peer, 'project', 'p1', 'subtree');
-      for (const [t, id, was] of want) expect(state(s.peer, t, id)).toEqual(was);
+      for (const [t, id, was] of want)
+        expect(state(s.peer, t, id)).toEqual(was);
       expect(s.peer.tree.children('p1').map((c) => c.id)).toEqual(['s2', 's1']);
     });
 
@@ -126,8 +140,12 @@ describe.each(ways)('%s, %s', (kind, way) => {
         look: null,
         extra: { deep: [null, 'x\u0000y'] },
       };
-      await acked(col(s.peer, 'scene').create(odd as never, at('project', 'p1')));
-      await acked(col(s.peer, 'scene').create({ id: 's4' }, at('project', 'p1')));
+      await acked(
+        col(s.peer, 'scene').create(odd as never, at('project', 'p1'))
+      );
+      await acked(
+        col(s.peer, 'scene').create({ id: 's4' }, at('project', 'p1'))
+      );
       s = await again(s, disk);
       await load(s.peer, 'project', 'p1', 'subtree');
       expect(doc(s.peer, 'scene', 's3')).toEqual(odd);
@@ -149,16 +167,26 @@ describe.each(ways)('%s, %s', (kind, way) => {
       const nodes = col(s.peer, 'node');
       expect(nodes.replica.has('n1')).toBe(false);
       expect(nodes.replica.isTombstoned('n1')).toBe(true);
-      nodes.put({ id: 'n1', name: 'old' }, { v, place: { parent: { rtype: 'scene', id: 's1' }, order: 'a' } });
+      nodes.put(
+        { id: 'n1', name: 'old' },
+        { v, place: { parent: { rtype: 'scene', id: 's1' }, order: 'a' } }
+      );
       expect(nodes.replica.has('n1')).toBe(false);
-      expect(JSON.parse(row(disk, 'n2')!.ancestors)).toEqual(['n1', 's1', 'p1', 'S']);
+      expect(JSON.parse(row(disk, 'n2')!.ancestors)).toEqual([
+        'n1',
+        's1',
+        'p1',
+        'S',
+      ]);
     });
 
     it('keeps grants, in force', async () => {
       await tree(s);
       await tab();
       s = await again(s, disk);
-      expect(s.peer.collection('grant').get('tabs')).toMatchObject({ grantee: 'S' });
+      expect(s.peer.collection('grant').get('tabs')).toMatchObject({
+        grantee: 'S',
+      });
       const t = plain('S#u');
       net = new Net();
       net.link(s.peer, t);
@@ -173,9 +201,20 @@ describe.each(ways)('%s, %s', (kind, way) => {
       const t = await tab();
       const grants = docsOf(disk).length;
       expect(grants).toBeGreaterThan(before);
-      s.peer.collection('node').create({ id: 'gone' }, { ...at('scene', 's1'), channel: 'tick' } as never);
-      t.grants.grant({ grantee: 'S', root: home('S#t'), types: ['project'], rights: { read: true } });
-      t.collection('project').create({ id: 'mine', name: 'M' }, at('home', 'S#t'));
+      s.peer.collection('node').create({ id: 'gone' }, {
+        ...at('scene', 's1'),
+        channel: 'tick',
+      } as never);
+      t.grants.grant({
+        grantee: 'S',
+        root: home('S#t'),
+        types: ['project'],
+        rights: { read: true },
+      });
+      t.collection('project').create(
+        { id: 'mine', name: 'M' },
+        at('home', 'S#t')
+      );
       void s.peer.subscribe({ types: ['project'], root: home('S#t') });
       await net.settle();
       await s.stored();
@@ -194,20 +233,45 @@ describe.each(ways)('%s, %s', (kind, way) => {
       });
       const acks: Promise<{ status: string }>[] = [];
       s.peer.batch(() => {
-        acks.push(col(s.peer, 'node').create({ id: 'x1' }, at('scene', 's1')).ack);
+        acks.push(
+          col(s.peer, 'node').create({ id: 'x1' }, at('scene', 's1')).ack
+        );
         acks.push(col(s.peer, 'node').remove('n1').ack);
-        acks.push(col(s.peer, 'node').create({ id: 'bad' }, at('scene', 's1')).ack);
+        acks.push(
+          col(s.peer, 'node').create({ id: 'bad' }, at('scene', 's1')).ack
+        );
       });
       for (const a of acks) expect((await a).status).toBe('rejected');
       boom();
       await s.stored();
       expect(docsOf(disk)).toHaveLength(n);
       expect(row(disk, 'n1')!.removed_at).toBeNull();
-      if (kind === 'typed') expect(disk.rows('SELECT id FROM nodes')).toHaveLength(3);
+      if (kind === 'typed')
+        expect(disk.rows('SELECT id FROM nodes')).toHaveLength(3);
       await acked(col(s.peer, 'node').update('n1', { name: 'still' }));
       s = await again(s, disk);
       await load(s.peer, 'node', 'n1');
       expect(doc(s.peer, 'node', 'n1')).toMatchObject({ name: 'still' });
+    });
+
+    it('that is refused is not read back', async () => {
+      await tree(s);
+      s = await again(s, disk);
+      const { peer: p } = s;
+      await load(p, 'project', 'p1');
+      let refused!: { ack: Promise<{ status: string }> };
+      p.batch(() => {
+        refused = col(p, 'scene').create({ id: 's9' }, at('project', 'p1'));
+        col(p, 'scene').create({ id: 's10' }, at('project', 'nowhere'));
+        // Asks the storage for what is not in memory.
+        expect(col(p, 'scene').get('s9')).toBeUndefined();
+        expect(col(p, 'node').get('n3')).toBeUndefined();
+      });
+      expect((await refused.ack).status).toBe('rejected');
+      await vi.waitFor(() => expect(has(p, 'node', 'n3')).toBe(true));
+      await s.stored();
+      expect(has(p, 'scene', 's9')).toBe(false);
+      expect(row(disk, 's9')).toBeUndefined();
     });
 
     it('that the database refuses', async () => {
@@ -248,7 +312,12 @@ describe.each(ways)('%s, %s', (kind, way) => {
 
     it('a unit, with the way to it', async () => {
       await s.peer.collection('light').load('n2');
-      for (const [t, id] of [['scene', 's1'], ['node', 'n1'], ['light', 'n2'], ['clip', 'k1']])
+      for (const [t, id] of [
+        ['scene', 's1'],
+        ['node', 'n1'],
+        ['light', 'n2'],
+        ['clip', 'k1'],
+      ])
         expect(has(s.peer, t, id)).toBe(true);
       expect(has(s.peer, 'scene', 's2')).toBe(false);
       expect(await s.peer.collection('node').load('nowhere')).toBeUndefined();
@@ -256,18 +325,31 @@ describe.each(ways)('%s, %s', (kind, way) => {
 
     it('the documents of a type without what is in them', async () => {
       const t = await tab();
-      await t.subscribe({ types: ['scene'], root: { rtype: 'project', id: 'p1' } });
+      await t.subscribe({
+        types: ['scene'],
+        root: { rtype: 'project', id: 'p1' },
+      });
       await net.settle();
-      expect(col(t, 'scene').all().map((d) => d.id).sort()).toEqual(['s1', 's2']);
+      expect(
+        col(t, 'scene')
+          .all()
+          .map((d) => d.id)
+          .sort()
+      ).toEqual(['s1', 's2']);
       expect(has(s.peer, 'scene', 's1')).toBe(true);
       expect(has(s.peer, 'node', 'n1')).toBe(false);
       expect(s.peer.lazy.isComplete('p1')).toBe(false);
       // What is in them comes when it is asked for, and changes arrive.
-      await t.subscribe({ types: ['node'], root: { rtype: 'scene', id: 's1' } });
+      await t.subscribe({
+        types: ['node'],
+        root: { rtype: 'scene', id: 's1' },
+      });
       await net.settle();
       expect(has(t, 'node', 'n1')).toBe(true);
       expect(has(s.peer, 'node', 'n3')).toBe(false);
-      await acked(col(s.peer, 'scene').create({ id: 's9' }, at('project', 'p1')));
+      await acked(
+        col(s.peer, 'scene').create({ id: 's9' }, at('project', 'p1'))
+      );
       await net.settle();
       expect(has(t, 'scene', 's9')).toBe(true);
     });
@@ -277,15 +359,25 @@ describe.each(ways)('%s, %s', (kind, way) => {
         await load(s.peer, 'project', 'p1', 'subtree');
         return s.peer.tree.children('p1').map((c) => c.id);
       };
-      await acked(col(s.peer, 'scene').create({ id: 'end' }, at('project', 'p1')));
-      await acked(col(s.peer, 'scene').create({ id: 'first' }, { ...at('project', 'p1'), at: 'start' }));
+      await acked(
+        col(s.peer, 'scene').create({ id: 'end' }, at('project', 'p1'))
+      );
+      await acked(
+        col(s.peer, 'scene').create(
+          { id: 'first' },
+          { ...at('project', 'p1'), at: 'start' }
+        )
+      );
       expect(has(s.peer, 'scene', 's1')).toBe(false);
       expect(await order()).toEqual(['first', 's1', 's2', 'end']);
     });
 
     it('takes a writer at its word who names one of those', async () => {
       const t = await tab();
-      await t.subscribe({ types: ['scene'], root: { rtype: 'project', id: 'p1' } });
+      await t.subscribe({
+        types: ['scene'],
+        root: { rtype: 'project', id: 'p1' },
+      });
       await net.settle();
       // Nothing holds them at S but the subscription.
       s = await again(s, disk);
@@ -295,7 +387,10 @@ describe.each(ways)('%s, %s', (kind, way) => {
       net.link(s.peer, t);
       await net.settle();
       await waiting.ack;
-      expect(row(disk, 'mid') === undefined || row(disk, 'mid')!.ord > row(disk, 's1')!.ord).toBe(true);
+      expect(
+        row(disk, 'mid') === undefined ||
+          row(disk, 'mid')!.ord > row(disk, 's1')!.ord
+      ).toBe(true);
       const w2 = w.create({ id: 'mid2' }, { after: 's1' });
       await net.settle();
       await acked(w2);
@@ -317,9 +412,17 @@ describe.each(ways)('%s, %s', (kind, way) => {
       if (kind === 'typed')
         for (const t of ['projects', 'scenes', 'nodes', 'clips', 'clip_keys'])
           expect(disk.rows(`SELECT * FROM ${t}`)).toEqual([]);
-      expect(JSON.parse(row(disk, 'n2')!.ancestors)).toEqual(['n1', 's1', 'p1', 'S']);
+      expect(JSON.parse(row(disk, 'n2')!.ancestors)).toEqual([
+        'n1',
+        's1',
+        'p1',
+        'S',
+      ]);
       // It is known to be gone.
-      const late = await col(s.peer, 'node').create({ id: 'late' }, at('scene', 's1')).ack;
+      const late = await col(s.peer, 'node').create(
+        { id: 'late' },
+        at('scene', 's1')
+      ).ack;
       expect(late).toMatchObject({ status: 'rejected' });
 
       expect(s.peer.undo()).toBe(true);
@@ -327,16 +430,33 @@ describe.each(ways)('%s, %s', (kind, way) => {
       await s.stored();
       s = await again(s, disk);
       await load(s.peer, 'project', 'p1', 'subtree');
-      expect(doc(s.peer, 'scene', 's1')).toEqual({ id: 's1', name: 'One', width: 2.5, hidden: true, look: { a: [1] } });
-      expect(doc(s.peer, 'light', 'n2')).toEqual({ id: 'n2', name: 'b', power: 3 });
-      expect(doc(s.peer, 'clip', 'k1')).toEqual({ id: 'k1', name: 'k', keys: { u: 1, w: 2 } });
+      expect(doc(s.peer, 'scene', 's1')).toEqual({
+        id: 's1',
+        name: 'One',
+        width: 2.5,
+        hidden: true,
+        look: { a: [1] },
+      });
+      expect(doc(s.peer, 'light', 'n2')).toEqual({
+        id: 'n2',
+        name: 'b',
+        power: 3,
+      });
+      expect(doc(s.peer, 'clip', 'k1')).toEqual({
+        id: 'k1',
+        name: 'k',
+        keys: { u: 1, w: 2 },
+      });
       expect(s.peer.tree.children('p1').map((c) => c.id)).toEqual(['s1', 's2']);
     });
 
     it('is undone by a tab after its home was restarted', async () => {
       await tree(s);
       const t = await tab();
-      await t.subscribe({ types: ['scene', 'node', 'light'], root: { rtype: 'project', id: 'p1' } });
+      await t.subscribe({
+        types: ['scene', 'node', 'light'],
+        root: { rtype: 'project', id: 'p1' },
+      });
       await net.settle();
       const w = col(t, 'scene').remove('s1');
       await net.settle();
@@ -391,8 +511,14 @@ describe.each(ways)('%s, %s', (kind, way) => {
     let h: MeshPeer;
     beforeEach(async () => {
       h = plain('H');
-      h.collection('project').create({ id: 'hp', name: 'theirs' }, at('home', 'H'));
-      h.collection('scene').create({ id: 'hs', name: 'S' }, at('project', 'hp'));
+      h.collection('project').create(
+        { id: 'hp', name: 'theirs' },
+        at('home', 'H')
+      );
+      h.collection('scene').create(
+        { id: 'hs', name: 'S' },
+        at('project', 'hp')
+      );
       h.grants.grant({
         id: 'g',
         grantee: 'S',
@@ -401,7 +527,11 @@ describe.each(ways)('%s, %s', (kind, way) => {
         rights: RUCD,
       });
       net.link(s.peer, h);
-      await acked(s.peer.collection('mount').create({ id: 'm', home: 'H', root: 'hp' }, at('home', 'S')));
+      await acked(
+        s.peer
+          .collection('mount')
+          .create({ id: 'm', home: 'H', root: 'hp' }, at('home', 'S'))
+      );
       await net.settle();
       await s.stored();
     });
@@ -415,7 +545,8 @@ describe.each(ways)('%s, %s', (kind, way) => {
       await net.settle();
       expect(row(disk, 'hs')).toMatchObject({ share: SHARE });
       expect(row(disk, SHARE)).toMatchObject({ share: null, rtype: 'share' });
-      if (kind === 'typed') expect(disk.rows('SELECT * FROM scenes')).toEqual([]);
+      if (kind === 'typed')
+        expect(disk.rows('SELECT * FROM scenes')).toEqual([]);
       const was = state(s.peer, 'scene', 'hs');
       expect(was.paths).toBeDefined();
       const since = s.peer.mountedAt('mount', 'm');
@@ -465,7 +596,9 @@ describe.each(ways)('%s, %s', (kind, way) => {
       await s.stored();
       expect(row(disk, 'hs')).toBeUndefined();
       // Even if the process ended in between.
-      disk.raw.exec(`INSERT INTO mesh_docs (id, rtype, ord, share, meta, data) VALUES ('stray', 'scene', '', '${SHARE}', '{"v":{"t":1,"c":0,"n":"H"}}', '{"id":"stray"}')`);
+      disk.raw.exec(
+        `INSERT INTO mesh_docs (id, rtype, ord, share, meta, data) VALUES ('stray', 'scene', '', '${SHARE}', '{"v":{"t":1,"c":0,"n":"H"}}', '{"id":"stray"}')`
+      );
       await restart();
       expect(has(s.peer, 'scene', 'stray')).toBe(false);
       expect(row(disk, 'stray')).toBeUndefined();
@@ -481,20 +614,54 @@ describe.each(ways)('%s, %s', (kind, way) => {
       validate.mockRestore();
       const r = await w.ack;
       expect(r.status).toBe('rejected');
-      expect(JSON.parse(row(disk, 'hs')!.data)).toEqual({ id: 'hs', name: 'S' });
+      expect(JSON.parse(row(disk, 'hs')!.data)).toEqual({
+        id: 'hs',
+        name: 'S',
+      });
       // Nor one nobody answers.
       net.cut('S', 'H');
       net.link(s.peer, plain('X'));
-      const made = s.peer.collection('scene').create({ id: 'never' }, at('project', 'hp'));
+      const made = s.peer
+        .collection('scene')
+        .create({ id: 'never' }, at('project', 'hp'));
       expect((await made.ack).status).not.toBe('acked');
       await s.stored();
       expect(row(disk, 'never')).toBeUndefined();
     });
 
+    it('what we write into it is kept once its home has it, and stays in memory', async () => {
+      const mine = s.peer.collection('scene');
+      const made = mine.create({ id: 'hs2', name: 'x' }, at('project', 'hp'));
+      await s.stored();
+      expect(row(disk, 'hs2')).toBeUndefined();
+      await net.settle();
+      await acked(made);
+      const w = mine.update('hs2', { name: 'mine' });
+      await net.settle();
+      await acked(w);
+      const gone = mine.remove('hs');
+      await net.settle();
+      await acked(gone);
+      await s.stored();
+      expect(row(disk, 'hs')).toBeUndefined();
+      const was = state(s.peer, 'scene', 'hs2');
+      expect(was.doc).toMatchObject({ name: 'mine' });
+      // Nothing would bring it back while it is mounted.
+      expect(s.peer.lazy.unload({ rtype: 'scene', id: 'hs2' })).toMatchObject({
+        unloaded: false,
+        reason: 'held',
+      });
+      await restart();
+      expect(state(s.peer, 'scene', 'hs2')).toEqual(was);
+    });
+
     it('never replaces a document of ours with the same id', async () => {
       await tree(s);
       s = await (net.cut('S', 'H'), again(s, disk));
-      h.collection('node').create({ id: 'n3', name: 'theirs' }, at('scene', 'hs'));
+      h.collection('node').create(
+        { id: 'n3', name: 'theirs' },
+        at('scene', 'hs')
+      );
       net.link(s.peer, h);
       await net.settle();
       await s.stored();
@@ -505,16 +672,23 @@ describe.each(ways)('%s, %s', (kind, way) => {
   describe('mailboxes and blobs', () => {
     it('keep a queue over a restart, until its mailbox goes', async () => {
       await tree(s);
-      const box = s.peer.mailboxes.create(Cue, { ...at('project', 'p1'), channel: 'committed' });
+      const box = s.peer.mailboxes.create(Cue, {
+        ...at('project', 'p1'),
+        channel: 'committed',
+      });
       await box.ack;
-      const send = (n: number) => s.peer.mailboxes.open(Cue, box.id).send({ n });
+      const send = (n: number) =>
+        s.peer.mailboxes.open(Cue, box.id).send({ n });
       await acked(send(1));
       await acked(send(2));
       s = await again(s, disk);
       const got: number[] = [];
       s.peer.mailboxes
         .open(Cue, box.id)
-        .subscribe((m) => void got.push(m.data.n), { name: 'a', keepMs: Infinity });
+        .subscribe((m) => void got.push(m.data.n), {
+          name: 'a',
+          keepMs: Infinity,
+        });
       await vi.waitFor(() => expect(got).toEqual([1, 2]));
       await acked(send(3));
       await vi.waitFor(() => expect(got).toEqual([1, 2, 3]));
@@ -540,7 +714,9 @@ describe.each(ways)('%s, %s', (kind, way) => {
       s = await start(disk, first.cfg);
       await tree(s);
       const pic = { $blob: hash, size: 3, mime: 'image/png' };
-      await acked(col(s.peer, 'scene').update('s1', { look: { pic } } as never));
+      await acked(
+        col(s.peer, 'scene').update('s1', { look: { pic } } as never)
+      );
       expect(first.said.get('s1')).toEqual([hash]);
 
       const second = refer();
@@ -571,11 +747,15 @@ describe.each(ways)('%s, %s', (kind, way) => {
       s = await start(disk, { blobStore: store, undo: { keepRemoved: 0 } });
       await tree(s);
       const pic = { $blob: 'b'.repeat(64), size: 3, mime: 'image/png' };
-      await acked(col(s.peer, 'scene').update('s1', { look: { pic } } as never));
+      await acked(
+        col(s.peer, 'scene').update('s1', { look: { pic } } as never)
+      );
       const stop = s.peer.collection('scene').onCommitted((c) => {
         if (c.op === 'remove') throw new Error('no');
       });
-      expect((await col(s.peer, 'scene').remove('s1').ack).status).toBe('rejected');
+      expect((await col(s.peer, 'scene').remove('s1').ack).status).toBe(
+        'rejected'
+      );
       stop();
       await s.stored();
       expect(said.get('s1')).toEqual([pic.$blob]);
@@ -600,14 +780,20 @@ describe('typed tables', () => {
     const disk = new Disk('typed', 'sync');
     const s = await start(disk);
     await tree(s);
-    expect(disk.rows('SELECT * FROM scenes WHERE id = ?', 's1')[0]).toMatchObject({
+    expect(
+      disk.rows('SELECT * FROM scenes WHERE id = ?', 's1')[0]
+    ).toMatchObject({
       project_id: 'p1',
       name: 'One',
       hidden: 1,
       w: 2.5,
       look: '{"a":[1]}',
     });
-    expect(disk.rows('SELECT id, rtype, power, parent_id FROM nodes ORDER BY id').map((r) => ({ ...r }))).toEqual([
+    expect(
+      disk
+        .rows('SELECT id, rtype, power, parent_id FROM nodes ORDER BY id')
+        .map((r) => ({ ...r }))
+    ).toEqual([
       { id: 'n1', rtype: 'node', power: null, parent_id: 's1' },
       { id: 'n2', rtype: 'light', power: 3, parent_id: 'n1' },
       { id: 'n3', rtype: 'node', power: null, parent_id: 's2' },
@@ -628,21 +814,30 @@ describe('typed tables', () => {
     const made = typedStorage(db, {
       models: MODELS,
       tables: [
-        { model: Scene, table: 'scene', columns: { look: false }, parent: 'up' },
+        {
+          model: Scene,
+          table: 'scene',
+          columns: { look: false },
+          parent: 'up',
+        },
         { model: SceneNode, table: 'node' },
       ],
     });
     for (const sql of made.schema()) disk.raw.exec(sql);
-    const cols = (t: string) => disk.rows(`PRAGMA table_info(${t})`).map((r) => r.name);
+    const cols = (t: string) =>
+      disk.rows(`PRAGMA table_info(${t})`).map((r) => r.name);
     expect(cols('scene')).toEqual(['id', 'up', 'name', 'hidden', 'width']);
     expect(cols('node')).toEqual(['id', 'rtype', 'name', 'at', 'power']);
   });
 
   it('refuse a mapping that can’t be right', () => {
     const db = new Disk('json', 'sync').driver() as never;
-    const make = (tables: never[]) => () => typedStorage(db, { models: MODELS, tables });
+    const make = (tables: never[]) => () =>
+      typedStorage(db, { models: MODELS, tables });
     const scene = { model: Scene, table: 't' };
-    expect(make([{ ...scene, columns: { nmae: 'n' } } as never])).toThrow(/no field 'nmae'/);
+    expect(make([{ ...scene, columns: { nmae: 'n' } } as never])).toThrow(
+      /no field 'nmae'/
+    );
     expect(make([{ ...scene, parent: 'name' } as never])).toThrow(/two things/);
     expect(make([scene as never, scene as never])).toThrow(/twice/);
   });
@@ -668,7 +863,9 @@ describe('an asynchronous database', () => {
     let s = await start(disk);
     await tree(s);
     await acked(col(s.peer, 'node').update('n1', { name: 'late' }));
-    expect(s.peer.lazy.unload({ rtype: 'scene', id: 's1' }).unloaded).toBe(true);
+    expect(s.peer.lazy.unload({ rtype: 'scene', id: 's1' }).unloaded).toBe(
+      true
+    );
     await load(s.peer, 'node', 'n1');
     expect(doc(s.peer, 'node', 'n1')).toMatchObject({ name: 'late' });
     s = await again(s, disk);
