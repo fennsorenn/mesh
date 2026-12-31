@@ -200,5 +200,9 @@ describe('known divergences (for M11)', () => {
     'the id of a removed document used for another type in another home, the removal refused: acks hang'
   );
   it.todo('an undo that times out keeps its redo step');
+  it.todo(
+    'a write from a home on its way as the last mount of its share goes: it stays in memory here ' +
+      '(mesh-storage fuzz.test.ts, seed 115)'
+  );
   it.todo('seed 94016, 15 steps, drops ab: a document below a node that is gone');
 });

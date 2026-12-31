@@ -947,6 +947,7 @@ export class MeshPeer implements PeerCore {
         held: (root, ids) => this.lazyHeld(root, ids),
         unloadLocal: (rtype, id) => this.lazyUnloadLocal(rtype, id),
         now: () => this.now(),
+        deciding: () => this.currentSet !== null,
       },
       { loader: cfg.loader, unloadIdleMs: cfg.unloadIdleMs },
       {
@@ -5197,6 +5198,12 @@ export class MeshPeer implements PeerCore {
   /** Does anything hold `ids` (the unit under `root`) in memory: a
    *  subscription covering it, a write awaiting its ack, a local observer? */
   private lazyHeld(root: string, ids: ReadonlySet<string>): boolean {
+    // A set that is refused puts back what it changed: beside the rest.
+    if (this.currentSet) return true;
+    // Another home's: this peer's storage isn't asked for those, and what
+    // brought them doesn't bring them twice.
+    const rtype = this.index.rtypeOf(root);
+    if (!rtype || this.homeKey(rtype, root) !== this.id) return true;
     for (const list of this.inSubs.values())
       for (const { sub } of list) {
         if (sub.bounded) {
@@ -9219,6 +9226,8 @@ export class MeshPeer implements PeerCore {
       if (p.write.op === 'remove' && p.stamp)
         this.removedAt(p.col, p.id, p.stamp, this.id);
       if (!msg.lost) this.forgetLoose(p);
+      // What this peer writes elsewhere is told once it is in.
+      for (const e of [p, ...(p.carried ?? [])]) this.tellStanding(e.col, e.id);
       if (p.undo && !msg.lost) this.pushUndo(p.undo, p.undoGroup);
       this.settleOwed(p);
       p.resolve({ status: 'acked' });
@@ -9526,17 +9535,7 @@ export class MeshPeer implements PeerCore {
     const doc = col.replica.raw(id);
     // Hidden by a removal that waits: they had that, and hear how it ends.
     if (!doc && this.hiddenBy(col, id)) return;
-    if (doc)
-      this.safeTaps(col, {
-        op: 'upsert',
-        rtype: col.rtype,
-        id,
-        doc,
-        v: col.replica.rootStamp(id),
-        place: col.replica.placeOf(id),
-        origin: this.id,
-        channel: col.baseOf(id),
-      });
+    if (doc) this.tellStanding(col, id);
     for (const peer of new Set([...(before ?? []), ...now])) {
       if (peer === except) continue;
       if (now.includes(peer)) this.sendState(col, id, peer);
@@ -9548,6 +9547,23 @@ export class MeshPeer implements PeerCore {
           refused: !doc || undefined,
         });
     }
+  }
+
+  /** Tell taps document `id`, of another home (or none known until now), as it
+   *  stands here: no single change says it. */
+  private tellStanding(col: AnyCollection, id: string): void {
+    const doc = col.replica.raw(id);
+    const main = col.order.main;
+    if (main === undefined || (doc && !col.isSaved(id))) return;
+    this.safeTaps(col, {
+      op: doc ? 'upsert' : 'remove',
+      rtype: col.rtype,
+      id,
+      ...(doc ? { doc } : { cached: true }),
+      v: doc ? col.replica.rootStamp(id) : col.replica.newestStamp(id),
+      origin: this.id,
+      channel: main,
+    });
   }
 
   /** Send `peer` document `id` as it stands here, to replace what it has. */
@@ -9585,12 +9601,8 @@ export class MeshPeer implements PeerCore {
     });
     this.replaceRestored(col, id, p.unplace, p.preTomb);
     this.noteUnsaved(col, id, was, this.id);
-    // It was told as it was made: a durable peer has it stored.
-    const { restored: _, ...change } = restored;
-    this.safeTaps(
-      col,
-      change.op === 'remove' ? { ...change, cached: true } : change
-    );
+    // It may have been stored with what another change was told of.
+    this.tellStanding(col, id);
     col.notify(restored, preChain);
     moved?.(restored);
     if (!col.replica.has(id)) this.yieldMovesInto(id);
@@ -11012,16 +11024,7 @@ export class MeshPeer implements PeerCore {
     this.noteBlobs(rtype, id);
     if (this.homeless.has(id)) return;
     const col = this.collections.get(rtype)!;
-    if (col.replica.has(id))
-      this.safeTaps(col, {
-        op: 'upsert',
-        rtype,
-        id,
-        doc: col.replica.raw(id),
-        v: col.replica.rootStamp(id),
-        origin: this.id,
-        channel: col.baseOf(id),
-      });
+    if (col.replica.has(id)) this.tellStanding(col, id);
   }
 
   private noteBlobs(rtype: string, id: string): void {

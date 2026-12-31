@@ -129,6 +129,8 @@ export interface LazyHost {
   /** Drop (rtype, id) from memory without telling taps, observers or peers. */
   unloadLocal(rtype: string, id: string): void;
   now(): number;
+  /** Is a set open, which may still be refused? */
+  deciding(): boolean;
 }
 
 export interface LazyOptions {
@@ -316,7 +318,11 @@ export class Lazy implements LazyApi {
     let p = this.inflight.get(k);
     if (!p) {
       this.loading.set(ref.id, (this.loading.get(ref.id) ?? 0) + 1);
-      p = run().finally(() => {
+      // A storage that takes part in the open set would answer with what that
+      // wrote, refused or not. (A set is over before anything awaited is.)
+      p = (
+        this.host.deciding() ? Promise.resolve().then(run) : run()
+      ).finally(() => {
         this.inflight.delete(k);
         const left = (this.loading.get(ref.id) ?? 1) - 1;
         if (left > 0) this.loading.set(ref.id, left);
