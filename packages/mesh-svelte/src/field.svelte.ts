@@ -45,6 +45,8 @@ export class MeshField<V, T extends object = Record<string, unknown>> {
    *  draft — comparing against it would drop every edit as a no-op. */
   #gesture: { base: V | undefined } | null = null;
   #lastPreviewAt = 0;
+  /** Is a preview of ours out? It stays until a commit or `cancel` ends it. */
+  #previewed = false;
   readonly #stored: MeshSelector<T, V | undefined>;
   readonly #live: boolean;
   readonly #interval: number;
@@ -96,6 +98,7 @@ export class MeshField<V, T extends object = Record<string, unknown>> {
     const now = Date.now();
     if (now - this.#lastPreviewAt < this.#interval) return;
     this.#lastPreviewAt = now;
+    this.#previewed = true;
     this.collection.set(this.id, this.path, v, { channel: 'preview' });
   };
 
@@ -105,9 +108,20 @@ export class MeshField<V, T extends object = Record<string, unknown>> {
     this.#gesture = null;
     const next = v !== undefined ? v : this.#draft?.v;
     this.#draft = null;
-    if (next === undefined) return;
-    if (next === (g ? g.base : this.#committed())) return; // genuinely unchanged
+    // Genuinely unchanged: nothing to commit, and nothing left to preview.
+    if (next === undefined || next === (g ? g.base : this.#committed()))
+      return this.cancel();
+    this.#previewed = false;
     if (this.collection.get(this.id)) this.collection.set(this.id, this.path, next);
+  };
+
+  /** Give the edit up: the field shows the document again, here and everywhere.
+   *  Call it when the control goes away mid-edit (`onDestroy`). */
+  cancel = (): void => {
+    this.#gesture = null;
+    this.#draft = null;
+    if (this.#previewed) this.collection.cancelPreview(this.id, this.path);
+    this.#previewed = false;
   };
 
   /** Commit without a gesture, for discrete controls (checkbox, select). */

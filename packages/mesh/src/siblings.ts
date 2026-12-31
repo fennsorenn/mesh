@@ -8,7 +8,7 @@
  * server turns it on (`MeshPeerConfig.directSiblings`, off by default):
  *
  * - The server ({@link SiblingPairs}) notices traffic it relays between two of
- *   its tabs: unstamped ops (preview, control) it fans out from one to the
+ *   its tabs: messages and lossy values (preview, control) it fans out from one to the
  *   other, and addressed ops and replies either way. It offers the pair to
  *   each other (their rosters) once the traffic is a stream and the relay
  *   round trip `rtt(S,A) + rtt(S,B)` is at least `minGainMs`. A shared
@@ -21,11 +21,12 @@
  *   nobody keeps and the server no longer relays for drops out of the rosters
  *   and the transports close it.
  *
- * **Decided** (user, 2026-12-25): a sibling link carries unretained traffic
- * only (preview and control ops, replies, blobs referenced in them);
+ * **Decided** (user, 2026-12-25): a sibling link carries what isn't kept
+ * only (preview values, control ops, replies, blobs referenced in them);
  * documents keep going through the server. Each side enforces it: a tab
- * sends a sibling no retained-channel op and no snapshot documents, and
- * ignores them from one. A tab checks a sibling's ops against the grants
+ * sends a sibling nothing but messages and values on a lossy channel for a
+ * document both hold (no create, removal or snapshot), and ignores the rest
+ * from one. A tab checks a sibling's ops against the grants
  * its server holds for that sibling (delivered to it as delegated grants),
  * so nothing reaches a tab directly that the server would not have passed on.
  *

@@ -155,7 +155,7 @@ describe('collection-shaped bindings', () => {
         computes++;
         return c.all().map((n) => n.title);
       },
-      { skip: (ch) => ch.op === 'ephemeral' }
+      { skip: (ch) => ch.op === 'layer' }
     );
     const t = track(() => sel.current);
     const before = computes;

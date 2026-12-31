@@ -299,7 +299,7 @@ export interface BlobErrMsg {
  *  is all in, so nobody sees half of it. A peer on the way passes the set on
  *  toward its home, or refuses it when it is the writer's way there and
  *  can't reach it. Each op keeps its own `ack`, so writers await their
- *  writes as before. Only stamped, retained-channel ops travel in a tx. */
+ *  writes as before. Only stamped ops travel in a tx. */
 export interface TxMsg {
   t: 'tx';
   ops: OpEnvelope[];

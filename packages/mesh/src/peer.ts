@@ -190,7 +190,7 @@ export interface MeshPeerConfig {
    *  signalled through it) once they exchange a stream of preview or
    *  control traffic and the relay through it costs at least `minGainMs`
    *  (see siblings.ts). Off by default; `true` uses the defaults. Only
-   *  unretained traffic takes such a link: documents keep going through the
+   *  messages and lossy values take such a link: documents keep going through the
    *  server. */
   directSiblings?: boolean | DirectSiblingsConfig;
 }
@@ -933,7 +933,7 @@ export class MeshPeer implements PeerCore {
   }
 
   /** A participant (a tab) lets its server read its home tree: the home
-   *  document and every retained type, at and below its home. The
+   *  document and every type that has documents, at and below its home. The
    *  server caches that tree while the tab is linked (see syncTabHome), so
    *  what the tab decides in its home (its presence) reaches the server and
    *  the server's other subscribers. */
@@ -1146,7 +1146,7 @@ export class MeshPeer implements PeerCore {
    *  of it, and their own participants (who serve on their server's behalf
    *  over a direct link). Another tab of our own server only while its
    *  direct link beats the relay through that server (siblings.ts), and then
-   *  only for its unretained traffic. A grant one of our own participants
+   *  only for its messages and lossy values. A grant one of our own participants
    *  issued us (on its home) serves only the interest in that home
    *  (`tabHome`). */
   private sourcesFor(sub: SubscriptionRequest, tabHome?: string): Set<string> {
@@ -1274,7 +1274,7 @@ export class MeshPeer implements PeerCore {
     this.notifyStatus();
   }
 
-  /** Server: we passed unretained traffic from `a` on to `b`; two of our own
+  /** Server: we passed messages or lossy values from `a` on to `b`; two of our own
    *  participants streaming through us may be worth a direct link. */
   private noteRelay(a: string, b: string): void {
     if (!this.pairs || a === b) return;
@@ -3454,7 +3454,7 @@ export class MeshPeer implements PeerCore {
     return doc;
   }
 
-  /** Run the collection's validator on the document a retained write would
+  /** Run the collection's validator on the document a write would
    *  leave behind. Returns the data to apply: the write's own data, or — when
    *  the validator corrected the document — the corrected whole document
    *  (`corrected: true`, to be applied as an upsert). Undefined when there is
@@ -4625,8 +4625,10 @@ export class MeshPeer implements PeerCore {
     if (base === undefined && w.op === 'upsert') this.firm.add(env);
     if (!isLocal) this.fanout(col, env, preRecipients, decider);
     this.startBeat();
-    if (decider === 'self' && change.op === 'upsert' && pre && !pre.doc)
+    if (decider === 'self' && change.op === 'upsert' && pre && !pre.doc) {
+      this.layersAfter(col, w.id);
       this.tellParked(col, w.id);
+    }
 
     if (!set) {
       // Hydrate or runtime: in as applied, not part of a set's decision.
@@ -6323,7 +6325,7 @@ export class MeshPeer implements PeerCore {
     entry.status = 'active';
     this.unsettledLegs.delete(entry);
     if (senderId !== this.upstream) this.announceLinks();
-    // A sibling serves the subscription's unretained traffic only: its
+    // A sibling serves the subscription's messages and lossy values only: its
     // snapshot carries nothing, and the server's answers the subscribe().
     if (this.routes.isSibling(senderId)) return;
     this.clock.observe(msg.watermark);

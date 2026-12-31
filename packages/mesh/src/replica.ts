@@ -388,7 +388,7 @@ export class Replica<T extends object> {
     return this.pathStamps.get(id)?.get(path);
   }
 
-  // --- retained writes ---------------------------------------------------------
+  // --- writes to the document ---------------------------------------------------------
 
   /** `place` (stamped `v` unless it says otherwise) counts only if newer
    *  than where the document sits: replacing a document doesn't move it. */

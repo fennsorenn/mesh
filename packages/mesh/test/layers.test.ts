@@ -354,12 +354,13 @@ describe('layers: a base channel per document', () => {
   });
 
   it('what the old base got after the save lies on top of it', async () => {
-    const w = await world();
+    let now = Date.now();
+    const w = await world({ now: () => now });
     w.a.nodes.create({ id: 'v', x: 1 }, { channel: 'runtime' });
     await w.flush();
     // Tab b saves while tab a, who doesn't know yet, goes on writing.
     w.b.nodes.save('v');
-    await new Promise((r) => setTimeout(r, 3));
+    now += 3;
     w.a.nodes.set('v', 'x', 2);
     await w.flush();
     for (const { nodes } of [w.s, w.a, w.b])
@@ -656,6 +657,76 @@ describe('layers: previews (decisions 20, 21)', () => {
     expect(f.nodes.get('n')).toEqual({ id: 'n', x: 2 });
     f.nodes.set('n', '', { id: 'n', z: 3 }, { channel: 'preview' });
     expect(f.nodes.get('n')).toEqual({ id: 'n', z: 3 });
+  });
+});
+
+describe('layers: when the document comes and goes', () => {
+  it('of one created again, only what was written after its removal counts', () => {
+    const at = (c: number) => ({ t: Date.now(), c, n: 'X' });
+    const ops = {
+      old: (n: Collection<Doc>) =>
+        n.applyLayer('n', 'runtime', [{ path: 'a', value: 1 }], at(1), { origin: 'X' }),
+      gone: (n: Collection<Doc>) =>
+        n.applyOp('remove', 'n', undefined, undefined, at(2), {
+          origin: 'X',
+          channel: 'committed',
+        }),
+      new: (n: Collection<Doc>) =>
+        n.applyLayer('n', 'runtime', [{ path: 'b', value: 1 }], at(3), { origin: 'X' }),
+      again: (n: Collection<Doc>) =>
+        n.applyOp(
+          'upsert',
+          'n',
+          undefined,
+          { id: 'n' },
+          at(4),
+          { origin: 'X', channel: 'committed' },
+          { parent: home('S'), order: 'V' }
+        ),
+    };
+    for (const order of [
+      ['old', 'gone', 'new', 'again'],
+      ['gone', 'old', 'new', 'again'],
+      ['gone', 'again', 'old', 'new'],
+      ['new', 'gone', 'again', 'old'],
+    ] as const) {
+      const { nodes } = solo();
+      nodes.create({ id: 'n' });
+      nodes.replica.forgetStamps('n');
+      for (const o of order) ops[o](nodes);
+      expect([order, nodes.get('n')]).toEqual([order, { id: 'n', b: 1 }]);
+    }
+  });
+
+  it('a refused set puts back the layers it cleared, and keeps those written in it', async () => {
+    const w = await world();
+    w.s.nodes.create({ id: 'n', x: 1 });
+    await w.flush();
+    w.b.nodes.set('n', 'x', 2, { channel: 'preview' });
+    await w.flush();
+    const [set] = w.a.peer.batch(() => [
+      w.a.nodes.set('n', 'x', 3),
+      w.a.nodes.set('n', 'y', 4, { channel: 'runtime' }),
+      w.a.nodes.move('n', under('n')), // can't be
+    ]);
+    expect(await set.ack).toMatchObject({ status: 'rejected' });
+    await w.flush();
+    for (const { nodes } of [w.s, w.a, w.b])
+      expect(nodes.get('n')).toEqual({ id: 'n', x: 2, y: 4 });
+  });
+
+  it('what is written while a removal waits is there when it is refused', async () => {
+    const w = await world({ tabs: { read: true, update: true, create: true } });
+    w.s.nodes.create({ id: 'n', x: 1 });
+    await w.flush();
+    w.b.nodes.set('n', 'x', 2, { channel: 'runtime' });
+    const removal = w.a.nodes.remove('n').ack;
+    w.s.nodes.set('n', 'y', 3, { channel: 'runtime' });
+    await w.flush();
+    expect(await removal).toMatchObject({ status: 'rejected' });
+    await w.flush();
+    for (const { nodes } of [w.s, w.a, w.b])
+      expect(nodes.get('n')).toEqual({ id: 'n', x: 2, y: 3 });
   });
 });
 

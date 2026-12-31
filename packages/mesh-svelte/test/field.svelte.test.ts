@@ -34,6 +34,22 @@ describe('meshField', () => {
     f.preview('A');
     f.commit();
     expect(peer.canUndo()).toBe(false);
+    expect(notes.isLive('a')).toBe(false); // nor does its preview stay
+  });
+
+  it('cancel gives the edit up, here and at everyone who saw it', async () => {
+    const { link, srvNotes, tabNotes } = await serverAndTab();
+    srvNotes.create({ id: 'a', title: 'A' });
+    await link.flush();
+    const f = meshField(tabNotes, 'a', 'title', '', { previewIntervalMs: 0 });
+    f.preview('AB');
+    await link.flush();
+    expect(srvNotes.get('a')?.title).toBe('AB');
+    f.cancel();
+    await link.flush();
+    expect(f.editing).toBe(false);
+    expect(f.value).toBe('A');
+    expect(srvNotes.get('a')?.title).toBe('A');
   });
 
   it('livePreview: false keeps the draft local until commit', () => {
