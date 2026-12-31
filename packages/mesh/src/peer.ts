@@ -298,8 +298,7 @@ export interface UndoEntry {
   unsaved?: { base: string; by: string; doc: unknown };
 }
 
-/** A place with the siblings around it: a position that holds when the home
- *  gives the siblings new order keys (`rebalance`). */
+/** What a removal took, kept for an undo. */
 interface RemovedTree {
   spot: Spot;
   docs: RemovedDoc[];
@@ -307,6 +306,8 @@ interface RemovedTree {
   partial?: boolean;
 }
 
+/** A place with the siblings around it: a position that holds when the home
+ *  gives the siblings new order keys (`rebalance`). */
 interface Spot {
   place: Place;
   prev?: string;
@@ -11326,7 +11327,6 @@ function cameFrom(peer: string, env: OpEnvelope): boolean {
   return peer === env.origin || peer === participantServer(env.origin);
 }
 
-/** Which removal of `id`: `v` is its stamp (off the wire, for a restore). */
 /** What waited, and comes too late. */
 const CLOSED: WriteOutcome = { status: 'rejected', reason: 'closed' };
 
@@ -11341,6 +11341,7 @@ function isStamp(v: unknown): v is HLC {
   );
 }
 
+/** Which removal of `id`: `v` is its stamp (off the wire, for a restore). */
 function removalKey(id: string, v: unknown): string {
   const s = v as HLC | undefined;
   return JSON.stringify([id, s?.t, s?.c, s?.n]);

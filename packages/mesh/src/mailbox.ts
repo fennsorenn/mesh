@@ -183,7 +183,9 @@ export interface StoredPosition {
 
 /** Keeps the queues of mailboxes on persisted channels, on the peer that hosts
  *  them (`MeshPeerConfig.mailStore`). Every call takes effect before it
- *  returns; `add` may throw, and the message is refused. */
+ *  returns; `add` may throw, and the message is refused. (One that only
+ *  queues the call, for an asynchronous database, can lose a message that was
+ *  accepted if the process ends.) */
 export interface MailStore {
   load(box: string): { messages: StoredMail[]; positions: StoredPosition[] };
   add(box: string, mail: StoredMail): void;

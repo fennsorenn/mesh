@@ -47,8 +47,8 @@ Not worked out yet. Likely `packages/mesh/src/collection.ts` (`ModelDecl.lazy`),
 
 - Migrating rpg_manager and volleyball to the new API, including rpg_manager's residency
   moving to lazy types: a separate session (vspark's switch plan, step 5).
-- Deleting unloaded subtrees from storage: the app's job (point 8, superseded; planned for
-  the storage adapters, 0.4 M9).
+- Deleting unloaded subtrees from storage: the app's job (point 8, superseded; done by
+  the [storage adapters](../modules/mesh-storage.md), 0.4 M9).
 
 ## Approach
 
@@ -68,7 +68,8 @@ Not worked out yet. Likely `packages/mesh/src/collection.ts` (`ModelDecl.lazy`),
 7. A subtree is only unloaded when nothing holds it: subscriptions, mounts, pending
    writes. Unloading marks its parent incomplete.
 8. *(Superseded 2026-12-30, see Constraints. The home does not load unloaded parts before
-   removing; deleting them in storage waits for the adapters, 0.4 M9.)*
+   removing; the [storage adapters](../modules/mesh-storage.md), 0.4 M9, delete them in
+   storage.)*
    Subtree deletes stay with the app. Loaded parts are deleted through the mesh,
    unloaded parts directly in storage. Unloaded means no holders, so no other peer has
    a copy. Mounting servers that were offline drop theirs on the complete snapshot when

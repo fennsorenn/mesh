@@ -32,7 +32,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Wire (0.4, M8): signing, ids of hidden parents, blob lifetime, wire shapes (values that keep their keys as binary frames, `@wire`) | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` | implemented (on dev, unreleased) | [signing](modules/mesh.md#signed-writes), [hidden parents](modules/mesh.md#parents-the-subscriber-isnt-shown), [blobs](modules/mesh.md#blobs), [wire shapes](modules/mesh.md#wire-shapes) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
-| Storage adapters (0.4, M9): optional package for peers that store their tree; one generic JSON table (`/json`) or one table per document type (`/typed`) | `@fennsorenn/mesh-storage` (new) | WIP (on `feature/mesh-0.4-storage`, nothing built yet) | [modules/mesh.md](modules/mesh.md#storage-adapters) |
+| Storage adapters (0.4, M9): optional package for peers that store their tree in SQLite or PostgreSQL; one JSON table (`/json`) or a table per type (`/typed`) | `@fennsorenn/mesh-storage` | implemented (on `dev`, unreleased) | [modules/mesh-storage.md](modules/mesh-storage.md); [the core's side](modules/mesh.md#what-the-core-offers-a-storage) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
 | TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
@@ -61,7 +61,9 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   the writer's grant names, or, for a tab, the one its server vouches for.
   Documents are taken only from their home, or by a tab from its own server.
 - Durable peers persist through `onCommitted` taps and hydrate with `put` /
-  `putTombstone` — storage is always app-side.
+  `putTombstone`. The core does no storage: the app writes it, or takes
+  `mesh-storage`, which plugs into the peer's loader, taps, `commitSet` and
+  `mailStore`.
 - A channel is a layer of a document. The one it was created on is its base;
   on each other channel its type lists it can have a patch, and reads show the
   topmost value, field by field. Built in are `committed` (the only one that is
@@ -76,11 +78,17 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
 
 ## Key decisions
 
-- Durability is never in the package (hydrate + tap) — apps own storage.
-- Storage adapters are one optional package outside the core. The mesh's own facts
-  decide what is stored where, and the app passes a small SQL interface, so there
-  is no new dependency (**decided**, user, 2026-12-31;
-  [details](modules/mesh.md#storage-adapters)).
+- Durability is never in the core (hydrate + tap) — apps own the database.
+- Storage adapters are one optional package outside the core (**decided**,
+  supervising session, 2026-12-31; [details](modules/mesh-storage.md#decisions)):
+  - The mesh's own facts decide what is stored where, so there is no rule per type to
+    get wrong. Copies of other homes' documents never reach the app's tables.
+  - Columns come from the model's fields; overrides are on the server's side, as
+    browsers share the model classes.
+  - The app passes a small SQL interface and runs the table definitions in its own
+    migrations, so there is no new dependency.
+  - A synchronous database takes part in deciding a set and can refuse it. An
+    asynchronous one stores after the ack, and a crash loses what is still queued.
 - The parent is mesh-managed, not an app field; models list allowed parent types
   as plain data, and a document that names no parent goes under the writing
   peer's home (**decided**, user, 2026-12-30).

@@ -5,8 +5,8 @@
 > airtight spec — the worker is interactive and may ask to refine it.
 > Builds on [class-models.md](class-models.md) and [lazy-types.md](lazy-types.md).
 
-> **Partly superseded** (user, 2026-12-31, 0.4 phase M9; see [Storage
-> adapters](../modules/mesh.md#storage-adapters)). The body below is unchanged.
+> **Built in 0.4 phase M9, partly otherwise** (2026-12-31; see
+> [mesh-storage](../modules/mesh-storage.md)). The body below is unchanged.
 > - The separate Drizzle package (`mesh-drizzle`): instead one package,
 >   `@fennsorenn/mesh-storage`, with `/json` and `/typed`, reaches the database through
 >   a small SQL interface the app passes.
