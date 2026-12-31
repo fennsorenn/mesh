@@ -292,6 +292,21 @@ describe('what the store is told', () => {
     expect(has(h, a, b)).toEqual([false, false]);
   });
 
+  it('whatever order they are loaded in', async () => {
+    const { store, said } = recording();
+    const h = peer('H', { blobStore: store });
+    const a = await put(h, 1);
+    const v = { t: 1, c: 0, n: 'H' };
+    const at = (rtype: string, id: string) => ({ v, place: { parent: { rtype, id }, order: 'V' } }) as never;
+    docs(h, 'part').put({ id: 'p', pic: a }, at('doc', 'd'));
+    docs(h).put({ id: 'd' }, at('doc', 'top'));
+    expect(said).toEqual([]);
+    docs(h).put({ id: 'top' }, at('home', 'H'));
+    expect(said).toEqual([`part p: ${a.$blob.slice(0, 4)}`]);
+    now += LONG;
+    expect(has(h, a)).toEqual([true]);
+  });
+
   it('nothing at a peer that isn’t the home', async () => {
     const { store, said } = recording();
     const h = peer('H');

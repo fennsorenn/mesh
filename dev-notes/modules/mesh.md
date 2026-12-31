@@ -202,7 +202,8 @@ documents.
   get their rights as (very permissive) grants, not as a blank check.
 - Grants for a direct link are delivered by the brokering server at link setup.
 - Blob grants are derived from the documents that reference the blob
-  (implemented as egress-derived access, see [Blobs](#blobs)).
+  (at egress, and at a document's home from what it holds, see
+  [Blobs](#blobs)).
 - Secrets are a grant pattern (own rtype, write-only, never granted to remote
   peers, encrypted at rest), not a separate channel.
 
@@ -1182,6 +1183,8 @@ subscriber's grants cover, including types they leave out: without it the peer
 couldn't tell whose tree the unit is in. If the peer already gets that unit by
 another subscription, the source says which (`same`) and sends nothing. When the
 root, or something above it, moves, the source says so again (`tellAbove`).
+This is about the unit's root only; for parents left out further down, see
+[Parents the subscriber isn't shown](#parents-the-subscriber-isnt-shown).
 
 **Races.** What a peer just let go or moved is news to its source, and the
 other way round. Each of these was found by `unitsFuzz.test.ts`:
@@ -1206,6 +1209,33 @@ may not read. Apps must not put secrets in ids; contents stay protected.
 **Cost to know about.** A rooted subscription by type at a source that loads
 still loads the whole subtree, also when it only lists (`['scene']` below a
 project).
+
+#### Parents the subscriber isn't shown
+
+**Decided** (0.4 decision 68). A document can sit below a parent that the
+subscriber isn't served, because its type isn't granted or not subscribed. Its
+source says what that parent sits below, so such documents, and edits of them,
+arrive live like any other. Tests: `hiddenParents.test.ts`, and "what is created
+or edited below a parent the tab isn't shown arrives at once" in
+`units.test.ts`.
+
+**The source** sends `AboveMsg` (`above`): for each such parent (`of`) what it
+sits below (`up`), nearest first up to the home, which ends it.
+
+- It goes out before the first message that needs it (`tellParents`, in
+  `transmit`), and again when something in the chain moves (`tellHidden`).
+- Each link is told a chain once (`hiddenTold`, cleared when the link drops).
+- It holds ids and types only, and leaves out what no grant of the subscriber
+  covers ([ids are not confidential](#units)).
+
+**The receiver** keeps it in `hiddenAbove`, which the containment index
+(`outerParent`), `aboveUnheld` and `homeKey` consult.
+
+- It takes a chain only from who [speaks for that
+  home](#who-speaks-for-a-home), and never one of its own home.
+- A changed chain is treated like a move of what is below it (`serveMoved`): a
+  server's own subscribers gain or lose documents by it, and hear the new chain.
+- Entries are never pruned (ids only).
 
 ### Link state
 
@@ -1998,11 +2028,13 @@ it. At the home itself a signed write counts whoever brings it.
   algorithm, like every other) and ignored now, so it needs no protocol break.
 - **Direct links**: a peer takes from a writer directly that writer's own values
   that nobody saves.
-- **Home not known**: if a document sits below a parent this peer was never told
-  of, the source is taken at its word.
+- **Home not known**: the source is taken at its word only for documents already
+  here, or being recovered, whose parent is gone. Of a parent the peer isn't
+  shown, the source [says whose it is](#parents-the-subscriber-isnt-shown). A new
+  document below a parent nobody told of isn't admitted, as no grant covers it.
 
 Blob access is not a stored grant: it is derived from the documents that
-reference the blob, at egress — see [Blobs](#blobs).
+reference the blob — see [Blobs](#blobs).
 
 ## Mailboxes
 
@@ -2127,6 +2159,30 @@ only once every caller waiting for the same blob has cancelled; a caller
 without a signal never does, nor does serving the blob on to another peer.
 Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
 
+**How long they stay.** **Decided** (0.4 decision 25). Tests:
+`blobLifetime.test.ts`.
+
+- **At a document's home**, the blobs a saved document refers to are kept as long
+  as a reference exists, whatever their lifetime and the store's size (they don't
+  count toward `maxBytes`). After the last reference they have the default 10
+  minutes, so undoing a removal later than that can find the bytes gone.
+- Values on channels that aren't saved, unsaved documents and messages don't
+  count: those blobs have their lifetime only.
+- **At any other peer** a blob is a copy: LRU with a lifetime, and can be fetched
+  again.
+- **The home fetches what it lacks** when it takes the reference, and again when
+  a source links up or someone sends the reference. It warns once if it can't.
+  So a write that refers to a large blob makes the home download it, up to
+  `maxBlobBytes`; one larger than the store's whole `maxBytes` (256 MB by
+  default) can't be fetched into the built-in stores (`too_large`).
+
+Code: `noteChanged` in `peer.ts` (called by `Collection.notify`), `noteDoc` and
+`noteUnloaded` in `blobs.ts`. What the store has to do: `refer`, under Stores
+below.
+
+Documents may be hydrated (`put`) in any order: one whose home isn't known yet is
+counted once what it is in arrives (`homeless` in `peer.ts`).
+
 **Access — derived at egress.** **Decided (user, 2026-12-07).** In
 `MeshPeer.transmit`, after the egress filter, a non-lossy message whose content
 references a blob grants the recipient fetch access to it (`noteEgress`):
@@ -2136,9 +2192,15 @@ references a blob grants the recipient fetch access to it (`noteEgress`):
 - a **message** of a mailbox, or a reply: for 10 minutes from when it was sent
   on (`UNRETAINED_ACCESS_MS`).
 
+A document's home also serves a blob to whoever may read a saved document that
+refers to it, though it never sent it that reference (e.g. the peer's own write;
+`mayFetch`).
+
 **Routing.** Sources are noted at ingress (`noteIngress`, on `op` and
 `sub_ok`): a peer fetches a hash from the peers that sent it a reference, most
-recent first, then from its upstream. A peer asked for a blob it doesn't hold
+recent first, then from its upstream. A document's home, or the server it is
+reached through, is one more source for what a peer sends it a reference to,
+asked after those that sent one (`keeps`). A peer asked for a blob it doesn't hold
 fetches it in its own name and serves it from its cache (**pull-through**), so
 bytes only pass the two endpoints' servers (principle 8). The hash is verified
 before caching. Idle timeout per source 15 s (`BLOB_IDLE_TIMEOUT_MS`), then the
@@ -2167,6 +2229,17 @@ of `@fennsorenn/mesh`), updated chunk by chunk; injectable via
 written as they arrive, never preallocated. `LruStore` is the exported base
 (TTL per entry, default 10 min `DEFAULT_BLOB_TTL_MS`, LRU cap, `dropped()`
 hook). Pluggable via `MeshPeerConfig.blobStore`.
+
+`refer(doc, hashes)` (optional) tells the store which blobs a saved document of
+this peer's home refers to: all of them, whenever they change and when the
+document is loaded; none when it is gone; nothing when it is only unloaded.
+`LruStore` keeps this in memory. A store that outlasts the process has to keep
+the references too, since after a restart it hears of a document only once that
+is loaded. A storage adapter (planned, M9) that deletes documents that aren't
+loaded has to call it with none for them. A store without `refer` behaves as if
+nothing referred to its blobs: they end with their lifetime, and the home doesn't
+fetch what it lacks.
+
 - `MemoryBlobStore` — default, 256 MB cap.
 - `BlobObjectStore` — holds `Blob` / `File` objects (the browser keeps big
   Blobs on disk itself); `putBlob`, `blobOf`.
@@ -2204,7 +2277,7 @@ relative to JSON messages (the pacer may hold them); the blob protocol doesn't
 depend on that ordering.
 
 Tests: `packages/mesh/test/blobs.test.ts` (incl. streaming, flow control,
-compat, cancellation), `packages/mesh-transports/test/{ws,webrtc,pacing}.test.ts`.
+compat, cancellation), `blobLifetime.test.ts`, `packages/mesh-transports/test/{ws,webrtc,pacing}.test.ts`.
 
 ## Client authentication (WS transport)
 
@@ -2730,13 +2803,6 @@ and acks are left hanging.
 **Known gap** (for 0.4 M11; older than M7): an undo or redo that times out
 (`reverted`) is reported, but its step stays on the other stack, as if it had
 been done: `expirePending` doesn't call `replayRefused`.
-
-**Known gap:** a document created below a parent that a subscriber isn't shown
-(its type isn't granted) reaches it with the next snapshot, not at once, unless
-that parent is the root of its grant. The same goes for edits of a document that
-sits below such a parent. The source does send them; the subscriber refuses
-them because it can't tell whose tree the parent is in. (A `todo` in
-`units.test.ts`.)
 
 ## Data shapes
 

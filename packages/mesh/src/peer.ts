@@ -10611,14 +10611,31 @@ export class MeshPeer implements PeerCore {
     return mail;
   }
 
+  /** Saved documents whose home isn't known (yet), for `noteBlobs`. */
+  private readonly homeless = new Set<string>();
+
   /** PeerCore: keeps the blobs that saved documents of our home refer to. */
   noteChanged(rtype: string, c: AppliedChange<any>): void {
     const col = this.collections.get(rtype);
     if (!col?.stores || c.op === 'layer') return;
-    const ref = { rtype, id: c.id };
-    const saved = col.replica.has(c.id) && col.isSaved(c.id);
-    if (saved && this.homeKey(col.rtype, c.id) !== this.id) return;
-    this.blobService.noteDoc(ref, saved ? col.replica.raw(c.id) : undefined);
+    this.noteBlobs(rtype, c.id);
+    // What was loaded before what it is in.
+    if (this.homeless.size && c.doc !== undefined)
+      for (const id of this.index.subtree(c.id))
+        if (this.homeless.has(id)) this.noteBlobs(this.index.rtypeOf(id)!, id);
+  }
+
+  private noteBlobs(rtype: string, id: string): void {
+    const col = this.collections.get(rtype)!;
+    const saved = col.replica.has(id) && col.isSaved(id);
+    const home = saved ? this.homeKey(rtype, id) : undefined;
+    if (saved && home === undefined) this.homeless.add(id);
+    else this.homeless.delete(id);
+    if (saved && home !== this.id) return;
+    this.blobService.noteDoc(
+      { rtype, id },
+      saved ? col.replica.raw(id) : undefined
+    );
   }
 
   /** Where a message to or from a mailbox goes next: between two tabs, always
