@@ -1221,6 +1221,11 @@ other way round. Each of these was found by `unitsFuzz.test.ts`:
 - A unit that went while the link was down is answered by "nothing for you"
   (`sub_wait`): from its home that means it is gone (`unitGone`).
 
+**Known gap: undo.** Undoing a write in a unit that has been let go since does
+nothing (`undo()` returns false), as its documents aren't here to compare with,
+and uses the step up: it doesn't work later either. If the unit is read again
+before the undo, it works.
+
 **Cost to know about.** A rooted subscription by type at a source that loads
 still loads the whole subtree, also when it only lists (`['scene']` below a
 project).
