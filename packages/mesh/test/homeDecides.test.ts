@@ -101,6 +101,7 @@ async function collab() {
   const ab = link('A', 'B');
   const bt = link('B', 'B#t');
   const ata = link('A', 'A#ta');
+  const atA: MeshMessage[] = [];
   const atB: MeshMessage[] = [];
   const commits: string[] = [];
   const afterLog: string[] = [];
@@ -129,7 +130,7 @@ async function collab() {
   const a = createMeshPeer({
     models: watched('A'),
     identity: { peerId: 'A' },
-    transports: [ab.a, ata.a],
+    transports: [recording(ab.a, atA), ata.a],
     ackTimeoutMs: 500,
     commitSet: (apply) => {
       commits.push('begin');
@@ -208,6 +209,7 @@ async function collab() {
   T.vps.create({ id: 'vp:B#t', home: 'B#t', name: 'here' });
   await flush();
   for (const p of [a, b, t, ta]) p.clearUndoHistory();
+  atA.length = 0;
   atB.length = 0;
   seen.length = 0;
   afterLog.length = 0;
@@ -222,6 +224,7 @@ async function collab() {
     T,
     TA,
     ab,
+    atA,
     atB,
     commits,
     afterLog,
@@ -706,6 +709,133 @@ describe('a batch across two homes is a set for each', () => {
     expect(no).toMatchObject({ status: 'rejected', reason: 'no' });
     for (const p of [x.B, x.T]) expect(names(p)).toEqual(['after yes', 'yes']);
     expect(names(x.A)[0]).toBe('after yes');
+  });
+
+  describe('what a tap writes to another home, when what it ran for is refused here', () => {
+    /** B's own NB: its tap writes to A's documents, then fails on 'no'. */
+    const tapped = async (tap: (x: Awaited<ReturnType<typeof collab>>) => void) => {
+      const x = await collab();
+      x.B.nodes.onCommitted((c) => {
+        if (c.id !== 'NB') return;
+        tap(x);
+        if (c.doc?.name === 'no') throw new Error('no');
+      });
+      return x;
+    };
+    const statuses = async (x: Awaited<ReturnType<typeof collab>>, h: { ack: Promise<WriteOutcome> }[]) =>
+      (await settle(h, x.flush)).map((o) => o.status);
+
+    it('goes with it: a single write', async () => {
+      const x = await tapped((x) => void x.B.nodes.set('N', 'name', 'tap'));
+      const told: string[] = [];
+      x.b.onOutcome((o, w) => void told.push(`${w.id} ${o.status}`));
+      expect(await statuses(x, [x.B.nodes.set('NB', 'name', 'no')])).toEqual(['rejected']);
+      expect(told.sort()).toEqual(['N rejected', 'NB rejected']);
+      for (const p of [x.A, x.B, x.T]) expect(names(p)[0]).toBe('n');
+    });
+
+    it('goes with it: in a batch, whose own writes to that home stay', async () => {
+      const x = await tapped((x) => void x.B.nodes.set('N', 'name', 'tap'));
+      expect(
+        await statuses(
+          x,
+          x.b.batch(() => [
+            x.B.nodes.set('N2', 'name', 'mine'),
+            x.B.nodes.set('NB', 'name', 'no'),
+          ])
+        )
+      ).toEqual(['acked', 'rejected']);
+      for (const p of [x.A, x.B, x.T]) {
+        expect(p.nodes.get('N')?.name).toBe('n');
+        expect(p.nodes.get('N2')?.name).toBe('mine');
+      }
+    });
+
+    it.each(['before', 'after', 'both'])(
+      'and so for the same document, written by the batch %s',
+      async (when) => {
+        const x = await tapped((x) => void x.B.nodes.set('N', 'name', 'tap'));
+        const h = x.b.batch(() => [
+          ...(when !== 'after' ? [x.B.nodes.set('N', 'a', 1)] : []),
+          x.B.nodes.set('NB', 'name', 'ok'),
+          ...(when !== 'before' ? [x.B.nodes.set('N', 'b', 2)] : []),
+          x.B.nodes.set('NB', 'name', 'no'),
+        ]);
+        await settle(h, x.flush);
+        for (const p of [x.A, x.B, x.T])
+          expect(p.nodes.get('N')).toMatchObject({
+            name: 'n',
+            ...(when !== 'after' ? { a: 1 } : {}),
+            ...(when !== 'before' ? { b: 2 } : {}),
+          });
+      }
+    );
+
+    it('and the batch’s own then goes back to what was there', async () => {
+      const x = await tapped((x) => void x.B.nodes.set('N', 'name', 'tap'));
+      const h = x.b.batch(() => [
+        x.B.nodes.set('NB', 'name', 'ok'),
+        x.B.nodes.set('N', 'b', 2),
+        x.B.nodes.set('NB', 'name', 'no'),
+        x.B.nodes.move('N2', { parent: { rtype: 'node', id: 'N2' } }),
+      ]);
+      expect(await statuses(x, h)).toEqual(Array(4).fill('rejected'));
+      for (const p of [x.A, x.B, x.T]) {
+        expect(p.nodes.get('N')?.name).toBe('n');
+        expect(p.nodes.get('N')).not.toHaveProperty('b');
+      }
+    });
+
+    it('a removal comes back whole, with what the batch wrote below it', async () => {
+      const x = await tapped((x) => void x.B.nodes.remove('N2'));
+      x.B.nodes.create({ id: 'C' }, { parent: { rtype: 'node', id: 'N2' } });
+      await x.flush();
+      await settle(
+        x.b.batch(() => [
+          x.B.nodes.set('C', 'name', 'mine'),
+          x.B.nodes.set('NB', 'name', 'no'),
+        ]),
+        x.flush
+      );
+      for (const p of [x.A, x.B, x.T]) {
+        expect(p.nodes.get('N2')).toBeDefined();
+        expect(p.nodes.get('C')?.name).toBe('mine');
+      }
+    });
+
+    it('and what the batch made anew after such a removal stays', async () => {
+      const x = await tapped((x) => void x.B.nodes.remove('N2'));
+      x.B.nodes.create({ id: 'C', name: 'old' }, { parent: { rtype: 'node', id: 'N2' } });
+      await x.flush();
+      const [, made] = await settle(
+        x.b.batch(() => [
+          x.B.nodes.set('NB', 'name', 'ok'),
+          x.B.nodes.create({ id: 'C', name: 'new' }, { parent: { rtype: 'node', id: 'N' } }),
+          x.B.nodes.set('NB', 'name', 'no'),
+        ]),
+        x.flush
+      );
+      expect(made.status).toBe('acked');
+      for (const p of [x.A, x.B, x.T]) {
+        expect(p.nodes.get('N2')).toBeDefined();
+        expect(p.nodes.get('C')?.name).toBe('new');
+      }
+    });
+
+    it('accepted, it is one set with the batch’s own for that home', async () => {
+      const x = await tapped((x) => void x.B.nodes.set('N', 'name', 'tap'));
+      expect(
+        await statuses(
+          x,
+          x.b.batch(() => [
+            x.B.nodes.set('N2', 'name', 'mine'),
+            x.B.nodes.set('NB', 'name', 'ok'),
+          ])
+        )
+      ).toEqual(['acked', 'acked']);
+      expect(writes(x.atA)).toEqual(['tx']);
+      expect(x.commits).toEqual(['begin', 'commit']);
+    });
   });
 
   it('an unsaved document removed in it takes along what is below it', async () => {

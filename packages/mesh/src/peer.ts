@@ -371,6 +371,9 @@ interface OpenSet {
   /** Who decides the set: the home of its documents. Not known before its first
    *  write. */
   decider?: string;
+  /** What taps wrote to another home, because of what this peer decides in the
+   *  batch: refused with that. */
+  tap?: boolean;
   /** Why the set was refused, once it was. */
   failed?: string;
   /** Applied writes, in order. */
@@ -812,6 +815,8 @@ export class MeshPeer implements PeerCore {
   private heldNotes: (() => void)[] | null = null;
   /** The set being written or committed on this peer (see OpenSet). */
   private currentSet: OpenSet | null = null;
+  /** A tap runs for a write this peer decides. */
+  private inTap = false;
   /** The sets of the open tx scope: each goes out as a message of its own. */
   private txParts: OpenSet[] = [];
   /** Batches whose function has returned a promise that isn't settled. */
@@ -1766,12 +1771,28 @@ export class MeshPeer implements PeerCore {
   }
 
   private partOfHome(batch: OpenBatch, home: string): OpenSet {
+    const tap = this.inTap && home !== 'self';
     const part =
-      batch.parts.find((p) => p.decider === home) ??
+      batch.parts.find((p) => p.decider === home && !!p.tap === tap) ??
       batch.parts.find((p) => p.decider === undefined) ??
       this.openPart(batch);
     part.decider = home;
+    if (tap) part.tap = true;
     return part;
+  }
+
+  /** Run the taps for a write this peer decides, in the open set if there is one. */
+  private runSetTaps(
+    col: AnyCollection,
+    change: Parameters<AnyCollection['runTaps']>[0]
+  ): void {
+    const outer = this.inTap;
+    this.inTap = this.currentSet !== null;
+    try {
+      col.runTaps(change);
+    } finally {
+      this.inTap = outer;
+    }
   }
 
   /** Refuse all sets of a batch. */
@@ -1839,6 +1860,16 @@ export class MeshPeer implements PeerCore {
 
   /** Close every set of the batch that wasn't refused. */
   private closeBatch({ parts }: OpenBatch): (() => void)[] {
+    // A home gets one set, of what the batch and its taps wrote there.
+    for (const p of parts) {
+      if (!p.tap || p.failed !== undefined) continue;
+      const own = parts.find(
+        (o) => !o.tap && o.decider === p.decider && o.failed === undefined
+      );
+      if (!own) continue;
+      for (const env of p.envs) own.envs.add(env);
+      p.envs.clear();
+    }
     return parts.flatMap((p) => (p.failed === undefined ? this.closeSet(p) : []));
   }
 
@@ -1865,6 +1896,13 @@ export class MeshPeer implements PeerCore {
   private failSet(set: OpenSet, reason: string): void {
     if (set.failed !== undefined) return;
     set.failed = reason;
+    if (set.decider === 'self')
+      for (const p of set.batch.parts) if (p.tap) this.failSet(p, reason);
+    // Another set of the batch for the same home may have written to the same
+    // documents, before or after: that stays.
+    const others = set.batch.parts
+      .filter((p) => p !== set && p.failed === undefined)
+      .flatMap((p) => p.entries);
     // What the set put on other channels isn't part of it, but goes with a
     // document it created. Who has it, asked while it is placed.
     const looseNow = () =>
@@ -1878,14 +1916,22 @@ export class MeshPeer implements PeerCore {
       ])
     );
     const pending: PendingAck[] = [];
+    const taken = new Set<SetEntry>();
     for (let i = set.entries.length - 1; i >= 0; i--) {
       const e = set.entries[i];
+      if (taken.has(e)) continue;
       if (e.opId !== undefined) {
         const p = this.pendingAcks.get(e.opId);
         if (p) {
           clearTimeout(p.timer);
           this.pendingAcks.delete(e.opId);
           pending.push(p);
+          const all = [e, ...(p.carried ?? [])];
+          if (others.some((o) => all.some((x) => x.id === o.id))) {
+            this.takeOutWrite(p, others);
+            for (const x of all) taken.add(x);
+            continue;
+          }
         }
       }
       this.restoreEntry(e, true);
@@ -1906,6 +1952,19 @@ export class MeshPeer implements PeerCore {
     set.after = [];
     this.txTruncate(set.batch.mark, set.envs);
     set.envs.clear();
+  }
+
+  /** Take back a write of a refused set, with what it carried along, but not
+   *  what another set of the batch wrote to the same documents (`others`). */
+  private takeOutWrite(p: PendingAck, others: readonly SetEntry[]): void {
+    this.revertPending(p);
+    this.revertCarried(p.carried ?? []);
+    // What those go back to, if they are refused too, has changed.
+    for (const o of others) {
+      const w = o.opId === undefined ? undefined : this.pendingAcks.get(o.opId);
+      if (w)
+        Object.assign(o, { pre: w.pre, unplace: w.unplace, preTomb: w.preTomb });
+    }
   }
 
   /** Put a document back as it was before a write of a refused set. */
@@ -3576,7 +3635,7 @@ export class MeshPeer implements PeerCore {
     channel: string,
     origin: string
   ): void {
-    col.runTaps({
+    this.runSetTaps(col, {
       op: 'remove',
       rtype: col.rtype,
       id,
@@ -6111,7 +6170,7 @@ export class MeshPeer implements PeerCore {
     if (decider === 'self') {
       // We decide: tap = persistence; a throw refuses the set.
       try {
-        col.runTaps(change);
+        this.runSetTaps(col, change);
       } catch (e) {
         this.failSet(set, errMsg(e));
         return done({
@@ -7235,7 +7294,7 @@ export class MeshPeer implements PeerCore {
             preTomb,
           });
           try {
-            col.runTaps(change);
+            this.runSetTaps(col, change);
           } catch (e) {
             if (it.guarded) this.failSet(set, errMsg(e));
             else

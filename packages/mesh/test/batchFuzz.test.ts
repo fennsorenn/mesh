@@ -1,7 +1,8 @@
 /**
  * Random batches over the documents of two homes, by a tab and both servers,
  * with refusals here and at the homes, and undo and redo. Of each batch, a home
- * takes all of its part or nothing; in the end all peers hold the same.
+ * takes all of its part or nothing; in the end all peers hold the same. Once more
+ * with taps that write to the other home, and fail.
  *
  * BATCH_FUZZ_FROM / _SEEDS / _STEPS: other runs than the default ones.
  */
@@ -12,7 +13,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import { colOf, declare } from './declare.js';
 import { atHome, home, RUCD } from './grantShapes.js';
 
-const FROM = Number(process.env.BATCH_FUZZ_FROM ?? 1001);
+const FROM = Number(process.env.BATCH_FUZZ_FROM ?? 2101);
 const SEEDS = Number(process.env.BATCH_FUZZ_SEEDS ?? 60);
 const STEPS = Number(process.env.BATCH_FUZZ_STEPS ?? 25);
 
@@ -48,7 +49,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function run(seed: number): Promise<void> {
+async function run(seed: number, taps = false): Promise<void> {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const r = random(seed);
   const pairs = [createLoopbackPair('A', 'B'), createLoopbackPair('B', 'B#t')];
@@ -82,6 +83,16 @@ async function run(seed: number): Promise<void> {
     void p.subscribe({ types, root: home(h) });
   await flush();
   for (const p of peers) p.clearUndoHistory();
+  // At its home, a value of 11 or 12 is copied to a document of the other; then
+  // 12 is refused.
+  if (taps)
+    for (const [p, h] of [[a, 'B'], [b, 'A']] as const)
+      colOf<Doc>(p, 'node').onCommitted((c) => {
+        const x = c.op === 'upsert' || c.op === 'patch' ? c.doc?.x : undefined;
+        if ((x !== 11 && x !== 12) || p.tree.isDescendant(c.id, h)) return;
+        colOf<Doc>(p, 'node').set(`${h}1`, 'x', 100 + x);
+        if (x === 12) throw new Error('tap');
+      });
   expect(colOf<Doc>(peers[2], 'node').all()).toHaveLength(4);
 
   let n = 0;
@@ -127,6 +138,11 @@ async function run(seed: number): Promise<void> {
       const ok = done.filter((d) => d.home === h).map((d) => d.o.status !== 'rejected');
       expect(new Set(ok).size, `one set of ${h}`).toBeLessThan(2);
     }
+  for (const p of peers)
+    expect(
+      colOf<Doc>(p, 'node').all().filter((d) => d.x === 112),
+      `${p.id}: written by a tap that failed`
+    ).toEqual([]);
   const view = (p: MeshPeer, h: string) =>
     types
       .flatMap((t) => colOf<Doc>(p, t).all())
@@ -141,4 +157,9 @@ async function run(seed: number): Promise<void> {
     );
 }
 
-it.each(Array.from({ length: SEEDS }, (_, i) => FROM + i))('seed %i', run, 20_000);
+it.each(Array.from({ length: SEEDS }, (_, i) => FROM + i))('seed %i', (seed) => run(seed), 20_000);
+it.each(Array.from({ length: SEEDS }, (_, i) => FROM + i))(
+  'with taps: seed %i',
+  (seed) => run(seed, true),
+  20_000
+);

@@ -193,8 +193,12 @@ describe('known divergences (for M11)', () => {
   );
   it.todo('with dropped links, no layers: 3030 3040 3049 3053 3055 3060 3083');
   it.todo(
-    'batchFuzz: 88 228 230 263 281 286 1077 1219 3028 3101 3110, about 1 of 100: ' +
+    'batchFuzz: 88 228 230 263 281 286 1077 1219 3028 3101 3110, with taps 2 1036 2011 3158, about 1 of 100: ' +
       'a write that crosses the refusal of what it is below'
   );
+  it.todo(
+    'the id of a removed document used for another type in another home, the removal refused: acks hang'
+  );
+  it.todo('an undo that times out keeps its redo step');
   it.todo('seed 94016, 15 steps, drops ab: a document below a node that is gone');
 });

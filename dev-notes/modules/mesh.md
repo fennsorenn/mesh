@@ -2303,9 +2303,11 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
     decides is committing join that set, as do the removals below a removed
     document and the creates of a restore, whatever their channel. They are
     rolled back with the set and settle with it.
-  - What such a tap writes to another home's documents is a part for that home.
-    If the set came in from another peer and is refused, it is taken back too. In
-    a batch made here it stands, like any other part.
+  - What such a tap writes to another home's documents is a part of its own
+    (`OpenSet.tap`), refused with what this peer decides: the tap wrote it because
+    of that (**decided**, supervising session, 2026-12-31). What the batch itself
+    wrote to that home stays, also in the same document (`takeOutWrite`).
+    Accepted, both go out as one set.
   - On a peer that doesn't decide the set, a tap's writes are sets of their
     own (*inferred*).
   - Writes from an `afterCommit` callback are a set of their own: the set that
@@ -2658,13 +2660,17 @@ BATCH_FUZZ_FROM=2001 BATCH_FUZZ_SEEDS=500 BATCH_FUZZ_STEPS=25 pnpm exec vitest r
 ```
 
 **Known gap** (about 1 `batchFuzz` seed in 100, as often as before M7 with batches
-of one home): peers differ after a write that crosses the refusal of what it is
+of one home; with taps as often): peers differ after a write that crosses the refusal of what it is
 below. The seeds are a todo in `divergences.test.ts`, for 0.4 M11.
 
 **Known gap** (for 0.4 M11; older than M7): a tab removes document `d`, then
 creates a document of another type with the same id in another home. If the home
 refuses the removal, putting `d` back throws `id-in-use` inside the ack handler,
 and acks are left hanging.
+
+**Known gap** (for 0.4 M11; older than M7): an undo or redo that times out
+(`reverted`) is reported, but its step stays on the other stack, as if it had
+been done: `expirePending` doesn't call `replayRefused`.
 
 **Known gap:** a document created below a parent that a subscriber isn't shown
 (its type isn't granted) reaches it with the next snapshot, not at once, unless
