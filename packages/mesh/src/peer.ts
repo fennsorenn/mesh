@@ -70,6 +70,7 @@ import {
 import {
   isLossyMail,
   MAIL_TIMEOUT_MS,
+  MAIL_WARN_AT,
   Mailboxes,
   MAILBOX_RTYPE,
   mailboxModel,
@@ -179,6 +180,10 @@ export interface MeshPeerConfig {
    *  persisted channel are kept (mailbox.ts). Without one, there can't be such a
    *  mailbox here. */
   mailStore?: MailStore;
+  /** A mailbox here without a timeout and without a subscriber keeps everything:
+   *  a warning is logged once it holds more messages than this (default 1000).
+   *  Nothing is dropped. */
+  mailWarnAt?: number;
   /** Signature algorithms: one with the name of a built-in one (`ed25519`)
    *  replaces it, e.g. by node:crypto's; another is known beside it. The first
    *  makes this peer's keys when it isn't given any. */
@@ -9994,6 +9999,7 @@ export class MeshPeer implements PeerCore {
         return this.signer.verifyMail(msg, keys) ? undefined : 'bad-signature';
       },
       store: this.cfg.mailStore,
+      warnAt: this.cfg.mailWarnAt ?? MAIL_WARN_AT,
       ackTimeoutMs: this.cfg.ackTimeoutMs ?? 4000,
     });
     col.observe('**', (c: AppliedChange<any>) => {

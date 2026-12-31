@@ -74,7 +74,8 @@ export interface Mail<T> {
   at: number;
   data: T;
   /** Answer it. Only on a request; the first answer of all subscribers is the
-   *  one the sender gets. */
+   *  one the sender gets. Times in it, in fields the message's type names as
+   *  clock fields, reach the sender on its own clock. */
   reply?: (data: unknown) => void;
 }
 
@@ -212,12 +213,16 @@ export interface MailNet {
   unproven(msg: MailMsg): string | undefined;
   readonly store?: MailStore;
   readonly ackTimeoutMs: number;
+  /** Above how many messages a queue nobody empties is reported. */
+  readonly warnAt: number;
 }
 
 export const POSITION_KEEP_MS = 60_000;
 /** How long a mailbox on a channel that isn't persisted keeps messages, unless it
  *  says otherwise. */
 export const MAIL_TIMEOUT_MS = 60_000;
+/** See `MeshPeerConfig.mailWarnAt`. */
+export const MAIL_WARN_AT = 1_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -370,6 +375,8 @@ interface Box {
   id: string;
   queue: StoredMail[];
   last: number;
+  /** Said to be too long (see `watchLength`). */
+  warned?: boolean;
   positions: Map<string, Position>;
 }
 
@@ -421,7 +428,10 @@ export class Mailboxes {
     string,
     { resolve: (o: WriteOutcome) => void; timer: ReturnType<typeof setTimeout> }
   >();
-  private readonly requests = new Map<string, (o: RequestOutcome) => void>();
+  private readonly requests = new Map<
+    string,
+    { type: string; end: (o: RequestOutcome) => void }
+  >();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private due = Infinity;
   private closed = false;
@@ -434,7 +444,7 @@ export class Mailboxes {
     clearTimeout(this.timer);
     for (const a of this.acks.values()) clearTimeout(a.timer);
     this.acks.clear();
-    for (const done of [...this.requests.values()]) done({ status: 'unreachable' });
+    for (const r of [...this.requests.values()]) r.end({ status: 'unreachable' });
   }
 
   // --- sending and subscribing --------------------------------------------------
@@ -556,11 +566,11 @@ export class Mailboxes {
       const timer = setTimeout(() => end({ status: 'timeout' }), waitMs);
       const end = (o: RequestOutcome): void => {
         clearTimeout(timer);
-        if (this.requests.get(key) === end) this.requests.delete(key);
+        if (this.requests.get(key)?.end === end) this.requests.delete(key);
         resolve(o);
       };
-      this.requests.get(key)?.({ status: 'error', reason: 'sent again' });
-      this.requests.set(key, end);
+      this.requests.get(key)?.end({ status: 'error', reason: 'sent again' });
+      this.requests.set(key, { type, end });
       void this.post(type, box, to, data, id, waitMs).ack.then((o) => {
         // (Nobody said it had come: a reply may still.)
         if (o.status !== 'rejected' || o.reason === 'timeout') return;
@@ -735,12 +745,14 @@ export class Mailboxes {
     else finish();
   }
 
-  /** `data` with its times (`ModelDecl.clockFields`) on this peer's clock. */
+  /** `data`, a message or a reply to one, with its times on this peer's clock:
+   *  the fields the message's type names (`ModelDecl.clockFields`). */
   private localize(
     type: string,
     data: unknown,
     toLocal: (t: number) => number
   ): unknown {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
     const out = { ...(data as Record<string, unknown>) };
     for (const f of this.net.model(type)?.clockFields ?? [])
       if (typeof out[f] === 'number') out[f] = Math.round(toLocal(out[f]));
@@ -785,7 +797,7 @@ export class Mailboxes {
         return;
       }
       case 'reply':
-        return this.handleReply(from, box, body);
+        return this.handleReply(from, box, body, toLocal);
       case 'away':
         for (const list of this.waiting.values())
           for (const [key, w] of [...list]) if (w.peer === from) list.delete(key);
@@ -812,12 +824,14 @@ export class Mailboxes {
           console.warn(`[mesh] mailbox '${box}' refused a message: ${body.reason}`);
         return this.acked(key, { status: 'rejected', reason: body.reason });
       }
-      case 'answer':
-        return this.requests.get(keyOf(from, box, body.id))?.(
+      case 'answer': {
+        const r = this.requests.get(keyOf(from, box, body.id));
+        return r?.end(
           body.error === undefined
-            ? { status: 'replied', data: body.data }
+            ? { status: 'replied', data: this.localize(r.type, body.data, toLocal) }
             : { status: 'error', reason: body.error }
         );
+      }
     }
     const sub = this.subs.get(keyOf(box, body.name));
     if (!sub || sub.asked !== from) return;
@@ -975,6 +989,7 @@ export class Mailboxes {
     if (mail.until !== undefined) this.expect(id, mail);
     box.last = mail.seq;
     box.queue.push(mail);
+    this.watchLength(box, doc);
     this.arm(this.ends(mail, doc));
     return undefined;
   }
@@ -1134,22 +1149,41 @@ export class Mailboxes {
       this.inStore(box.id, (s) => s.drop(box.id, seqs));
     }
     for (const m of box.queue) this.arm(this.ends(m, doc));
+    this.watchLength(box, doc);
+  }
+
+  /** Nothing ever leaves a mailbox without a timeout that nobody subscribes to:
+   *  say so once it is long. */
+  private watchLength(box: Box, doc: MailboxDoc): void {
+    const long =
+      doc.timeoutMs === null &&
+      !box.positions.size &&
+      box.queue.length > this.net.warnAt;
+    if (long && !box.warned)
+      console.warn(
+        `[mesh] mailbox '${box.id}' holds ${box.queue.length} messages, without a timeout and without a subscriber: they are kept until one has them`
+      );
+    box.warned = long;
   }
 
   private handleReply(
     from: string,
     id: string,
-    { name, id: mail, data, error }: MailBody & { k: 'reply' }
+    { name, id: mail, data, error }: MailBody & { k: 'reply' },
+    toLocal: (t: number) => number
   ): void {
     const key = keyOf(id, mail);
     const asked = this.asking.get(key);
     // Only who gets the messages answers them, and the first one counts.
     if (!asked || !this.boxes.get(id)?.positions.has(keyOf(from, name))) return;
     this.asking.delete(key);
+    const type = this.net.doc(id)?.type ?? '';
     this.tell(asked.by, id, {
       k: 'answer',
       id: mail,
-      ...(error === undefined ? { data } : { error }),
+      ...(error === undefined
+        ? { data: this.localize(type, data, toLocal) }
+        : { error }),
     });
   }
 

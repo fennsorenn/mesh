@@ -357,6 +357,33 @@ describe('delivery', () => {
     expect(Math.abs(here[0].at - a.now())).toBeLessThan(500);
   });
 
+  it('puts those in a reply on the clock of who asked', async () => {
+    const w = world();
+    const h = w.add('H', { now: () => Date.now() + 90_000 });
+    h.grants.grant(grant({ root: { rtype: 'home', id: 'H' } }));
+    h.grants.grant(grant({ root: { rtype: 'home', id: 'H' }, grantee: 'T' }));
+    h.mailboxes.create(Cmd, { id: 'box' });
+    w.add('S', { now: () => Date.now() + 40_000 });
+    const a = w.add('S#a', { now: () => Date.now() - 5_000 });
+    const t = w.add('T', { now: () => Date.now() - 70_000 });
+    await w.link('H', 'S');
+    await w.link('S', 'S#a');
+    await w.link('H', 'T');
+    let give: unknown;
+    t.mailboxes.open(Cmd, 'box', { home: 'H' }).subscribe((m) => m.reply!(give));
+    await w.settle();
+    const ask = async () => {
+      const o = a.mailboxes.open(Cmd, 'box', { home: 'H' }).request({ n: 1 });
+      await w.settle();
+      return ((await o) as { data: any }).data;
+    };
+    give = { due: t.now(), other: 5 };
+    const got = await ask();
+    expect(Math.abs(got.due - a.now())).toBeLessThan(500);
+    expect(got.other).toBe(5);
+    for (give of [[1, 2], 'text', 7, null]) expect(await ask()).toEqual(give);
+  });
+
   it('drops a malformed one', async () => {
     const { w, s, a } = await star();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -413,6 +440,32 @@ describe('how long a message is kept', () => {
     const late = collect(a);
     await w.settle();
     expect(late.got).toEqual([]);
+  });
+
+  it('one that nobody empties is reported once it is long, and keeps all', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const w = world();
+    const s = w.add('S', { mailWarnAt: 2 });
+    s.mailboxes.create(Cmd, { id: 'box', timeoutMs: Infinity });
+    s.mailboxes.create(Cmd, { id: 'short', timeoutMs: 50_000 });
+    const fill = async (from: number, id = 'box') => {
+      for (let n = from; n < from + 4; n++) void send(s, n, id);
+      await w.settle();
+    };
+    await fill(1, 'short');
+    expect(warn).not.toHaveBeenCalled();
+    await fill(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/mailbox 'box' holds 3 messages/);
+    const at = collect(s);
+    await w.settle();
+    expect(at.got).toEqual([1, 2, 3, 4]);
+    await fill(5); // Someone empties it.
+    expect(warn).toHaveBeenCalledTimes(1);
+    at.sub.unsubscribe();
+    await w.settle();
+    await fill(9);
+    expect(warn).toHaveBeenCalledTimes(2);
   });
 
   it('follows the timeout of the mailbox as it changes', async () => {

@@ -1986,7 +1986,8 @@ box.subscribe((mail) => …, { name?, keepMs = 60_000, signal? }): { state, unsu
   for who subscribes later and also if all have it. With `Infinity`: until every
   position is past it, and at least one is there. Default 60 s, on a persisted
   channel `Infinity`. A mailbox without a timeout that nobody subscribes to
-  grows.
+  grows; `MeshPeerConfig.mailWarnAt` (default 1000 messages) says from when on
+  that is logged. Nothing is dropped.
 - **How long a position is kept** (*decided*): `keepMs` after the link to the
   subscriber is gone, default 60 s. `Infinity` needs a `name`, and is stored
   with the queue on a persisted channel. `unsubscribe` always ends it, and is
@@ -1998,8 +1999,9 @@ box.subscribe((mail) => …, { name?, keepMs = 60_000, signal? }): { state, unsu
   linked, on the lossy way; `ack` is `unguarded`.
 - **Requests.** The first reply of all subscribers is the answer; an error a
   callback throws counts as one. The queue keeps a request no longer than its
-  sender waits. Only who is subscribed can reply. A reply is plain data: clock
-  fields in it aren't translated.
+  sender waits. Only who is subscribed can reply. A reply is plain data; fields
+  in it that the message type names as clock fields are translated like those of
+  a message.
 - **Not reachable.** Sending toward a home no link leads to ends at once
   (`unreachable`), nothing waits at the sender. A subscription waits (`offline`)
   and goes on by itself. Servers between tell both sides (`MailRelay`: `off`,
