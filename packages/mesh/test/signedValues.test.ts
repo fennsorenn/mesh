@@ -182,6 +182,25 @@ describe('values nobody answers are signed too', () => {
   });
 });
 
+it('a server signs its tabs’ unsaved values when it sends them again, and nothing else for them', async () => {
+  const w = await world();
+  for (const [ch, o] of [
+    ['runtime', { op: 'remove' }],
+    ['runtime', { op: 'move', at: { parent: home('H'), order: 'A' } }],
+    ['committed', { op: 'patch', path: 'x', data: 9 }],
+    ['committed', { op: 'patch', path: 'x', data: 9, ack: 'w' }],
+  ] as const) {
+    const v = { ...w.s.clock.tick(), t: Date.now() + 50, n: 'S#a' };
+    const op = { t: 'op', rtype: 'node', id: 'n', ch, origin: 'S#a', v, ...o } as OpEnvelope;
+    w.s['signer'].signWrites([op]);
+    const order = w.h['collections'].get('node')!.replica.placeOf('n')?.order;
+    w.h['onMessage']('S', op);
+    await w.flush();
+    expect(xs(w.h)).toEqual([0]);
+    expect(w.h['collections'].get('node')!.replica.placeOf('n')?.order).toBe(order);
+  }
+});
+
 describe('a channel that isn’t signed', () => {
   it('carries no signature, and is taken at its word', async () => {
     const w = await world();
@@ -194,6 +213,47 @@ describe('a channel that isn’t signed', () => {
     nodes(w.a).set('n', 'x', 2, { channel: 'free' });
     await w.flush();
     expect(xs(w.h)).toEqual([9]);
+  });
+
+  it.each(['S', 'S#a', 'H#t'])('changes nothing saved, whatever is said on it: as %s', async (origin) => {
+    const w = await world();
+    nodes(w.h).create({ id: 'k', x: 0 });
+    w.h.grants.grant(atHome('H', 'H', ['node'], RUCD));
+    await w.flush();
+    const place = { parent: { rtype: 'node', id: 'k' }, order: 'V' };
+    const v = () => ({ ...w.s.clock.tick(), t: Date.now() + 50, n: origin });
+    for (const o of [
+      { op: 'remove' },
+      { op: 'move', at: place },
+      { op: 'patch', path: 'x', data: 9 },
+      { op: 'fields', data: [{ path: 'x', value: 9 }] },
+      { op: 'upsert', data: { id: 'n', x: 9 }, at: place },
+      { op: 'upsert', data: { id: 'n', x: 9 }, at: place, state: {} },
+    ])
+      for (const together of [false, true]) {
+        const op = { t: 'op', rtype: 'node', id: 'n', ch: 'free', origin, v: v(), ...o };
+        w.h['onMessage']('S', (together ? { t: 'tx', ops: [op, { ...op, id: 'k', op: 'layer', data: [] }] } : op) as MeshMessage);
+        await w.flush();
+        const r = w.h['collections'].get('node')!.replica;
+        expect([o.op, r.has('n'), w.h.tree.parentOf('n')?.id]).toEqual([o.op, true, 'H']);
+        expect(w.h['collections'].get('node')!.isSaved('n')).toBe(true);
+        expect(r.upTo('n', 'committed')?.x).toBe(0);
+      }
+  });
+
+  it('an unsaved document on it moves and goes, also when it was saved meanwhile', async () => {
+    const w = await world();
+    const free = { parent: { rtype: 'node', id: 'n' }, channel: 'free' };
+    for (const id of ['r1', 'r2', 'r3', 'r4']) nodes(w.a).create({ id, x: 1 }, free);
+    await w.flush();
+    w.h.batch(() => ['r1', 'r2'].map((id) => nodes(w.h).set(id, 'x', 2, { channel: 'committed' })));
+    for (const id of ['r1', 'r3']) nodes(w.a).move(id, { parent: home('H') });
+    for (const id of ['r2', 'r4']) nodes(w.a).remove(id);
+    await w.flush();
+    for (const p of [w.h, w.s, w.a, w.b])
+      expect(['r1', 'r2', 'r3', 'r4'].map((id) => nodes(p).get(id) && p.tree.parentOf(id)?.id)).toEqual(
+        ['H', undefined, 'H', undefined]
+      );
   });
 
   it('is no saved one', () => {
@@ -248,6 +308,17 @@ describe('a home’s documents come from the home', () => {
     say({ ...op, op: 'upsert', data: { id: 'n', x: 9 }, at: { parent: home('H'), order: 'V' }, state: {}, ch: 'runtime' });
     say({ ...op, op: 'layer', ch: 'runtime', origin: 'H', data: [{ path: 'x', value: 9 }] });
     say({ ...op, op: 'remove' });
+    // Nor signed by who may write there: the home has not said yes to it.
+    w.h.grants.grant(atHome('H', 'X', ['node'], RUCD, { id: 'toX', key: w.s.keys.public }));
+    w.t['keyRing'].show('X', w.s.keys.public);
+    for (const o of [
+      { op: 'patch', path: 'x', data: 9 },
+      { op: 'layer', ch: 'runtime', data: [{ path: 'x', value: 9 }] },
+    ]) {
+      const signed = { ...op, origin: 'X', v: { ...v, n: 'X' }, ...o } as OpEnvelope;
+      w.s['signer'].signWrites([signed]);
+      say(signed);
+    }
     say({ t: 'drop', docs: [{ rtype: 'node', id: 'n' }], refused: true });
     await w.flush();
     expect(xs(w.t, w.h)).toEqual([0, 0]);

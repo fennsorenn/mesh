@@ -4645,13 +4645,24 @@ export class MeshPeer implements PeerCore {
     );
   }
 
-  /** Is it shown who wrote `env`, a write that nobody answers? */
+  /** Does its writer sign `env`? All but the values of a channel that says
+   *  otherwise: what moves or goes may have been saved since, whatever
+   *  channel its writer had it on. */
+  private isSigned(env: OpEnvelope): boolean {
+    return (
+      env.ack !== undefined ||
+      !(this.isValue(env) || env.op === 'layer') ||
+      !!this.channels.get(env.ch)?.signed
+    );
+  }
+
+  /** Does `env`, a write that nobody answers, count from `sender`: is it shown
+   *  who wrote it, if it is to our home, or may `sender` say it? */
   private isProven(sender: string, env: OpEnvelope): boolean {
     if (this.routes.isSibling(sender)) return true;
     const mine = this.homeKey(env.rtype, env.id) === this.id;
-    if (mine ? !this.channels.get(env.ch)!.signed : this.maySay(sender, env))
-      return true;
-    return this.unproven([env]) === undefined;
+    if (!mine) return this.maySay(sender, env);
+    return !this.isSigned(env) || this.unproven([env]) === undefined;
   }
 
   /** Is `sender` a source for document (rtype, id): the issuer of a read
@@ -5605,9 +5616,15 @@ export class MeshPeer implements PeerCore {
       if (set.some((op) => op.origin !== origin)) return 'bad-signature';
       const last = Math.max(...set.map((op) => op.v!.t));
       const keys = this.keyRing.of(origin, last);
-      // For what isn't saved, a server may sign for its tabs (sendAgain): it
-      // is who says which keys they have.
-      if (set.every((op) => !this.channels.get(op.ch)?.persisted))
+      // For values that aren't saved, a server may sign for its tabs
+      // (sendAgain): it is who says which keys they have.
+      if (
+        set.every(
+          (op) =>
+            (this.isValue(op) || op.op === 'layer') &&
+            !this.channels.get(op.ch)?.persisted
+        )
+      )
         keys.push(...this.keyRing.of(participantServer(origin), last));
       if (!keys.length) return `unknown-key: '${origin}'`;
       if (!this.signer.verifyWrites(set, keys)) return 'bad-signature';
@@ -7037,22 +7054,15 @@ export class MeshPeer implements PeerCore {
     }
 
     // Another home's documents: from who speaks for it.
-    const foreign = items.filter(
-      (it) => !this.maySay(senderId, it.env, it.env.at?.parent)
-    );
-    if (foreign.length) {
-      const why = foreign.some((it) => it.env.state)
-        ? 'denied'
-        : this.unproven(foreign.map((it) => it.arrived));
-      if (why !== undefined) return refuse(why);
-    }
+    if (items.some((it) => !this.maySay(senderId, it.env, it.env.at?.parent)))
+      return refuse('denied');
 
     // Our home changes by signed writes only.
     for (const it of items) {
       if (
         it.guarded ||
         it.decider !== 'self' ||
-        !this.channels.get(it.arrived.ch)!.signed ||
+        !this.isSigned(it.arrived) ||
         this.homeKey(it.env.rtype, it.env.id) !== this.id
       )
         continue;
@@ -7754,7 +7764,7 @@ export class MeshPeer implements PeerCore {
       this.isOwnParticipant(env.origin) &&
       !(env.ack
         ? this.deciderFor(col, env.id) === 'self'
-        : this.channels.get(env.ch)?.signed &&
+        : this.isSigned(env) &&
           this.homeKey(env.rtype, env.id) === this.id)
     )
       return false;
@@ -10098,7 +10108,7 @@ export class MeshPeer implements PeerCore {
       const signed =
         env.origin === this.id ||
         !!env.ack ||
-        !this.channels.get(env.ch)?.signed ||
+        !this.isSigned(env) ||
         !!this.asSent.get(env)?.sig;
       if (hop && signed) {
         targets.add(hop);
@@ -10159,7 +10169,7 @@ export class MeshPeer implements PeerCore {
         (op.origin === this.id || this.again.has(op)) &&
         op.sig === undefined &&
         this.towardDecider.get(op) === peer &&
-        (op.ack !== undefined || this.channels.get(op.ch)?.signed)
+        this.isSigned(op)
     );
     this.signer.signWrites(mine.filter((op) => op.ack !== undefined));
     for (const op of mine) if (!op.ack && op.v) this.signer.signWrites([op]);
