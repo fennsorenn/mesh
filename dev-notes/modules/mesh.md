@@ -643,7 +643,9 @@ collection.baseOf(id)                   // the channel the document is based on
 ```
 
 `children` and `subtree` return this collection's documents only, in sibling
-order; `peer.tree` spans types (see [Placement](#placement)).
+order; `peer.tree` spans types (see [Placement](#placement)). Reading what
+isn't here brings it in, where its type is loaded or subscribed by unit (see
+[Units](#units)).
 
 The document of a command (a write on a message channel such as `control`) is
 not stored. While the command is routed it is placed in the index where its op
@@ -796,7 +798,8 @@ displayName?, keys? }` and `signatures` (see [Signed writes](#signed-writes)), `
 `subscribeTimeoutMs`, `clockHandshakeTimeoutMs` (see [Clock
 fields](#clock-fields)), `now` (the wall-clock source; it drives both the
 peer-clock sampler and the HLC write stamps, so a test can give a peer a skewed
-clock), `undo { depth, policy, keepRemoved }`, `blobStore`, `maxBlobBytes`, `hasher` (see
+clock), `loader`, `unloadIdleMs` (see [Lazy loading](#lazy-loading)),
+`unitIdleMs` (see [Units](#units)), `undo { depth, policy, keepRemoved }`, `blobStore`, `maxBlobBytes`, `hasher` (see
 [Blobs](#blobs)), and `commitSet` (see [Sending a
 set](#sending-a-set-batch-txscope)).
 
@@ -1149,6 +1152,78 @@ widened grant delivers what it newly covers (vspark 18dffb28). Revoking a grant
 drops what it no longer covers: the source ends the subscription leg, and the
 subscriber forgets the documents no received grant covers any more (see
 [Caches follow their subscriptions](#caches-follow-their-subscriptions)).
+
+### Units
+
+**Decided** (0.4 decision 10, and the answers of the M5 build): a peer
+subscribes what it reads, by unit. Code: `units.ts` (what is asked for and
+why), `peer.ts` (the subscriptions). Tests: `units.test.ts`,
+`unitsFuzz.test.ts`, and for a binding `mesh-svelte/test/units.svelte.test.ts`.
+
+A **unit** is a lazy document with the non-lazy ones below it, down to the next
+lazy ones. With lazy projects and scenes, a project's unit is the project and
+its folders, and each scene is a unit of its own. A document of a type that can
+sit below a lazy one but has none above it is in the unit of the topmost
+document below its home.
+
+**Reading.** A peer without a loader for the type subscribes the unit; one with
+a loader loads it (see [Lazy loading](#lazy-loading)). That is the only
+difference: nothing asks whether the peer is a tab or a server.
+
+- A `get` of a document that isn't here, `children` / `subtree` below one, and
+  `observe` of an id or a subtree subscribe its unit, once however many ask.
+  A `get` of one that is here asks for nothing. Only types that are lazy, or
+  can sit below a lazy one, count.
+- Not where a subscription by type covers everything asked for, and not for a
+  document known to be removed.
+- `children` / `subtree` cover that document's unit only. Lazy documents below
+  it aren't listed unless a subscription names their type.
+- `isLoading(id)` is true until somebody has answered, so also while there is no
+  link; `load(id)` waits for the answer. A document that doesn't exist stays
+  asked for, and arrives when it is made.
+- What this peer creates or moves where it holds nothing counts as a read.
+
+**How long.** Observers (so also the React and Svelte bindings) and writes
+awaiting their answer hold a unit. Any read holds it for `unitIdleMs`
+(default 30 s) from the last one, and the same time runs after the last
+observer goes. Then it is unsubscribed and its documents go. `Units.sweep` runs
+every quarter of that time, only while there is such a unit.
+
+**By hand.** `peer.subscribe({ unit: { rtype, id }, channels? }, { signal? })`
+holds one until it is unsubscribed: the same handle and listing in `status()` as
+any subscription (those made by reading aren't listed). It names no types. It
+throws `no-unit` for a type that is never in one, and follows its document
+when that moves to another unit.
+
+**On the wire.** The peer asks for the unit of a document (`UnitRequest`). The
+source finds the unit's root, loading it if need be (`sub_wait` with `loading`),
+and answers with the root (`unit`) and what that sits below (`above`): from then
+on it is a subscription rooted there that stops at the next lazy documents
+(`SubScope.bounded`). `above` holds ids only, and only of what the
+subscriber's grants cover, including types they leave out: without it the peer
+couldn't tell whose tree the unit is in. If the peer already gets that unit by
+another subscription, the source says which (`same`) and sends nothing. When the
+root, or something above it, moves, the source says so again (`tellAbove`).
+
+**Races.** What a peer just let go or moved is news to its source, and the
+other way round. Each of these was found by `unitsFuzz.test.ts`:
+
+- What moves in from a unit just let go: the source sends a move of a document
+  this peer doesn't have, so it asks for the unit again (`movedInUnheld`).
+- What moves out to one just let go, or is created in it, doesn't stay
+  (`isStray`).
+- News of a unit this peer moved below something it doesn't hold can't be taken
+  until the source has answered, as nobody can say whose the unit is: the peer
+  notes that and asks again then (`missedInUnit`, `askMissed`).
+- A snapshot says nothing about what is there only by a move that is still
+  unanswered (`movedInto`), and clears the removal marks of every document it
+  carries, wherever that was when it was removed here.
+- A unit that went while the link was down is answered by "nothing for you"
+  (`sub_wait`): from its home that means it is gone (`unitGone`).
+
+**Cost to know about.** A rooted subscription by type at a source that loads
+still loads the whole subtree, also when it only lists (`['scene']` below a
+project).
 
 ### Link state
 
@@ -2495,7 +2570,10 @@ investigated.
 
 **Known gap:** a document created below a parent that a subscriber isn't shown
 (its type isn't granted) reaches it with the next snapshot, not at once, unless
-that parent is the root of its grant.
+that parent is the root of its grant. The same goes for edits of a document that
+sits below such a parent. The source does send them; the subscriber refuses
+them because it can't tell whose tree the parent is in. (A `todo` in
+`units.test.ts`.)
 
 ## Data shapes
 
@@ -2672,7 +2750,7 @@ and a **write to a layer is not decided by the home** — its outcome is
 
 A model declared `lazy` is a load boundary on a peer that loads: one with
 `createMeshPeer({ loader })` or a model with a static `load`. Other peers
-ignore `lazy`; lazy data reaches them through subscriptions. It replaces the
+subscribe what they read, by [unit](#units). It replaces the
 residency this repo had before 4f4fa8b. **Decided** design points (user,
 2026-12-24) and what was inferred while building:
 [plans/lazy-types.md](../plans/lazy-types.md).
@@ -2754,6 +2832,8 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 - `packages/mesh/src/replica.ts` — LWW storage, layers, `forget`.
 - `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
   `applyChains`.
+- `packages/mesh/src/units.ts` — `Units`: which units reading holds, and how
+  long; `lazy.ts` — loading and unloading.
 - `packages/mesh/src/home.ts`, `share.ts`, `grant.ts` — the built-in `home`, `share` and `grant`
   document types.
 - `packages/mesh/src/channels.ts` — `defineChannel`, the built-in channels,
