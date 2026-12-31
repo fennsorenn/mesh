@@ -119,6 +119,7 @@ import {
 } from './replica.js';
 import type { MeshTransport, PeerDirectory, PeerLink } from './transport.js';
 import type {
+  AboveMsg,
   AckMsg,
   DeliveredGrant,
   DocOp,
@@ -698,7 +699,7 @@ export class MeshPeer implements PeerCore {
   private readonly index = new ContainmentIndex({
     outerParent: (id) =>
       this.shareByRoot?.get(id) ??
-      this.unitsAbove?.get(id)?.id ??
+      (this.unitsAbove?.get(id) ?? this.hiddenAbove?.get(id))?.id ??
       (isClientParticipant(id) ? participantServer(id) : undefined),
   });
   private readonly grantStore: GrantStore;
@@ -4269,12 +4270,11 @@ export class MeshPeer implements PeerCore {
       if (chain) {
         if (chain.slice(cur === childId ? 1 : 0).includes(ancestorId))
           return true;
-        // A chain that ends at a participant's home goes on at its server.
+        // It goes on at the server of a participant's home, or above a parent
+        // this peer isn't shown.
         const top = chain[chain.length - 1];
         return (
-          top !== undefined &&
-          isClientParticipant(top) &&
-          participantServer(top) === ancestorId
+          top !== undefined && this.index.isDescendant(rtype, top, ancestorId)
         );
       }
       cur = up;
@@ -4783,6 +4783,7 @@ export class MeshPeer implements PeerCore {
       }
       return up && !this.index.has(up.id) ? this.homeKey(up.rtype, up.id) : undefined;
     }
+    if (this.hiddenAbove.has(id)) return this.homeOf(rtype, id);
     if (this.tombHomes.has(id)) return this.tombHomes.get(id);
     const ancestors = (this.tombChains.get(id) ?? []).slice(1);
     for (const a of ancestors) {
@@ -5117,7 +5118,7 @@ export class MeshPeer implements PeerCore {
     const share = this.shareByRoot.get(id);
     return share !== undefined
       ? { rtype: SHARE_RTYPE, id: share }
-      : this.unitsAbove.get(id);
+      : (this.unitsAbove.get(id) ?? this.hiddenAbove.get(id));
   }
 
   /** `SubOkMsg.above` for the unit under `root`. */
@@ -5128,7 +5129,7 @@ export class MeshPeer implements PeerCore {
     const seen = new Set<string>();
     while (!seen.has(cur.id)) {
       seen.add(cur.id);
-      const up = this.index.parentRefOf(cur.id);
+      const up = this.index.parentRefOf(cur.id) ?? this.aboveUnheld(cur.id);
       if (!up) return out;
       // (By their roots alone: a covered folder may be of a type left out.)
       const { rtype, id } = up;
@@ -5151,6 +5152,7 @@ export class MeshPeer implements PeerCore {
    *  subscribes one and may not hold what moved. */
   private tellAbove(refs: readonly NodeRef[]): void {
     const moved = new Set(refs.map((r) => r.id));
+    this.tellHidden((id) => moved.has(id));
     for (const [peer, subs] of this.inSubs)
       for (const { subId, sub } of subs)
         if (sub.bounded && moved.has(sub.root!.id) && this.links.has(peer))
@@ -5165,6 +5167,112 @@ export class MeshPeer implements PeerCore {
             above: this.aboveUnit(peer, sub.root!),
             same: subId,
           });
+  }
+
+  /** What documents sit below that this peer doesn't hold, but others under
+   *  them, as their source said (AboveMsg). */
+  private readonly hiddenAbove = new Map<string, NodeRef>();
+
+  /** What we told each peer of that kind: by document, what it sits below. */
+  private readonly hiddenTold = new Map<
+    string,
+    Map<string, { of: NodeRef; said: string }>
+  >();
+
+  /** Is `peer` served document `ref`? */
+  private isServed(peer: string, { rtype, id }: NodeRef): boolean {
+    const col = this.collections.get(rtype);
+    return (
+      !!col?.replica.has(id) &&
+      !this.isLocal(col, id) &&
+      !!this.inSubs.get(peer)?.some((s) => this.selects(s.sub, rtype, id)) &&
+      this.readable(peer, rtype, id)
+    );
+  }
+
+  /** Before `msg` goes to `peer`: say what the parents in it that `peer` isn't
+   *  served sit below, if it wasn't said. */
+  private tellParents(peer: string, msg: MeshMessage): void {
+    if (!this.inSubs.get(peer)?.length || this.routes.isSibling(peer)) return;
+    const parents = new Map<string, NodeRef>();
+    const add = (at?: Place): void => {
+      const p = at?.parent;
+      if (p && p.rtype !== HOME_RTYPE && p.rtype !== SHARE_RTYPE) parents.set(p.id, p);
+    };
+    if (msg.t === 'op' || msg.t === 'ack') add(msg.at);
+    else if (msg.t === 'tx') for (const op of msg.ops) add(op.at);
+    else if (msg.t === 'sub_ok') for (const d of msg.docs) add(d.at);
+    if (!parents.size) return;
+    this.say(
+      peer,
+      [...parents.values()].filter((p) => !this.isServed(peer, p))
+    );
+  }
+
+  private say(peer: string, refs: readonly NodeRef[]): void {
+    let told = this.hiddenTold.get(peer);
+    const docs: AboveMsg['docs'] = [];
+    for (const { rtype, id } of refs) {
+      const of = { rtype, id };
+      const up = this.aboveUnit(peer, of);
+      const said = JSON.stringify(up);
+      // (Whose it is, isn't known here either.)
+      if (up.at(-1)?.rtype !== HOME_RTYPE || told?.get(id)?.said === said) continue;
+      if (!told) this.hiddenTold.set(peer, (told = new Map()));
+      told.set(id, { of, said });
+      docs.push({ of, up });
+    }
+    if (docs.length) this.transmit(peer, { t: 'above', docs });
+  }
+
+  /** What some of the documents we told of sit below may have changed. */
+  private tellHidden(which: (id: string) => boolean): void {
+    for (const [peer, told] of this.hiddenTold)
+      this.say(
+        peer,
+        [...told.values()].flatMap(({ of }) => (which(of.id) ? [of] : []))
+      );
+  }
+
+  private handleAbove(from: string, msg: AboveMsg): void {
+    if (!Array.isArray(msg.docs)) return;
+    const isRef = (r: NodeRef | undefined): boolean =>
+      typeof r?.id === 'string' && this.collections.has(r.rtype);
+    const put: [string, NodeRef][] = [];
+    for (const { of, up } of msg.docs) {
+      if (!isRef(of) || !Array.isArray(up) || !up.every(isRef)) continue;
+      const home = up.at(-1);
+      if (home?.rtype !== HOME_RTYPE || home.id === this.id) continue;
+      if (!this.speaksFor(from, home.id)) continue;
+      const chain = [of, ...up];
+      // Another home's stay as that says.
+      if (
+        chain.some(({ rtype, id }) => {
+          const is = this.homeKey(rtype, id);
+          return is !== undefined && is !== home.id && !this.speaksFor(from, is);
+        })
+      )
+        continue;
+      for (let i = 0; i + 1 < chain.length; i++) {
+        const had = this.hiddenAbove.get(chain[i].id);
+        if (had?.id === chain[i + 1].id) continue;
+        put.push([chain[i].id, chain[i + 1]]);
+      }
+    }
+    if (!put.length) return;
+    // What is below them moves along.
+    const moved = new Set(put.map(([id]) => id));
+    for (const id of moved)
+      for (const [d, up] of this.hiddenAbove) if (up.id === id) moved.add(d);
+    const refs = [...moved].flatMap((id) =>
+      this.index.has(id)
+        ? []
+        : this.index.childrenOf(id).flatMap((c) => this.refs(this.index.subtree(c)))
+    );
+    const was = this.servedAmong(refs.map((r) => r.id));
+    for (const [id, up] of put) this.hiddenAbove.set(id, up);
+    this.tellHidden(() => true);
+    if (refs.length) this.serveMoved(refs, was, new Map());
   }
 
   private typesNamed(sub: UnitRequest): string[] {
@@ -6414,6 +6522,7 @@ export class MeshPeer implements PeerCore {
     if (this.incompatible.delete(peerId)) this.notifyStatus();
     if (!this.links.has(peerId)) return; // never opened: nothing to undo
     this.links.delete(peerId);
+    this.hiddenTold.delete(peerId);
     this.inSubs.delete(peerId);
     this.pendingIn.delete(peerId);
     this.directLinks.delete(peerId);
@@ -6494,6 +6603,9 @@ export class MeshPeer implements PeerCore {
       case 'tx':
         this.blobService.noteIngress(senderId, msg);
         return this.handleTx(senderId, msg.ops);
+      case 'above':
+        if (this.routes.isSibling(senderId)) return;
+        return this.handleAbove(senderId, msg);
       case 'drop':
         if (this.routes.isSibling(senderId)) return;
         return this.handleDrop(senderId, msg);
@@ -10187,6 +10299,7 @@ export class MeshPeer implements PeerCore {
     const out = this.egress(peerId, msg);
     if (!out) return;
     if (!lossy) this.blobService.noteEgress(peerId, out);
+    this.tellParents(peerId, out);
     if (lossy && link.sendLossy) link.sendLossy(out);
     else link.send(out);
   }

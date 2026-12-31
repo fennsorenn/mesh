@@ -179,6 +179,16 @@ export interface SubOkMsg {
   same?: string;
 }
 
+/** What documents sit below that the receiver isn't shown, but has documents
+ *  under (of a type it wasn't granted or doesn't subscribe). Comes before the
+ *  first of those, and again when something above changes. */
+export interface AboveMsg {
+  t: 'above';
+  /** `up`: from nearest to the home `of` is in, which ends it. What no grant of
+   *  the receiver covers is left out. */
+  docs: { of: NodeRef; up: NodeRef[] }[];
+}
+
 export interface SubErrMsg {
   t: 'sub_err';
   subId: string;
@@ -499,6 +509,7 @@ export type MeshMessage =
   | OpEnvelope
   | SubscribeMsg
   | SubOkMsg
+  | AboveMsg
   | SubErrMsg
   | UnsubMsg
   | AckMsg
