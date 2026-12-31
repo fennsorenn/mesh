@@ -1,12 +1,9 @@
 /**
- * Known divergences: scripts after which two peers disagree until the next
- * write or full snapshot, cut down from random runs (twoServersFuzz.test.ts;
- * the number is the seed). `it.fails`: a test here breaks when its script starts
- * to agree. Then it is a plain test from there on. Phase M11 (repair on
- * reconnect) is to turn all of them.
- *
- * With links that drop, the outcome depends on real time, so those are listed
- * by seed: TWO_FUZZ_STEPS=60 TWO_FUZZ_DROPS=ab,bt,aa, from 3000 on, 100 seeds.
+ * Known divergences: scripts that leave two peers with different documents,
+ * since a value crossed a refusal or a removal, cut down from random runs
+ * (twoServersFuzz.test.ts; the number is the seed). The peers find and repair
+ * them by comparing (repair.ts); each has to be on record with what differed,
+ * so that it isn't mistaken for a script that no longer diverges.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { play, type Step, type WorldOptions } from './twoServers.js';
@@ -183,9 +180,12 @@ const KNOWN: [seed: number, name: string, opts: WorldOptions, steps: Step[]][] =
   ],
 ];
 
-describe('known divergences (for M11)', () => {
-  it.fails.each(KNOWN)('%i: %s', async (_seed, _name, opts, steps) => {
-    expect((await play(steps, opts)).difference).toBeUndefined();
+describe('known divergences', () => {
+  it.each(KNOWN)('%i: %s', async (_seed, _name, opts, steps) => {
+    const { difference, repaired } = await play(steps, opts);
+    expect(difference).toBeUndefined();
+    // Not there by itself: it was found, and says what it was.
+    expect(repaired).not.toEqual([]);
   });
 
   it.todo(

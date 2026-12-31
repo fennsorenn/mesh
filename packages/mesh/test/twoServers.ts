@@ -85,6 +85,9 @@ export interface WorldOptions {
   hidden?: boolean;
   /** Documents have layers, and are created on any channel. */
   layers?: boolean;
+  /** How long a document has to be quiet to be compared (0: never on a link
+   *  that is up). The world waits until all has been. */
+  compareAfterMs?: number;
 }
 
 export async function twoServers({
@@ -92,6 +95,7 @@ export async function twoServers({
   outside,
   hidden,
   layers,
+  compareAfterMs = 6,
 }: WorldOptions = {}) {
   let ms = 1_000_000;
   const links: Record<LinkName, LoopbackPair> = {
@@ -107,6 +111,7 @@ export async function twoServers({
       transports,
       ackTimeoutMs: ackMs ?? 60_000,
       now: () => ms,
+      compareAfterMs,
     });
     for (const t of TYPES) p.collection(t);
     return p;
@@ -201,6 +206,20 @@ export async function twoServers({
     );
     return { docs, order };
   };
+  /** The peers compare what they hold until nothing is found any more. */
+  const repaired = async (): Promise<void> => {
+    const found = () =>
+      Object.values(peers).reduce(
+        (n, p) => n + p.comparisons.taken + p.comparisons.sent,
+        0
+      );
+    for (let calm = 0, was = found(); calm < 4; ) {
+      await new Promise((r) => setTimeout(r, compareAfterMs + 1));
+      await flushAll();
+      calm = found() === was ? calm + 1 : 0;
+      was = found();
+    }
+  };
   /** Once all is settled: how a peer differs from the home, if one does. */
   const difference = async (): Promise<string | undefined> => {
     for (const l of Object.values(links)) l.connect();
@@ -211,6 +230,7 @@ export async function twoServers({
       await flushAll();
     }
     await new Promise((r) => setTimeout(r));
+    if (compareAfterMs) await repaired();
     const open = writes.find((w) => w.outcome === undefined);
     if (open) return `unanswered: ${JSON.stringify(open.edit)}`;
     const same = (n: PeerName, root: string, like: MeshPeer) => {
@@ -240,8 +260,15 @@ export async function twoServers({
       loose[0]
     );
   };
+  /** What the peers took again from their source, and why. */
+  const repairs = (): string[] =>
+    Object.entries(peers).flatMap(([n, p]) =>
+      p.comparisons.last
+        .map((r) => `${n} ${r.took ? 'took' : 'sent'} ${r.id}: ${r.what.join(', ')}`)
+    );
   return {
     peers,
+    repaired: repairs,
     step,
     flush: flushAll,
     difference,
@@ -258,7 +285,11 @@ export async function play(steps: readonly Step[], opts?: WorldOptions) {
   try {
     for (const s of steps) await w.step(s);
     const difference = await w.difference();
-    return { difference, outcomes: w.writes.map((x) => x.outcome) };
+    return {
+      difference,
+      outcomes: w.writes.map((x) => x.outcome),
+      repaired: w.repaired(),
+    };
   } finally {
     w.close();
   }
@@ -280,7 +311,7 @@ export async function playRandom(
   seed: number,
   count: number,
   { drops = [], ...opts }: WorldOptions & { drops?: LinkName[] } = {}
-): Promise<{ steps: Step[]; difference?: string }> {
+): Promise<{ steps: Step[]; difference?: string; repaired: string[] }> {
   const r = random(seed);
   const w = await twoServers(opts);
   const names = Object.keys(w.peers) as PeerName[];
@@ -349,7 +380,7 @@ export async function playRandom(
       if (drops.length && r(6) === 0)
         await act({ m: r(2) ? 'drop' : 'connect', l: drops[r(drops.length)] });
     }
-    return { steps, difference: await w.difference() };
+    return { steps, difference: await w.difference(), repaired: w.repaired() };
   } finally {
     w.close();
   }
