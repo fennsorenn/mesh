@@ -97,14 +97,17 @@ describe('Replica LWW', () => {
     expect(r.get('a')?.pos).toEqual({ x: 42, y: 1 }); // x kept (9 > 5)
   });
 
-  it('overlays compose on read and are cleared by a covering retained write', () => {
+  it('a preview shows over the document and is cleared by a commit that covers it', () => {
     const r = new Replica<Doc>();
     r.upsert('a', { id: 'a', pos: { x: 0, y: 0 } }, v(1), meta);
-    r.ephemeral('a', 'pos.x', 7, { origin: 'X', channel: 'preview' });
-    expect(r.get('a')?.pos?.x).toBe(7); // overlay wins on read
-    expect(r.raw('a')?.pos?.x).toBe(0); // retained untouched
-    r.patch('a', 'pos', { x: 3, y: 3 }, v(2), meta); // covers pos.x
-    expect(r.get('a')?.pos?.x).toBe(3); // overlay cleared by the landing write
+    r.layer('a', 'preview', [{ path: 'pos.x', value: 7 }], v(2), {
+      origin: 'X',
+      channel: 'preview',
+    });
+    expect(r.get('a')?.pos?.x).toBe(7); // the layer wins on read
+    expect(r.raw('a')?.pos?.x).toBe(0); // the document untouched
+    r.patch('a', 'pos', { x: 3, y: 3 }, v(3), meta); // covers pos.x
+    expect(r.get('a')?.pos?.x).toBe(3); // cleared by the landing write
   });
 
   it('captureState/restoreState rolls back wholesale; newestStamp gates', () => {

@@ -181,7 +181,25 @@ export function parseKey(key: string): {
 // dev-notes/modules/mesh.md § Grants.
 
 export type Right = 'read' | 'update' | 'create' | 'delete';
-export type Rights = Partial<Record<Right, boolean>>;
+/** What a grant allows. `read` and `update` can be limited to some channels
+ *  by listing them. Whoever may read a document always gets its base (see
+ *  channels.ts), whatever the list. `create` and `delete` are about the
+ *  document as a whole. */
+export interface Rights {
+  read?: boolean | readonly string[];
+  update?: boolean | readonly string[];
+  create?: boolean;
+  delete?: boolean;
+}
+
+/** Does `r` (a right of a grant) reach `channel`? */
+export function rightCovers(
+  r: Rights[Right],
+  channel: string | undefined
+): boolean {
+  if (!Array.isArray(r)) return r === true;
+  return channel === undefined || r.includes(channel);
+}
 
 /** A node of a document tree. */
 export interface NodeRef {
@@ -258,9 +276,12 @@ export function grantAllows(
   g: Grant,
   t: GrantTarget,
   need: Right,
-  isDescendant: IsDescendant
+  isDescendant: IsDescendant,
+  /** The channel the right is needed on; without one, on any. */
+  channel?: string
 ): boolean {
-  if (!g.rights[need] || !g.types.includes(t.rtype)) return false;
+  if (!rightCovers(g.rights[need], channel) || !g.types.includes(t.rtype))
+    return false;
   const atRoot = t.id === g.root.id;
   const below =
     t.parentId !== undefined && need === 'create'
@@ -305,7 +326,16 @@ export function grantNarrows(
     return false;
   if (!child.types.every((t) => parent.types.includes(t))) return false;
   return (Object.keys(child.rights) as Right[]).every(
-    (r) => !child.rights[r] || parent.rights[r] === true
+    (r) => {
+      const mine = child.rights[r];
+      const theirs = parent.rights[r];
+      if (!mine || theirs === true) return true;
+      return (
+        Array.isArray(theirs) &&
+        Array.isArray(mine) &&
+        mine.every((c) => theirs.includes(c))
+      );
+    }
   );
 }
 

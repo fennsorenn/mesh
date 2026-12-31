@@ -6,7 +6,48 @@
  * arrays, scalars, null and class instances are leaves — per-index LWW on
  * arrays across peers is chaos, list ordering belongs in the data model
  * (fractional indices), not the path system.
+ *
+ * A key that contains a dot is written with the dot escaped; `path(...keys)`
+ * does that.
  */
+
+/** The path of the value under `keys`, one per level: `path('labels', 'v1.2')`.
+ *  Only needed where a key may contain a dot (or a backslash). */
+export function path(...keys: string[]): string {
+  return keys.map(escapeKey).join('.');
+}
+
+export function escapeKey(key: string): string {
+  return key.includes('.') || key.includes('\\')
+    ? key.replace(/[\\.]/g, '\\$&')
+    : key;
+}
+
+/** The keys of `path`, still escaped: a prefix of them, joined, is the path of
+ *  something above it. */
+export function rawKeys(path: string): string[] {
+  return path.includes('\\')
+    ? (path.match(/(?:\\.|[^.\\])+|(?<=\.|^)(?=\.|$)/gs) ?? [''])
+    : path.split('.');
+}
+
+/** The keys of `path`. */
+export function splitPath(path: string): string[] {
+  const keys = rawKeys(path);
+  return path.includes('\\')
+    ? keys.map((k) => k.replace(/\\(.)/gs, '$1'))
+    : keys;
+}
+
+/** The path of what holds the value at `path` ('' for a top-level field). */
+export function parentPath(path: string): string {
+  return rawKeys(path).slice(0, -1).join('.');
+}
+
+/** Written in place of a value, it removes the key: `set(id, path, REMOVE)`,
+ *  `update(id, { note: REMOVE })`. (`undefined` doesn't: it throws.) */
+export const REMOVE: unique symbol = Symbol('mesh.remove');
+export type Remove = typeof REMOVE;
 
 export function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== 'object') return false;
@@ -18,7 +59,7 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
 export function getPath(obj: unknown, path: string): unknown {
   if (path === '') return obj;
   let cur: unknown = obj;
-  for (const seg of path.split('.')) {
+  for (const seg of splitPath(path)) {
     if (cur === null || typeof cur !== 'object') return undefined;
     cur = (cur as Record<string, unknown>)[seg];
   }
@@ -29,7 +70,7 @@ export function getPath(obj: unknown, path: string): unknown {
  *  whole object. Missing intermediate branches are created as plain objects. */
 export function setPath<T>(obj: T, path: string, value: unknown): T {
   if (path === '') return value as T;
-  const segs = path.split('.');
+  const segs = splitPath(path);
   const root: Record<string, unknown> = isPlainObject(obj)
     ? { ...obj }
     : {};
@@ -50,12 +91,12 @@ export function hasPath(obj: unknown, path: string): boolean {
 
 /** Immutably remove the key at `path`, copying only the spine. */
 export function deletePath<T>(obj: T, path: string): T {
-  const i = path.lastIndexOf('.');
-  const key = path.slice(i + 1);
-  const at = i < 0 ? obj : getPath(obj, path.slice(0, i));
+  const up = parentPath(path);
+  const key = splitPath(path).at(-1)!;
+  const at = getPath(obj, up);
   if (!isPlainObject(at) || !(key in at)) return obj;
   const { [key]: _gone, ...rest } = at;
-  return i < 0 ? (rest as T) : setPath(obj, path.slice(0, i), rest);
+  return setPath(obj, up, rest) as T;
 }
 
 /** One path of a write of several (`op: 'fields'`): a value, or none, which
@@ -67,25 +108,48 @@ export interface FieldWrite {
 }
 
 /** What must be written to turn `from` into `to`, touching nothing they
- *  share: the topmost paths that differ. An object with a dot in a key is
- *  taken whole, since no path reaches into it. */
+ *  share: the topmost paths that differ. */
 export function fieldWrites(from: unknown, to: unknown): FieldWrite[] {
   const out: FieldWrite[] = [];
-  const dotted = (o: object) => Object.keys(o).some((k) => k.includes('.'));
   const walk = (a: unknown, b: unknown, path: string): void => {
-    if (
-      isPlainObject(a) &&
-      isPlainObject(b) &&
-      !dotted(a) &&
-      !dotted(b)
-    ) {
+    if (isPlainObject(a) && isPlainObject(b)) {
       for (const k of new Set([...Object.keys(a), ...Object.keys(b)]))
-        walk(a[k], b[k], path === '' ? k : `${path}.${k}`);
+        walk(a[k], b[k], below(path, k));
     } else if (!deepEqual(a, b))
       out.push(b === undefined ? { path, gone: true } : { path, value: b });
   };
   walk(from, to, '');
   return out;
+}
+
+const below = (path: string, key: string): string =>
+  path === '' ? escapeKey(key) : `${path}.${escapeKey(key)}`;
+
+/** What writing `value` at `path` ('': a partial document, leaf by leaf)
+ *  comes to, with REMOVE taken out as removals. Throws on `undefined`, which
+ *  JSON would lose, and on a REMOVE inside a value that is written whole. */
+export function toWrites(path: string, value: unknown): FieldWrite[] {
+  const leaves: [string, unknown][] =
+    path === ''
+      ? flattenToLeaves(value).filter(([p]) => p !== '')
+      : [[path, value]];
+  return leaves.map(([p, v]) => {
+    if (v === REMOVE) return { path: p, gone: true };
+    checkValue(v, p);
+    return { path: p, value: v };
+  });
+}
+
+function checkValue(v: unknown, path: string): void {
+  if (v === undefined)
+    throw new Error(
+      `'${path}' is undefined: write REMOVE (or call removeKey) to remove a key`
+    );
+  if (v === REMOVE)
+    throw new Error(`REMOVE inside the value of '${path}': write its own path`);
+  if (Array.isArray(v)) v.forEach((x, i) => checkValue(x, `${path}.${i}`));
+  else if (isPlainObject(v))
+    for (const [k, x] of Object.entries(v)) checkValue(x, below(path, k));
 }
 
 /** Flatten a partial into [path, leafValue] pairs. Plain objects recurse;
@@ -99,8 +163,7 @@ export function flattenToLeaves(
     return [[prefix, value]];
   const out: [string, unknown][] = [];
   for (const [k, v] of Object.entries(value)) {
-    const p = prefix === '' ? k : `${prefix}.${k}`;
-    out.push(...flattenToLeaves(v, p));
+    out.push(...flattenToLeaves(v, below(prefix, k)));
   }
   return out;
 }

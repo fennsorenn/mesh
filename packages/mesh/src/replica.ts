@@ -1,10 +1,10 @@
 /**
  * Per-collection in-memory replica.
  *
- * Holds retained documents with hierarchical per-path LWW (HLC-stamped),
- * tombstones, ephemeral overlays (unstamped channels), and orphan parking for
- * patches that arrive before their document. Pure data structure — no IO, no
- * transport, no observers; the Collection layers notification on top.
+ * Holds documents with hierarchical per-path LWW (HLC-stamped), tombstones,
+ * the documents' layers, and orphan parking for patches that arrive before
+ * their document. Pure data structure — no IO, no transport, no observers; the
+ * Collection does notification on top.
  *
  * LWW rules:
  *  - a write to `path` applies iff its stamp beats the effective stamp at that
@@ -13,9 +13,13 @@
  *    stamps are newer than it (a concurrent field edit survives a doc replace);
  *  - a remove tombstones the id; only a strictly newer upsert resurrects it.
  *
- * Ephemeral overlays are latest-arrival per (id, path), composed over the
- * retained doc on read, and cleared by any retained write at/above their path
- * (the landing write supersedes the preview).
+ * A document is based on the channel it was created on (channels.ts). Writing
+ * it whole on a lower channel moves it to that one (a spawned document is
+ * saved): what was written on the old channel since stays, as a layer. On
+ * every other channel a document can have a layer: values by path, each with
+ * its own stamp, LWW among themselves and shown over what lies below. A
+ * removed layer value leaves its stamp, so an older write doesn't bring it
+ * back. A layer goes with its document.
  */
 import { compareHLC, type HLC } from './sync.js';
 import {
@@ -24,16 +28,28 @@ import {
   getPath,
   hasPath,
   isPlainObject,
+  parentPath,
   pathAtOrAbove,
+  rawKeys,
   setPath,
   type FieldWrite,
 } from './paths.js';
+import {
+  BUILTIN_CHANNELS,
+  DEFAULT_CHANNELS,
+  LayerOrder,
+  type ChannelProps,
+} from './channels.js';
 import type { Place } from './containment.js';
 import type { DocOp } from './wire.js';
 
 export interface ApplyMeta {
   origin: string;
   channel: string;
+  /** The peer it came from; undefined for what this peer writes itself. */
+  via?: string;
+  /** Who created the document, where that is not `origin`. */
+  by?: string;
   /** restoring already-persisted state (boot) — persistence taps skip it. */
   hydrate?: boolean;
   /** local rollback of an unacked optimistic write — taps skip it too. */
@@ -43,13 +59,17 @@ export interface ApplyMeta {
 }
 
 export interface AppliedChange<T> {
-  op: DocOp | 'ephemeral';
+  /** `layer`: values on a channel above (or below) the document's base were
+   *  written, cleared, or went; `message`: a command, not kept. */
+  op: DocOp | 'message';
   /** The document's type: in a base class's collection, which one it is. */
   rtype: string;
   id: string;
-  /** patch/ephemeral: dotted path ('' = whole doc). */
+  /** patch/layer: dotted path ('' = whole doc, or several paths). */
   path?: string;
-  /** composed (overlay-aware) doc after the change; undefined after remove. */
+  /** layer: the paths that changed. */
+  paths?: string[];
+  /** The document after the change, with its layers; undefined after remove. */
   doc?: T;
   v?: HLC;
   /** Where the document sits after the change (its parent, order key and
@@ -93,6 +113,42 @@ interface ParkedPatch {
   v: HLC;
   gone?: true;
   place?: Place;
+  /** The channel of a patch. */
+  ch?: string;
+}
+
+/** One path of a layer: a value, or none (it was cleared), and its stamp,
+ *  which names its writer. */
+export interface LayerWrite extends FieldWrite {
+  /** Default: the stamp of the write it is part of. */
+  v?: HLC;
+}
+
+/** A value held in a layer. */
+export interface LayerValue {
+  value?: unknown;
+  gone?: true;
+  v: HLC;
+  /** The peer it came from; undefined for this peer's own. */
+  via?: string;
+  /** When it was last written here (this peer's clock). */
+  at: number;
+}
+
+/** What one channel has for a path (see {@link Replica.stack}). */
+export interface LayerEntry<V = unknown> {
+  channel: string;
+  value: V;
+  /** The newest stamp in it; `v.n` is who wrote that. */
+  v?: HLC;
+}
+
+/** Who created a document that isn't persisted, and where it came from. */
+export interface Creator {
+  by: string;
+  via?: string;
+  /** When its base was last written here (this peer's clock). */
+  at: number;
 }
 
 /** Captured pre-write LWW state of one doc (see {@link Replica.captureState}). */
@@ -102,6 +158,12 @@ export interface DocState<T> {
   paths: Map<string, HLC>;
   place: Place | undefined;
   tomb: { v: HLC; at: number } | undefined;
+  /** The channel the document is based on, if known. */
+  base?: string;
+  creator?: Creator;
+  /** Its values on other channels. Put back only with the document itself: on
+   *  one that is held, they are left as they are. */
+  layers?: ReadonlyMap<string, ReadonlyMap<string, LayerValue>>;
 }
 
 /** `s` without the write stamped `v`, which was made on top of `pre`: what
@@ -124,13 +186,14 @@ export function withoutWrite<T extends object>(
     next.doc = pre.doc;
     next.root = pre.root;
     next.paths = new Map(pre.paths);
+    next.base = pre.base;
+    next.creator = pre.creator;
   }
   const put = (doc: T, src: T, path: string): T => {
     if (hasPath(src, path)) return setPath(doc, path, getPath(src, path));
     // With the objects that were made only to hold it.
     let out = deletePath(doc, path);
-    for (let i = path.lastIndexOf('.'); i > 0; i = path.lastIndexOf('.', i - 1)) {
-      const up = path.slice(0, i);
+    for (let up = parentPath(path); up !== ''; up = parentPath(up)) {
       const held = getPath(out, up);
       if (hasPath(src, up) || !isPlainObject(held)) break;
       if (Object.keys(held).length) break;
@@ -163,7 +226,14 @@ export function withoutWrite<T extends object>(
 const MAX_PARKED_PER_ID = 256;
 
 export class Replica<T extends object> {
-  constructor(private readonly rtype = '') {}
+  constructor(
+    private readonly rtype = '',
+    readonly order = new LayerOrder(rtype, DEFAULT_CHANNELS, {
+      get: (n) =>
+        (BUILTIN_CHANNELS as Record<string, ChannelProps>)[n],
+    }),
+    private readonly now: () => number = Date.now
+  ) {}
 
   private readonly docs = new Map<string, T>();
   private readonly rootStamps = new Map<string, HLC>();
@@ -171,8 +241,15 @@ export class Replica<T extends object> {
   /** id → where the document sits, under its own stamp (see `Place`). */
   private readonly places = new Map<string, Place>();
   private readonly tombs = new Map<string, { v: HLC; at: number }>();
-  /** id → path → value. Channel identity is routing-only; overlays merge. */
-  private readonly overlays = new Map<string, Map<string, unknown>>();
+  /** id → the channel the document is based on. */
+  private readonly bases = new Map<string, string>();
+  /** id → its creator, for a document that isn't persisted. */
+  private readonly creators = new Map<string, Creator>();
+  /** id → channel → path → value. */
+  private readonly layers = new Map<
+    string,
+    Map<string, Map<string, LayerValue>>
+  >();
   private readonly parked = new Map<string, ParkedPatch[]>();
   /** Composed-read cache: keeps `get()` referentially stable between changes
    *  (React's useSyncExternalStore requires stable snapshots). Invalidated on
@@ -181,31 +258,79 @@ export class Replica<T extends object> {
 
   // --- reads -----------------------------------------------------------------
 
-  /** Retained doc composed with ephemeral overlays (overlay wins). Stable
+  /** The document with its layers: for each path the topmost value. Stable
    *  reference until the next change to this id. */
   get(id: string): T | undefined {
     const hit = this.composed.get(id);
     if (hit) return hit;
-    const ov = this.overlays.get(id);
-    let base = this.docs.get(id) as T | undefined;
-    let out: T | undefined;
-    if (!ov || ov.size === 0) out = base;
-    else {
-      if (ov.has('')) base = ov.get('') as T;
-      if (base === undefined) return undefined;
-      out = base;
-      const paths = [...ov.keys()]
-        .filter((p) => p !== '')
-        .sort((a, b) => a.split('.').length - b.split('.').length);
-      for (const p of paths) out = setPath(out, p, ov.get(p));
-    }
-    if (out !== undefined) this.composed.set(id, out);
+    const base = this.docs.get(id);
+    if (base === undefined) return undefined;
+    let out: T = base;
+    const layers = this.layers.get(id);
+    const on = this.bases.get(id)!;
+    if (layers)
+      for (const ch of this.order.names) {
+        const l = layers.get(ch);
+        if (l) out = overlay(out, l, this.order.above(ch, on) ? undefined : base);
+      }
+    this.composed.set(id, out);
     return out;
   }
 
-  /** Retained doc only (no overlays). */
+  /** The document as it is on its base channel, without layers. */
   raw(id: string): T | undefined {
     return this.docs.get(id);
+  }
+
+  /** The channel `id` is based on: the one it was created on, or saved to
+   *  since. */
+  baseOf(id: string): string | undefined {
+    return this.bases.get(id);
+  }
+
+  /** Is `id` held, and based on a persisted channel? */
+  isPersisted(id: string): boolean {
+    return this.order.persisted(this.bases.get(id));
+  }
+
+  creatorOf(id: string): Creator | undefined {
+    return this.creators.get(id);
+  }
+
+  /** What each channel has at `path` ('' = the document), topmost first. */
+  stack(id: string, path = ''): LayerEntry[] {
+    const doc = this.docs.get(id);
+    if (doc === undefined) return [];
+    const base = this.bases.get(id);
+    const out: LayerEntry[] = [];
+    for (const channel of this.order.names) {
+      if (channel === base) {
+        const value = getPath(doc, path);
+        if (value === undefined) continue;
+        out.push({ channel, value, v: this.newestAt(id, path) });
+        continue;
+      }
+      const l = this.layers.get(id)?.get(channel);
+      if (!l) continue;
+      const value = getPath(overlay({}, l), path);
+      const near = [...l].filter(
+        ([p, e]) => !e.gone && (pathAtOrAbove(p, path) || pathAtOrAbove(path, p))
+      );
+      if (value === undefined || !near.length) continue;
+      const v = near
+        .map(([, e]) => e.v)
+        .reduce((a, b) => (compareHLC(a, b) > 0 ? a : b));
+      out.push({ channel, value, v });
+    }
+    return out.reverse();
+  }
+
+  /** The newest stamp of the base document at, above or below `path`. */
+  private newestAt(id: string, path: string): HLC | undefined {
+    let best = this.effectiveStamp(id, path);
+    for (const [p, v] of this.pathStamps.get(id) ?? [])
+      if (pathAtOrAbove(path, p) && (!best || compareHLC(v, best) > 0)) best = v;
+    return best;
   }
 
   has(id: string): boolean {
@@ -225,7 +350,7 @@ export class Replica<T extends object> {
     let best = this.rootStamps.get(id);
     const stamps = this.pathStamps.get(id);
     if (stamps && path !== '') {
-      const segs = path.split('.');
+      const segs = rawKeys(path);
       for (let i = 1; i <= segs.length; i++) {
         const s = stamps.get(segs.slice(0, i).join('.'));
         if (s && (!best || compareHLC(s, best) > 0)) best = s;
@@ -265,6 +390,11 @@ export class Replica<T extends object> {
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
     const root = this.rootStamps.get(id);
+    const base = this.bases.get(id);
+    if (base !== undefined && base !== meta.channel)
+      return this.order.above(meta.channel, base)
+        ? this.offBase(id, docWrites(doc), v, meta)
+        : this.rebase(id, doc, v, meta, place);
     // An older document may still say where it was put since.
     if (root && compareHLC(v, root) <= 0)
       return place ? this.move(id, place, place.v ?? v, meta) : null;
@@ -287,8 +417,26 @@ export class Replica<T extends object> {
     this.docs.set(id, next);
     this.composed.delete(id);
     this.rootStamps.set(id, v);
+    return this.placed(id, v, meta, place);
+  }
+
+  /** The document was written whole on `meta.channel`. */
+  private placed(
+    id: string,
+    v: HLC,
+    meta: ApplyMeta,
+    place: Place | undefined
+  ): AppliedChange<T> {
     this.tombs.delete(id);
-    this.overlays.delete(id);
+    const same = this.bases.get(id) === meta.channel;
+    const had = same ? this.creators.get(id) : undefined;
+    const by = meta.by ?? meta.origin;
+    this.bases.set(id, meta.channel);
+    if (this.order.persisted(meta.channel)) this.creators.delete(id);
+    // Whoever replaces it later is not its creator.
+    else if (had && !meta.by && had.by !== by) had.at = this.now();
+    else this.creators.set(id, { by, via: meta.via, at: this.now() });
+    this.clearLayers(id, '', v);
     if (place) this.applyPlace(id, place, v);
     this.replayParked(id);
     return {
@@ -299,6 +447,60 @@ export class Replica<T extends object> {
       place: this.places.get(id),
       ...this.about(meta),
     };
+  }
+
+  /** The document, based on another channel, was written whole on a lower
+   *  one: that is its base from now on. What the old base got since that
+   *  write is a layer on top. */
+  private rebase(
+    id: string,
+    doc: T,
+    v: HLC,
+    meta: ApplyMeta,
+    place?: Place
+  ): AppliedChange<T> {
+    const old = this.docs.get(id)!;
+    const root = this.rootStamps.get(id);
+    const from = this.bases.get(id)!;
+    const via = this.creators.get(id)?.via;
+    const since: LayerWrite[] =
+      root && compareHLC(root, v) > 0
+        ? docWrites(old).map((w) => ({ ...w, v: root }))
+        : [];
+    for (const [path, pv] of this.pathStamps.get(id) ?? [])
+      if (compareHLC(pv, v) > 0)
+        since.push(
+          hasPath(old, path)
+            ? { path, value: getPath(old, path), v: pv }
+            : { path, gone: true, v: pv }
+        );
+    this.docs.set(id, doc);
+    this.composed.delete(id);
+    this.rootStamps.set(id, v);
+    this.pathStamps.delete(id);
+    const change = this.placed(id, v, meta, place);
+    if (since.length && this.writeLayer(id, from, since, v, via).length)
+      change.doc = this.get(id);
+    return change;
+  }
+
+  /** A write to the base document, on a channel the document isn't based on
+   *  here. */
+  private offBase(
+    id: string,
+    writes: readonly FieldWrite[],
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    if (this.order.persisted(meta.channel)) {
+      // It was saved, and we haven't heard yet.
+      for (const w of writes) this.park(id, { ...w, value: w.value, v, ch: meta.channel });
+      return null;
+    }
+    // Older than what it is based on: part of what was replaced.
+    const root = this.rootStamps.get(id);
+    if (root && compareHLC(v, root) <= 0) return null;
+    return this.layer(id, meta.channel, writes, v, meta);
   }
 
   /** Single-path patch. Parks (returns null) if the doc isn't here yet. */
@@ -312,11 +514,13 @@ export class Replica<T extends object> {
     const tomb = this.tombs.get(id);
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
     if (!this.docs.has(id)) {
-      this.park(id, { path, value, v });
+      this.park(id, { path, value, v, ch: meta.channel });
       return null;
     }
+    if (this.bases.get(id) !== meta.channel)
+      return this.offBase(id, [{ path, value }], v, meta);
     if (!this.applyLeaf(id, path, value, v)) return null;
-    this.clearOverlaysBelow(id, path);
+    this.baseWritten(id, path, v);
     return {
       op: 'patch',
       id,
@@ -358,13 +562,15 @@ export class Replica<T extends object> {
     if (tomb && compareHLC(v, tomb.v) <= 0) return null;
     if (!this.docs.has(id)) {
       for (const { path, value, gone } of writes)
-        this.park(id, { path, value, gone, v });
+        this.park(id, { path, value, gone, v, ch: meta.channel });
       return null;
     }
+    if (this.bases.get(id) !== meta.channel)
+      return this.offBase(id, writes, v, meta);
     let applied = false;
     for (const { path, value, gone } of writes) {
       if (this.applyLeaf(id, path, value, v, gone)) {
-        this.clearOverlaysBelow(id, path);
+        this.baseWritten(id, path, v);
         applied = true;
       }
     }
@@ -430,7 +636,9 @@ export class Replica<T extends object> {
     this.rootStamps.delete(id);
     this.pathStamps.delete(id);
     this.places.delete(id);
-    this.overlays.delete(id);
+    this.bases.delete(id);
+    this.creators.delete(id);
+    this.layers.delete(id);
     this.parked.delete(id);
     for (const p of later) this.park(id, p);
     this.tombs.set(id, { v, at: Date.now() });
@@ -468,7 +676,7 @@ export class Replica<T extends object> {
     this.parked.delete(id);
   }
 
-  /** Forget `id` entirely — document, stamps, overlays, parked patches and
+  /** Forget `id` entirely — document, stamps, layers, parked patches and
    *  tombstone — as if this replica had never held it: nothing records that
    *  it was removed, and any later upsert (of whatever stamp) brings it
    *  back. Returns a `remove` change marked `dropped` when a document was
@@ -480,7 +688,9 @@ export class Replica<T extends object> {
     this.rootStamps.delete(id);
     this.pathStamps.delete(id);
     this.places.delete(id);
-    this.overlays.delete(id);
+    this.bases.delete(id);
+    this.creators.delete(id);
+    this.layers.delete(id);
     this.parked.delete(id);
     this.tombs.delete(id);
     if (!had) return null;
@@ -510,31 +720,180 @@ export class Replica<T extends object> {
     if (at) this.places.set(id, { parent: at.parent, order: at.order });
   }
 
-  // --- ephemeral writes --------------------------------------------------------
+  // --- layers ------------------------------------------------------------------
 
-  ephemeral(
+  /** Write (or clear) values of `id` on `channel`, which it is not based on.
+   *  Null when nothing won, or the document isn't here: a layer needs one. */
+  layer(
     id: string,
-    path: string,
-    value: unknown,
+    channel: string,
+    writes: readonly LayerWrite[],
+    v: HLC,
     meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    if (!this.docs.has(id) || !this.order.has(channel)) return null;
+    if (this.bases.get(id) === channel) {
+      // Based on it here: its creator, or whoever saves it, is ahead of us.
+      return this.fields(id, writes, v, meta);
+    }
+    const paths = this.writeLayer(id, channel, writes, v, meta.via);
+    return paths.length ? this.layerChange(id, paths, meta, v) : null;
+  }
+
+  private layerChange(
+    id: string,
+    paths: string[],
+    meta: ApplyMeta,
+    v?: HLC
   ): AppliedChange<T> {
-    let ov = this.overlays.get(id);
-    if (!ov) this.overlays.set(id, (ov = new Map()));
-    if (path === '') ov.clear(); // root overlay supersedes partial ones
-    ov.set(path, value);
-    this.composed.delete(id);
     return {
-      op: 'ephemeral',
+      op: 'layer',
       id,
-      path,
+      path: paths.length === 1 ? paths[0] : '',
+      paths,
       doc: this.get(id),
+      v,
       ...this.about(meta),
     };
   }
 
-  /** Forget every overlay on `id` (nothing retained underneath to compose). */
-  dropOverlays(id: string): void {
-    if (this.overlays.delete(id)) this.composed.delete(id);
+  /** The paths of `writes` that won. */
+  private writeLayer(
+    id: string,
+    channel: string,
+    writes: readonly LayerWrite[],
+    stamp: HLC,
+    via: string | undefined
+  ): string[] {
+    const props = this.order.props(channel)!;
+    let all = this.layers.get(id);
+    let l = all?.get(channel);
+    const out: string[] = [];
+    for (const { path, value, gone, v = stamp } of writes) {
+      if (path === 'id' || path.startsWith('id.')) continue;
+      const base = props.clearedByBase && this.effectiveStamp(id, path);
+      if (base && compareHLC(v, base) <= 0) continue;
+      if (
+        l &&
+        [...l].some(([p, e]) => pathAtOrAbove(p, path) && compareHLC(v, e.v) <= 0)
+      )
+        continue;
+      if (!l) {
+        if (!all) this.layers.set(id, (all = new Map()));
+        all.set(channel, (l = new Map()));
+      }
+      for (const [p, e] of l)
+        if (pathAtOrAbove(path, p) && compareHLC(e.v, v) <= 0) l.delete(p);
+      const e: LayerValue = { v, at: this.now() };
+      if (gone) e.gone = true;
+      else e.value = value;
+      if (via !== undefined) e.via = via;
+      l.set(path, e);
+      out.push(path);
+    }
+    if (out.length) this.composed.delete(id);
+    return out;
+  }
+
+  /** What `id` has on channels it isn't based on. */
+  layersOf(id: string): ReadonlyMap<string, ReadonlyMap<string, LayerValue>> {
+    return this.layers.get(id) ?? NO_LAYERS;
+  }
+
+  /** Every document that isn't persisted. */
+  unsaved(): string[] {
+    return [...this.creators.keys()];
+  }
+
+  /** Every document with layers. */
+  layered(): string[] {
+    return [...this.layers.keys()];
+  }
+
+  /** Take out the layer values of `id` that `pick` picks, without a trace.
+   *  Returns a change per channel. */
+  dropLayers(
+    id: string,
+    pick: (channel: string, e: LayerValue, path: string) => boolean,
+    meta: Omit<ApplyMeta, 'channel'>
+  ): AppliedChange<T>[] {
+    const all = this.layers.get(id);
+    if (!all) return [];
+    const gone: [string, string[]][] = [];
+    for (const [ch, l] of all) {
+      const paths: string[] = [];
+      for (const [p, e] of l)
+        if (pick(ch, e, p)) {
+          l.delete(p);
+          if (!e.gone) paths.push(p);
+        }
+      if (!l.size) all.delete(ch);
+      if (paths.length) gone.push([ch, paths]);
+    }
+    if (!all.size) this.layers.delete(id);
+    this.composed.delete(id);
+    return gone.map(([channel, paths]) =>
+      this.layerChange(id, paths, { ...meta, channel })
+    );
+  }
+
+  /** This peer still holds what it wrote to `id` on `channel`: stamp it anew
+   *  (see ChannelProps.timeoutMs). Returns what to send. */
+  renewLayer(id: string, channel: string, v: HLC): LayerWrite[] {
+    const out: LayerWrite[] = [];
+    for (const [path, e] of this.layers.get(id)?.get(channel) ?? []) {
+      if (e.via !== undefined || e.gone) continue;
+      e.v = v;
+      e.at = this.now();
+      out.push({ path, value: e.value });
+    }
+    return out;
+  }
+
+  /** The same for a document based on such a channel. */
+  renewBase(id: string, v: HLC): T | undefined {
+    const c = this.creators.get(id);
+    if (!c || !this.docs.has(id)) return undefined;
+    c.at = this.now();
+    this.rootStamps.set(id, v);
+    this.pathStamps.delete(id);
+    return this.docs.get(id);
+  }
+
+  /** What came from `was` comes from `via` now. */
+  revia(id: string, was: string, via: string | undefined, by: string): void {
+    const c = this.creators.get(id);
+    if (c?.via === was && c.by === by) c.via = via;
+    for (const l of this.layers.get(id)?.values() ?? [])
+      for (const e of l.values())
+        if (e.via === was && e.v.n === by) {
+          if (via === undefined) delete e.via;
+          else e.via = via;
+        }
+  }
+
+  /** The base document was written at `path`: layers it clears go. */
+  private baseWritten(id: string, path: string, v: HLC): void {
+    const c = this.creators.get(id);
+    if (c) c.at = this.now();
+    this.clearLayers(id, path, v);
+  }
+
+  private clearLayers(id: string, path: string, v: HLC): void {
+    const all = this.layers.get(id);
+    if (!all) return;
+    for (const [ch, l] of all) {
+      if (!this.order.props(ch)?.clearedByBase) continue;
+      for (const [p, e] of l)
+        if (
+          (pathAtOrAbove(path, p) || pathAtOrAbove(p, path)) &&
+          compareHLC(e.v, v) <= 0
+        )
+          l.delete(p);
+      if (!l.size) all.delete(ch);
+    }
+    if (!all.size) this.layers.delete(id);
+    this.composed.delete(id);
   }
 
   // --- reverts (bypass LWW; local rollback of optimistic writes) ----------------
@@ -550,6 +909,9 @@ export class Replica<T extends object> {
       paths: new Map(this.pathStamps.get(id) ?? []),
       place: this.places.get(id),
       tomb: tomb ? { ...tomb } : undefined,
+      base: this.bases.get(id),
+      creator: this.creators.get(id),
+      layers: copyLayers(this.layers.get(id)),
     };
   }
 
@@ -570,16 +932,39 @@ export class Replica<T extends object> {
    *  on `newestStamp`); emits a restored change for observers. */
   restoreState(id: string, s: DocState<T>, meta: ApplyMeta): AppliedChange<T> {
     this.composed.delete(id);
+    const had = this.docs.has(id);
     if (s.doc === undefined) {
       this.docs.delete(id);
       this.rootStamps.delete(id);
       this.pathStamps.delete(id);
+      this.bases.delete(id);
+      this.creators.delete(id);
+      this.layers.delete(id);
     } else {
       this.docs.set(id, s.doc);
       if (s.root) this.rootStamps.set(id, s.root);
       else this.rootStamps.delete(id);
       if (s.paths.size) this.pathStamps.set(id, new Map(s.paths));
       else this.pathStamps.delete(id);
+      if (s.layers && !this.layers.has(id) && !had)
+        this.layers.set(id, copyLayers(s.layers)!);
+      const base = s.base ?? this.bases.get(id) ?? meta.channel;
+      this.bases.set(id, base);
+      if (s.creator && !this.order.persisted(base))
+        this.creators.set(id, s.creator);
+      else if (this.order.persisted(base)) this.creators.delete(id);
+      else if (!this.creators.has(id))
+        this.creators.set(id, {
+          by: meta.by ?? meta.origin,
+          via: meta.via,
+          at: this.now(),
+        });
+      // Based on it again: what was a layer meanwhile is the document's.
+      const own = this.layers.get(id)?.get(base);
+      if (own) {
+        this.layers.get(id)!.delete(base);
+        for (const [p, e] of own) this.applyLeaf(id, p, e.value, e.v, e.gone);
+      }
     }
     if (s.doc !== undefined && s.place) this.places.set(id, s.place);
     else this.places.delete(id);
@@ -626,10 +1011,25 @@ export class Replica<T extends object> {
     return this.remove(id, v, meta);
   }
 
+  /** Forget the traces of what was removed longer ago than this: of
+   *  documents, of single keys, and of layer values. */
   pruneTombstones(olderThanMs: number): void {
     const cutoff = Date.now() - olderThanMs;
     for (const [id, t] of [...this.tombs])
       if (t.at < cutoff) this.tombs.delete(id);
+    for (const [id, stamps] of [...this.pathStamps]) {
+      const doc = this.docs.get(id);
+      for (const [p, v] of [...stamps])
+        if (v.t < cutoff && !hasPath(doc, p)) stamps.delete(p);
+      if (!stamps.size) this.pathStamps.delete(id);
+    }
+    for (const [id, all] of [...this.layers]) {
+      for (const [ch, l] of [...all]) {
+        for (const [p, e] of [...l]) if (e.gone && e.at < cutoff) l.delete(p);
+        if (!l.size) all.delete(ch);
+      }
+      if (!all.size) this.layers.delete(id);
+    }
   }
 
   // --- internals -------------------------------------------------------------------
@@ -675,15 +1075,6 @@ export class Replica<T extends object> {
     return true;
   }
 
-  private clearOverlaysBelow(id: string, path: string): void {
-    const ov = this.overlays.get(id);
-    if (!ov) return;
-    for (const p of [...ov.keys()])
-      if (pathAtOrAbove(path, p) || pathAtOrAbove(p, path)) ov.delete(p);
-    if (ov.size === 0) this.overlays.delete(id);
-    this.composed.delete(id);
-  }
-
   private park(id: string, p: ParkedPatch): void {
     let list = this.parked.get(id);
     if (!list) this.parked.set(id, (list = []));
@@ -695,12 +1086,56 @@ export class Replica<T extends object> {
     const list = this.parked.get(id);
     if (!list) return;
     this.parked.delete(id);
+    const base = this.bases.get(id);
     for (const p of list) {
       if (!this.docs.has(id)) break;
+      if (p.ch !== undefined && p.ch !== base) {
+        // It may still be saved (see offBase).
+        if (this.order.persisted(p.ch)) this.park(id, p);
+        continue;
+      }
       if (p.place) this.applyPlace(id, p.place, p.v);
       else this.applyLeaf(id, p.path, p.value, p.v, p.gone);
     }
   }
+}
+
+function copyLayers(
+  l: ReadonlyMap<string, ReadonlyMap<string, LayerValue>> | undefined
+): Map<string, Map<string, LayerValue>> | undefined {
+  return l && new Map([...l].map(([ch, m]) => [ch, new Map(m)]));
+}
+
+const NO_LAYERS: ReadonlyMap<string, ReadonlyMap<string, LayerValue>> = new Map();
+
+/** A whole document as the writes of a layer: leaf by leaf. */
+export function docWrites(doc: unknown): FieldWrite[] {
+  return flattenToLeaves(doc)
+    .filter(([path, value]) => path !== '' && path !== 'id' && value !== undefined)
+    .map(([path, value]) => ({ path, value }));
+}
+
+/** `doc` with the values of one layer put on it; with `under` (the base
+ *  document, which lies above the layer), only where that has none. */
+function overlay<T>(
+  doc: T,
+  layer: ReadonlyMap<string, LayerValue>,
+  under?: unknown
+): T {
+  let out = doc;
+  const depth = (p: string): number => (p === '' ? 0 : rawKeys(p).length);
+  const set: string[] = [];
+  for (const [p, e] of [...layer].sort((a, b) => depth(a[0]) - depth(b[0]))) {
+    if (e.gone) {
+      // Cleared from a value this layer has further up.
+      if (set.some((s) => pathAtOrAbove(s, p))) out = deletePath(out, p);
+      continue;
+    }
+    if (under !== undefined && hasPath(under, p)) continue;
+    out = setPath(out, p, e.value);
+    set.push(p);
+  }
+  return out;
 }
 
 function metaFields(meta: ApplyMeta): {

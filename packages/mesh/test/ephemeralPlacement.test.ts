@@ -1,5 +1,5 @@
 /**
- * An unstored document (a control command) is placed in the containment index
+ * The document of a command isn't stored: it is placed in the containment index
  * where its op puts it, so a subtree subscription receives it.
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -24,7 +24,7 @@ const FRAMES = {
 };
 const node = (id: string) => ({ rtype: 'node', id });
 
-describe('unstored documents in a subtree', () => {
+describe('commands in a subtree', () => {
   it('a control write under a subscribed subtree reaches the subscriber', async () => {
     const models = MODELS;
     const a = createMeshPeer({
@@ -110,7 +110,7 @@ describe('unstored documents in a subtree', () => {
     frames.create({ id: 'f1' }, { channel: 'preview', parent: node('other') });
     for (let i = 0; i < 5; i++) await lb.flush();
     expect(seen).toEqual(['f1']);
-    expect(errors.mock.calls.flat().join()).toMatch(/dropped an op of A/);
+    expect(b.tree.parentOf('bs')?.id).toBe('B');
     errors.mockRestore();
     for (const p of [a, b]) {
       expect(p.tree.parentOf('child')?.id).toBe('root');

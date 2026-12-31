@@ -4,12 +4,14 @@
  * ./sync.ts.
  */
 import type { Place } from './containment.js';
+import type { LayerWrite } from './replica.js';
 import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
 export type DocOp =
   | 'upsert'
   | 'patch'
   | 'fields'
+  | 'layer'
   | 'move'
   | 'remove'
   | 'restore';
@@ -18,12 +20,14 @@ export type DocOp =
  *  a merge-patch (`data` is a partial flattened to leaves on apply, all leaves
  *  sharing one stamp). `op:'fields'` writes several paths (`data`: a list of
  *  FieldWrite, paths.ts), which can also remove keys; receivers see it as a
- *  patch. `op:'move'` changes only where the document sits (`at`,
+ *  patch. These write the document on the channel it is based on (`ch`);
+ *  `op:'layer'` writes or clears values on another one (`data`: a list of
+ *  LayerWrite, replica.ts; one with its own stamp keeps it). `op:'move'` changes only where the document sits (`at`,
  *  stamped `v`). `op:'remove'` takes everything below the document too: the
  *  home sends each subscriber a remove for every document it was served.
  *  `op:'restore'` asks the home to bring back the subtree a remove of `id`
  *  took (`data`: that remove's stamp, `at`: where it sat); it answers with
- *  upserts. Unstamped (`v` absent) writes are ephemeral overlays. */
+ *  upserts. Without `v` it is a message: a command, delivered and not kept. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;
@@ -34,9 +38,8 @@ export interface OpEnvelope {
   v?: HLC;
   /** Where the document sits. On every whole-document upsert, so a receiver
    *  that doesn't hold the document can place it; its stamp is `v` unless
-   *  it carries its own (a replace of a document placed earlier). Unstamped
-   *  ops carry it when their document isn't stored: a command, a stream
-   *  frame. On a move: where to. */
+   *  it carries its own (a replace of a document placed earlier). A command
+   *  carries it too: its document isn't stored. On a move: where to. */
   at?: Place;
   /** On an upsert: this is the document's whole state, with the stamps of the
    *  fields written since `v`. The receiver takes it in place of what it
@@ -45,6 +48,9 @@ export interface OpEnvelope {
   state?: Record<string, HLC>;
   /** originating participant (loop suppression; HLC tiebreak id). */
   origin: string;
+  /** Who created the document, on an upsert of one that isn't persisted, where
+   *  that is not `origin`. */
+  by?: string;
   /** channel name. */
   ch: string;
   /** opId — present when the writer wants the authority's ack. */
@@ -66,8 +72,8 @@ export interface OpEnvelope {
   err?: string;
 }
 
-/** Subscription interest + optional channel selection. Selecting an ephemeral
- *  channel implicitly includes the collection's retained channel. */
+/** Subscription interest + optional channel selection: which layers (and
+ *  commands) to send. The documents themselves always are. */
 export type SubscriptionRequest = Subscription & {
   channels?: string[];
 };
@@ -90,6 +96,12 @@ export interface SnapshotDoc {
   paths?: Record<string, HLC>;
   /** Where the document sits, with its stamp. */
   at?: Place;
+  /** The channel it is based on. */
+  ch: string;
+  /** Who created it, if it isn't persisted. */
+  by?: string;
+  /** Its values on other channels. */
+  layers?: Record<string, LayerWrite[]>;
 }
 
 export interface SnapshotTombstone {
@@ -185,6 +197,9 @@ export interface AckMsg {
   paths?: Record<string, HLC>;
   /** Where the authority has the document of `value`. */
   at?: Place;
+  /** The channel the document of `value` is based on. */
+  ch?: string;
+  by?: string;
   reason?: string;
   /** The document the ack is about. Lets the egress filter project `value`
    *  down to what the requester may read (a rejected writer must not learn a
@@ -304,6 +319,23 @@ export interface DropMsg {
   refused?: true;
 }
 
+/** The link to who wrote these dropped, so what lives only as long as its
+ *  writer goes (`ChannelProps.endsWithWriter`): documents, with everything
+ *  below them, and values in layers. Sent by a peer that passed them on, to
+ *  whoever it passed them to; accepted only for what came from it. */
+export interface GoneMsg {
+  t: 'gone';
+  /** `by`: who created it. */
+  docs: { rtype: string; id: string; by: string }[];
+  /** `v`: the stamp of the value that goes; a newer one stays. */
+  layers: {
+    rtype: string;
+    id: string;
+    ch: string;
+    paths: { path: string; v: HLC }[];
+  }[];
+}
+
 /** The first message on every new link, both ways: which mesh protocol and
  *  which document types and channels the sender declares. Nothing else flows over the
  *  link until both sides have sent theirs and they match; on a mismatch the
@@ -325,6 +357,7 @@ export const MESH_PROTOCOL = 7;
 export type MeshMessage =
   | TxMsg
   | DropMsg
+  | GoneMsg
   | VersionMsg
   | BlobGetMsg
   | BlobMoreMsg

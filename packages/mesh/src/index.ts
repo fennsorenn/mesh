@@ -57,10 +57,21 @@ export type {
   WriteOpts,
   WriteOutcome,
 } from './collection.js';
-export { ChannelRegistry, BUILTIN_CHANNELS } from './channels.js';
-export type { ChannelProps } from './channels.js';
+export { BUILTIN_CHANNELS, defineChannel } from './channels.js';
+export type {
+  ChannelDef,
+  ChannelProps,
+  ChannelRef,
+  ChannelType,
+} from './channels.js';
 export { Replica } from './replica.js';
-export type { AppliedChange, ApplyMeta, DocState } from './replica.js';
+export type {
+  AppliedChange,
+  ApplyMeta,
+  DocState,
+  LayerEntry,
+  LayerWrite,
+} from './replica.js';
 export { HlcClock } from './clock.js';
 export type {
   MeshTransport,
@@ -88,6 +99,7 @@ export type {
   SubscriptionRequest,
   TxMsg,
   DropMsg,
+  GoneMsg,
 } from './wire.js';
 export {
   BlobError,
@@ -118,7 +130,15 @@ export type {
 export { createLoopbackPair } from './loopback.js';
 export type { LoopbackPair, LoopbackOptions } from './loopback.js';
 export type { DirectSiblingsConfig } from './siblings.js';
-export { deepEqual, flattenToLeaves, getPath, setPath } from './paths.js';
+export {
+  deepEqual,
+  flattenToLeaves,
+  getPath,
+  path,
+  REMOVE,
+  setPath,
+} from './paths.js';
+export type { Remove } from './paths.js';
 // The core sync model: HLC, participants, addressing, grants, subscriptions.
 export {
   compareHLC,

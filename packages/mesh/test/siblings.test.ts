@@ -328,12 +328,14 @@ describe('sibling direct links', () => {
     await settled();
     await t.flush();
     expect(t.net.linked('S#a', 'S#b')).toBe(true);
+    colOf<Doc>(t.s, 'locked').create({ id: 'l' });
+    await t.flush();
     const got: string[] = [];
     t.b.locked.observe('**', (c) => got.push(c.id));
     t.b.docs.observe('**', (c) => got.push(c.id));
     // No tab may write `locked`: neither path delivers it.
     for (let i = 0; i < 3; i++)
-      t.a.locked.set('l', '', { id: 'l', n: i }, { channel: 'preview' });
+      t.a.locked.set('l', 'n', i, { channel: 'preview' });
     // A `doc` preview is allowed and arrives.
     t.a.docs.set('ok', '', { id: 'ok', n: 1 }, { channel: 'preview' });
     await t.flush();

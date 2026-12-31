@@ -438,14 +438,13 @@ describe('pure-stream collections (preview-only, routed by containment)', () => 
     });
 
     // A frame has its own id and names its node as parent: containment
-    // routes it through the subtree subscription; nothing is retained.
+    // routes it through the subtree subscription.
     sa.create({ id: 'stream:avatar', kind: 'pose' }, under('avatar'));
     await lb.flush();
     expect(seen.map((f) => f.kind)).toEqual(['pose']);
-    // Delivered to observers, not kept: with no retained channel there is no
-    // document for an overlay to preview.
-    expect(sb.get('stream:avatar')).toBeUndefined();
-    expect(sb.replica.raw('stream:avatar')).toBeUndefined();
+    // It stays until the next one, while its writer does; it is never saved.
+    expect(sb.get('stream:avatar')).toMatchObject({ kind: 'pose' });
+    expect(sb.saved('stream:avatar')).toBeUndefined();
 
     // A frame OUTSIDE the granted subtree never crosses.
     na.create({ id: 'elsewhere', name: 'e', parentId: null });

@@ -8,6 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
+import type { Rights } from '../src/sync.js';
 import type { Collection } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
@@ -40,7 +41,7 @@ function doubled(t: MeshTransport): MeshTransport {
 }
 
 function star(
-  opts: { tabRights?: Record<string, boolean>; double?: string } = {}
+  opts: { tabRights?: Rights; double?: string } = {}
 ) {
   const s = createMeshPeer({ models: MODELS, identity: { peerId: 'S' }, transports: [] });
   const sCol = placed<Cmd>(s, 'cmd', {
@@ -168,7 +169,7 @@ describe('control: addressed', () => {
     const p = createMeshPeer({ models: MODELS, identity: { peerId: 'P' } });
     const col = colOf<Cmd>(p, 'doc');
     expect(() => col.set('x', '', { id: 'x' }, { to: 'Q' })).toThrow(
-      /unstamped/
+      /needs a command channel/
     );
   });
 

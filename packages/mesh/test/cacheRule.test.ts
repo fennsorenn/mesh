@@ -298,16 +298,18 @@ describe('a complete snapshot (from the home)', () => {
     }
   });
 
-  it('runtime state this server wrote into the home gives way to its snapshot', async () => {
+  it('runtime state this server wrote into the home is sent again after the home restarted', async () => {
     const x = await topology();
     try {
       x.live(x.b).create({ id: 'ours', x: 1 });
       x.live(x.a).create({ id: 'theirs', x: 1 });
       await x.flush();
       expect(x.live(x.a).get('ours')).toMatchObject({ x: 1 });
-      await x.restartA(); // A's runtime state is gone, B's write in A's home too
-      expect(x.live(x.b).get('ours')).toBeUndefined();
-      expect(x.live(x.b).get('theirs')).toBeUndefined();
+      await x.restartA(); // A's runtime state is gone; B still has what it wrote
+      for (const p of [x.a, x.b]) {
+        expect(x.live(p).get('ours')).toMatchObject({ x: 1 });
+        expect(x.live(p).get('theirs')).toBeUndefined();
+      }
     } finally {
       x.close();
     }

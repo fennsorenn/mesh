@@ -5,6 +5,7 @@
  * Peers upgrade together — there is no feature negotiation.
  */
 import { describe, expect, it } from 'vitest';
+import { defineChannel } from '../src/channels.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeerConfig } from '../src/peer.js';
 import type { MeshTransport } from '../src/transport.js';
@@ -249,9 +250,12 @@ describe('the declaration hash', () => {
   });
 
   it('differs for the channels an app defines', async () => {
-    const pose = (transport: 'reliable' | 'lossy') => ({
-      channels: { pose: { transport, stamped: false, retained: false } },
-    });
+    const pose = (transport: 'reliable' | 'lossy') => {
+      const channel = defineChannel('pose', { type: 'runtime', transport });
+      return {
+        models: declare({ a: { channels: ['committed', channel] } }),
+      };
+    };
     expect(await talk(pose('lossy'), pose('lossy'))).toBe(true);
     expect(await talk(pose('lossy'), pose('reliable'))).toBe(false);
     expect(await talk(pose('lossy'), {})).toBe(false);
@@ -265,7 +269,7 @@ describe('the declaration hash', () => {
       a: { parents: ['b', 'home'] },
       b: {
         parents: ['home'],
-        channels: ['preview', 'committed'],
+        channels: ['committed', 'preview'],
         ordered: true,
         lazy: false,
       },

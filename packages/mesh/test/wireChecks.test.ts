@@ -267,6 +267,7 @@ describe('who speaks for what', () => {
       rtype: 'note',
       id,
       doc: { id, x: 'theirs' },
+      ch: 'committed',
       v,
       at: at(parent, 'W'),
     });

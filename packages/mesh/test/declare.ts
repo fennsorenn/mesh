@@ -2,9 +2,9 @@
  * Test helpers: document types written as plain records, turned into the model
  * classes a peer takes, and collections typed at the call site.
  */
-import type { ChannelProps } from '../src/channels.js';
 import { ChannelRegistry } from '../src/channels.js';
 import type { Collection, ModelDecl } from '../src/collection.js';
+import { HOME_MODEL } from '../src/home.js';
 import {
   clockField,
   compileModels,
@@ -50,12 +50,13 @@ export const colOf = <T extends object = Record<string, unknown>>(
 /** What a peer with these declarations says of them in its version message. */
 export const hashOf = (
   models: readonly ModelClass[] = [],
-  version = '',
-  channels: Record<string, ChannelProps> = {}
+  version = ''
 ): string => {
-  const reg = new ChannelRegistry();
-  for (const [name, props] of Object.entries(channels)) reg.define(name, props);
-  return declarationHash(compileModels(models), reg.all(), version);
+  const all = compileModels(models);
+  const reg = new ChannelRegistry(
+    [HOME_MODEL, ...all.values()].flatMap((m) => m.channels ?? [])
+  );
+  return declarationHash(all, reg.all(), version);
 };
 
 /** `t` between two ends that declare different things (`mine`: what the
