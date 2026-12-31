@@ -31,8 +31,7 @@ export type DocOp =
  *  `op:'restore'` asks the home to bring back the subtree a remove of `id`
  *  took (`data`: that remove's stamp, `at`: where it sat); it answers with
  *  upserts. `op:'unsave'` asks it to undo the save of `id` (`data`: an
- *  UnsaveRequest); it answers with the document's state, or its removal.
- *  Without `v` it is a message: a command, delivered and not kept. */
+ *  UnsaveRequest); it answers with the document's state, or its removal. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;
@@ -43,8 +42,8 @@ export interface OpEnvelope {
   v?: HLC;
   /** Where the document sits. On every whole-document upsert, so a receiver
    *  that doesn't hold the document can place it; its stamp is `v` unless
-   *  it carries its own (a replace of a document placed earlier). A command
-   *  carries it too: its document isn't stored. On a move: where to. */
+   *  it carries its own (a replace of a document placed earlier). On a move:
+   *  where to. */
   at?: Place;
   /** On an upsert: this is the document's whole state, with the stamps of the
    *  fields written since `v`. The receiver takes it in place of what it
@@ -66,21 +65,6 @@ export interface OpEnvelope {
   /** With `sig`: what to add to its clock fields (`ModelDecl.clockFields`) to
    *  have them on the sender's clock, since they still are on the writer's. */
   skew?: number;
-  /** Unstamped ops only: the origin's instance epoch and a per-instance
-   *  sequence number. Receivers drop an (origin, epoch, seq) they have already
-   *  seen, so a message that reaches them over two paths applies once. */
-  qe?: number;
-  q?: number;
-  /** Addressed delivery: the one participant this op is for. Routed toward it
-   *  hop by hop and applied only there (unstamped channels only). */
-  to?: string;
-  /** Request id: the sender awaits a reply carrying it as `re`. */
-  mid?: string;
-  /** Reply to request `re`. Resolves the requester's pending request and is
-   *  never applied to a replica. */
-  re?: string;
-  /** Reply only: why the request could not be answered (e.g. 'unreachable'). */
-  err?: string;
 }
 
 /** Undo a save: the document goes back to the channel it was based on while
@@ -92,8 +76,8 @@ export interface UnsaveRequest {
   writes: FieldWrite[];
 }
 
-/** Subscription interest + optional channel selection: which layers (and
- *  commands) to send. The documents themselves always are. */
+/** Subscription interest + optional channel selection: which layers to
+ *  send. The documents themselves always are. */
 export type SubscriptionRequest =
   | (Subscription & { channels?: string[]; unit?: undefined })
   | UnitRequest;
@@ -397,6 +381,79 @@ export interface GoneMsg {
   }[];
 }
 
+/** To or from a mailbox (mailbox.ts), routed: `to` is the home that hosts it, or
+ *  the participant that sent or subscribed; servers between pass it on. `box`:
+ *  the mailbox ('' if it is about all of them). */
+export interface MailMsg {
+  t: 'mail';
+  to: string;
+  from: string;
+  box: string;
+  body: MailBody;
+  /** What to add to the times in it to have them on the sender's clock, since
+   *  they still are on that of who wrote it. */
+  skew?: number;
+}
+
+export type MailBody =
+  /** A message for the mailbox. `waitMs`: a request, whose sender waits that
+   *  long. `sig`: its sender's signature (signing.ts), which the home checks; one
+   *  that may get lost (`noAck`) has none. */
+  | {
+      k: 'send';
+      type: string;
+      id: string;
+      data: unknown;
+      v: HLC;
+      waitMs?: number;
+      noAck?: boolean;
+      sig?: string;
+    }
+  /** The mailbox has it, or why not. */
+  | { k: 'sent'; id: string; reason?: string }
+  /** Subscribe, or go on after a gap: `after` is the last message that came,
+   *  `done` the last one before which all are handled. `keepMs` null: for
+   *  good. */
+  | {
+      k: 'sub';
+      type: string;
+      name: string;
+      keepMs: number | null;
+      after: number;
+      done: number;
+    }
+  | { k: 'unsub'; name: string }
+  /** It is: until this comes, `unsub` is sent again. */
+  | { k: 'ended'; name: string }
+  /** Subscribed: what follows comes after message `at`. `anew`: the numbers
+   *  start over. */
+  | { k: 'ok'; name: string; at: number; anew?: boolean }
+  /** Not (or no longer): no such mailbox, or no grant. `again` follows once
+   *  there is. */
+  | { k: 'wait'; name: string }
+  /** From a server between: the mailbox's home isn't linked. */
+  | { k: 'off' }
+  /** Subscribe again: it can work now. */
+  | { k: 'again' }
+  /** A message for a subscriber. `seq`: its number, `prev`: that of the one sent
+   *  before it; neither on a lossy mailbox. `asks`: it may be replied to. */
+  | {
+      k: 'mail';
+      name: string;
+      id: string;
+      by: string;
+      at: number;
+      data: unknown;
+      seq?: number;
+      prev?: number;
+      asks?: boolean;
+    }
+  | { k: 'done'; name: string; seq: number }
+  | { k: 'reply'; name: string; id: string; data?: unknown; error?: string }
+  | { k: 'answer'; id: string; data?: unknown; error?: string }
+  /** From a server between: the subscriber's link to it dropped. */
+  | { k: 'away' };
+
 /** The first message on every new link, both ways: which mesh protocol and
  *  which document types and channels the sender declares. Nothing else flows over the
  *  link until both sides have sent theirs and they match; on a mismatch the
@@ -421,6 +478,7 @@ export type MeshMessage =
   | TxMsg
   | DropMsg
   | GoneMsg
+  | MailMsg
   | VersionMsg
   | BlobGetMsg
   | BlobMoreMsg

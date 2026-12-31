@@ -27,6 +27,22 @@ export {
   type KeyStatement,
   type SignatureScheme,
 } from './signing.js';
+export { MAILBOX_RTYPE } from './mailbox.js';
+export type {
+  Mail,
+  Mailbox,
+  MailboxApi,
+  MailboxDoc,
+  MailboxOptions,
+  MailData,
+  MailStore,
+  MailSubscribeOptions,
+  MailSubscription,
+  RequestOutcome,
+  SendHandle,
+  StoredMail,
+  StoredPosition,
+} from './mailbox.js';
 export { SHARE_MODEL, SHARE_RTYPE } from './share.js';
 export type { ShareDoc } from './share.js';
 export {
@@ -56,7 +72,6 @@ export type {
   LoadRequest,
   PlaceOpts,
   ReadsContext,
-  RequestOutcome,
   Selector,
   StoreView,
   ValidateContext,
@@ -108,6 +123,8 @@ export type {
   TxMsg,
   DropMsg,
   GoneMsg,
+  MailMsg,
+  MailBody,
 } from './wire.js';
 export {
   BlobError,

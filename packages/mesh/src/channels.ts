@@ -45,9 +45,6 @@ export interface ChannelProps {
   /** Where the layer lies, before the order in the model's list: a higher one
    *  lies on top. Default 0. */
   priority: number;
-  /** Not a layer: commands, delivered once and never kept (until 0.4's
-   *  mailboxes). */
-  message: boolean;
 }
 
 const COMMITTED: ChannelProps = {
@@ -59,7 +56,6 @@ const COMMITTED: ChannelProps = {
   timeoutMs: null,
   validated: true,
   priority: 0,
-  message: false,
 };
 
 /** The channels every peer has:
@@ -67,9 +63,7 @@ const COMMITTED: ChannelProps = {
  *  - runtime   — state that lives while its writer runs (a value a graph
  *                sets, a status, a spawned document);
  *  - preview   — high-frequency, latest-wins (a drag, a pose stream);
- *  - local     — values this peer works out for itself, never sent;
- *  - control   — commands: delivered once, never kept. Anything that must
- *                survive while its receiver is offline is state. */
+ *  - local     — values this peer works out for itself, never sent. */
 export const BUILTIN_CHANNELS = {
   committed: COMMITTED,
   runtime: { ...COMMITTED, persisted: false, endsWithWriter: true },
@@ -82,7 +76,6 @@ export const BUILTIN_CHANNELS = {
     timeoutMs: 60_000,
   },
   local: { ...COMMITTED, persisted: false, local: true },
-  control: { ...COMMITTED, persisted: false, message: true },
 } as const satisfies Readonly<Record<string, ChannelProps>>;
 
 export type ChannelType = keyof typeof BUILTIN_CHANNELS;
@@ -99,6 +92,9 @@ export type ChannelRef = string | ChannelDef;
 /** The channels of a type that lists none. */
 export const DEFAULT_CHANNELS: readonly string[] = ['committed', 'preview'];
 
+/** The channels of a type of messages that lists none (mailbox.ts). */
+export const MESSAGE_CHANNELS: readonly string[] = ['runtime'];
+
 /** Declare a channel: the settings of a built-in one (`type`), with some of
  *  them changed. */
 export function defineChannel(
@@ -106,7 +102,7 @@ export function defineChannel(
   {
     type,
     ...over
-  }: { type: ChannelType } & Partial<Omit<ChannelProps, 'message'>>
+  }: { type: ChannelType } & Partial<ChannelProps>
 ): ChannelDef {
   if (name in BUILTIN_CHANNELS)
     throw new Error(`channel '${name}' is built in: give yours another name`);
@@ -118,7 +114,6 @@ export function defineChannel(
     props.persisted &&
     (props.transport !== 'reliable' ||
       props.local ||
-      props.message ||
       props.clearedByBase ||
       props.endsWithWriter ||
       !props.validated ||
@@ -172,8 +167,8 @@ export class LayerOrder {
   /** Bottom to top. */
   readonly names: readonly string[];
   /** What a document is created on unless its writer says otherwise: the
-   *  lowest one. Undefined for a type that only carries commands. */
-  readonly main: string | undefined;
+   *  lowest one. */
+  readonly main: string;
   private readonly rank: ReadonlyMap<string, number>;
 
   constructor(
@@ -181,11 +176,10 @@ export class LayerOrder {
     channels: readonly ChannelRef[],
     private readonly registry: Pick<ChannelRegistry, 'get'>
   ) {
-    const own = [...new Set(channels.map(channelName))].filter((n) => {
-      const p = registry.get(n);
-      if (!p) throw new Error(`unknown channel '${n}'`);
-      return !p.message;
-    });
+    const own = [...new Set(channels.map(channelName))];
+    for (const n of own)
+      if (!registry.get(n)) throw new Error(`unknown channel '${n}'`);
+    if (!own.length) throw new Error(`${rtype}: lists no channel`);
     const priority = (n: string): number => registry.get(n)!.priority;
     // Array.sort is stable: equal priorities stay in listed order.
     this.names = own.sort((a, b) => priority(a) - priority(b));

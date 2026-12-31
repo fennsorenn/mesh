@@ -44,7 +44,12 @@ import {
   grantOverlapsSubscription,
   grantWithin,
 } from './grants.js';
-import { ChannelRegistry, type ChannelProps } from './channels.js';
+import {
+  channelName,
+  ChannelRegistry,
+  MESSAGE_CHANNELS,
+  type ChannelProps,
+} from './channels.js';
 import { HlcClock } from './clock.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from './home.js';
 import {
@@ -62,6 +67,19 @@ import {
   grantProblem,
   type GrantDoc,
 } from './grant.js';
+import {
+  isLossyMail,
+  MAIL_TIMEOUT_MS,
+  Mailboxes,
+  MAILBOX_RTYPE,
+  mailboxModel,
+  MailRelay,
+  soundMail,
+  type MailboxApi,
+  type MailboxDoc,
+  type MailboxOptions,
+  type MailStore,
+} from './mailbox.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from './share.js';
 import {
   Collection,
@@ -70,7 +88,6 @@ import {
   type LocalWrite,
   type RemovedDoc,
   type PeerCore,
-  type RequestOutcome,
   type StoreView,
   type ValidateContext,
   type WriteHandle,
@@ -104,6 +121,8 @@ import type {
   DocOp,
   DropMsg,
   GoneMsg,
+  MailBody,
+  MailMsg,
   SnapshotScope,
   VersionMsg,
   MeshMessage,
@@ -156,6 +175,10 @@ export interface MeshPeerConfig {
      *  in grants by its key stores one (`peer.keys`) and gives it here. */
     keys?: KeyPair;
   };
+  /** Where the queues of the mailboxes in this peer's home that sit on a
+   *  persisted channel are kept (mailbox.ts). Without one, there can't be such a
+   *  mailbox here. */
+  mailStore?: MailStore;
   /** Signature algorithms: one with the name of a built-in one (`ed25519`)
    *  replaces it, e.g. by node:crypto's; another is known beside it. The first
    *  makes this peer's keys when it isn't given any. */
@@ -223,10 +246,10 @@ export interface MeshPeerConfig {
    *  may see. */
   delegateGrants?: boolean;
   /** Server: let two of its own tabs link to each other directly (WebRTC,
-   *  signalled through it) once they exchange a stream of preview or
-   *  control traffic and the relay through it costs at least `minGainMs`
+   *  signalled through it) once they exchange a stream of preview
+   *  traffic and the relay through it costs at least `minGainMs`
    *  (see siblings.ts). Off by default; `true` uses the defaults. Only
-   *  messages and lossy values take such a link: documents keep going through the
+   *  lossy values take such a link: documents keep going through the
    *  server. */
   directSiblings?: boolean | DirectSiblingsConfig;
 }
@@ -707,14 +730,6 @@ export class MeshPeer implements PeerCore {
   private readonly shaken = new Map<string, number>();
   readonly now: () => number;
 
-  /** Unstamped-op identity: this instance's epoch + a running sequence. */
-  private readonly epoch = Date.now() * 1000 + Math.floor(Math.random() * 1000);
-  private seq = 0;
-  /** Per origin: the (epoch, seq) window already applied (see alreadySeen). */
-  private readonly seen = new Map<
-    string,
-    { qe: number; max: number; ids: Set<number> }
-  >();
   /** Per participant whose server we are: who it reaches directly. */
   private readonly directLinks = new Map<string, Set<string>>();
   /** Rosters delivered to us, by sender (see RosterMsg). */
@@ -733,15 +748,9 @@ export class MeshPeer implements PeerCore {
   private readonly signalObservers = new Set<
     (from: string, data: unknown) => void
   >();
-  /** Requests awaiting a reply, by request id. */
-  private readonly pendingRequests = new Map<
-    string,
-    {
-      to: string;
-      resolve: (o: RequestOutcome) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
+  /** Both ends of mailboxes (mailbox.ts), and what passes through here. */
+  private readonly mail: Mailboxes;
+  private readonly mailRelay = new MailRelay((msg) => void this.sendMail(msg));
 
   /** Per-peer undo/redo log (committed writes only), one entry per action. */
   private readonly undoStack: UndoGroup[] = [];
@@ -838,7 +847,6 @@ export class MeshPeer implements PeerCore {
         // (see egress), so it may fetch what they reference too.
         canRead: (p, rtype, id) =>
           this.grantorOfWrite(p, rtype, id) || this.readable(p, rtype, id),
-        retained: (ch) => !this.channels.get(ch)?.message,
         now: () => this.now(),
         uuid,
       },
@@ -893,7 +901,7 @@ export class MeshPeer implements PeerCore {
       },
       cfg.unitIdleMs ?? UNIT_IDLE_MS
     );
-    for (const builtin of [HOME_RTYPE, SHARE_RTYPE, GRANT_RTYPE])
+    for (const builtin of [HOME_RTYPE, SHARE_RTYPE, GRANT_RTYPE, MAILBOX_RTYPE])
       if (this.models.has(builtin))
         throw new Error(`'${builtin}' is a built-in mesh type`);
     this.modelsHash = declarationHash(
@@ -902,6 +910,7 @@ export class MeshPeer implements PeerCore {
       String(cfg.modelsVersion ?? '')
     );
     this.openCollections();
+    this.mail = this.openMail();
     const displayName = cfg.identity.displayName;
     this.collection(HOME_RTYPE).put(
       {
@@ -1016,6 +1025,8 @@ export class MeshPeer implements PeerCore {
     const rtype = typeof which === 'string' ? which : modelOf(which).rtype;
     const col = this.collections.get(rtype);
     if (!col) throw new Error(`type '${rtype}' is not declared in models`);
+    if (!col.stores)
+      throw new Error(`'${rtype}' is a type of messages: see peer.mailboxes`);
     if (typeof which !== 'string' && !sameModel(which, col.cfg.ctor ?? which))
       throw new Error(`models: '${rtype}' is declared by another class`);
     return col;
@@ -1029,6 +1040,14 @@ export class MeshPeer implements PeerCore {
       [HOME_RTYPE, HOME_MODEL],
       [SHARE_RTYPE, SHARE_MODEL],
       [GRANT_RTYPE, GRANT_MODEL],
+      [
+        MAILBOX_RTYPE,
+        mailboxModel(this.models, (ch) =>
+          this.channels.get(ch)?.persisted && !this.cfg.mailStore
+            ? `this peer has no mailStore to keep messages on '${ch}' in`
+            : undefined
+        ),
+      ],
       ...this.models,
     ];
     for (const [rtype, decl] of all)
@@ -1036,6 +1055,8 @@ export class MeshPeer implements PeerCore {
         rtype,
         new Collection<any>(this, rtype, {
           ...decl,
+          // A message has no layers: its channels are for mailboxes to choose.
+          ...(decl.message ? { channels: [...MESSAGE_CHANNELS] } : {}),
           instances: decl.instances ?? this.cfg.instances ?? false,
         })
       );
@@ -1125,7 +1146,12 @@ export class MeshPeer implements PeerCore {
      *  covers exactly the types it lists, so the list is made when it is
      *  issued, and a type declared later isn't in it. */
     types: (...models: readonly (ModelClass | string)[]): string[] => {
-      const of = models.map((m) => this.collection(m as string).rtype);
+      const of = models.map((m) => {
+        const t = typeof m === 'string' ? m : modelOf(m).rtype;
+        if (!this.models.has(t))
+          throw new Error(`type '${t}' is not declared in models`);
+        return t;
+      });
       return [...this.models]
         .filter(([rtype, m]) => {
           if (m.abstract) return false;
@@ -1549,9 +1575,8 @@ export class MeshPeer implements PeerCore {
    *  of it at once (`cross-home`): what was applied of it is rolled back here
    *  and none of it is sent. So does any other refusal of one of its writes
    *  on this peer (a check, a missing grant, an unreachable home, a
-   *  tap that throws where this peer decides). Unstamped writes (previews,
-   *  commands) and runtime writes are not part of the decision: they go out
-   *  as they are issued and a refusal doesn't recall them.
+   *  tap that throws where this peer decides). Writes on channels that
+   *  aren't persisted are not part of the decision: they go out as they are issued and a refusal doesn't recall them.
    *
    *  If `fn` throws, what it issued before the throw is committed as a set,
    *  then the error is rethrown. Only what `fn` issues synchronously is in
@@ -1752,11 +1777,11 @@ export class MeshPeer implements PeerCore {
     }
   }
 
-  /** Run `fn`, holding back every stamped op it sends; when it returns, each
+  /** Run `fn`, holding back every op it sends; when it returns, each
    *  recipient gets its ops in order — as ONE `tx` when there are several, as a
    *  single op otherwise. Nested scopes join
-   *  the outer one. Writes still apply locally as they are issued, and
-   *  unstamped ops (previews, commands) still go out at once. Only what `fn`
+   *  the outer one. Writes still apply locally as they are issued, and values
+   *  on a lossy channel still go out at once. Only what `fn`
    *  issues synchronously is held: a write after an `await` goes on its own. */
   private txScope<T>(fn: () => T): T {
     if (this.txOut) return fn();
@@ -1873,55 +1898,120 @@ export class MeshPeer implements PeerCore {
   /** Re-emit the inverse of this peer's last committed action as a fresh
    *  committed write. Returns false when there's nothing to undo, the target
    *  collection is gone, or (guarded policy) a collaborator has since changed
-   *  the doc — in which case the action is consumed without applying. */
+   *  the doc — in which case the action is consumed without applying. True also
+   *  when what it changed isn't here any more: then it is brought in first, and
+   *  what fails after that is logged. */
   undo(): boolean {
-    const group = this.undoStack.pop();
-    if (!group) return false;
-    // All-or-nothing: a partially applied action would leave the graph in a
-    // state the user never authored (half a deleted subtree restored).
-    const resolved = group.entries.map(resolveEntry(this.collections));
-    // Policy is checked on the action's NET effect, not every write: an action that
-    // touched one doc twice leaves only its final value on that doc, and the
-    // intermediate state it passed through was never the committed state.
-    const ok =
-      this.groupPolicyAllows(resolved, 'last') &&
-      this.replay('undo', group, () => {
-        // Reverse order: children were removed before their parent, so the
-        // parent must come back first.
-        for (let i = resolved.length - 1; i >= 0; i--) {
-          const r = resolved[i];
-          if (r.step) r.step.undo();
-          else this.applyInverse(r.col!, r.e!);
-        }
-      });
-    if (ok) this.redoStack.push(group);
-    this.notifyUndoObservers();
-    return ok;
+    return this.step('undo');
   }
 
   /** Re-apply the last undone action (forward direction). Same policy gate as
    *  `undo`, checked against the value the undo restored. */
   redo(): boolean {
-    const group = this.redoStack.pop();
+    return this.step('redo');
+  }
+
+  private step(mode: 'undo' | 'redo'): boolean {
+    const [stack, other] =
+      mode === 'undo'
+        ? [this.undoStack, this.redoStack]
+        : [this.redoStack, this.undoStack];
+    const group = stack.pop();
     if (!group) return false;
-    const resolved = group.entries.map(resolveEntry(this.collections));
-    // Mirror of undo: the pre-action value of each doc is the FIRST entry's
-    // `before`, whatever the action did to it afterwards.
+    if (this.steps.length || this.awayFor(mode, group).length) {
+      // (Steps go in the order they were asked for.)
+      other.push(group);
+      this.steps.push({ mode, group });
+      if (this.steps.length === 1) void this.runSteps();
+      this.notifyUndoObservers();
+      return true;
+    }
     const ok =
-      this.groupPolicyAllows(resolved, 'first') &&
-      this.replay('redo', group, () => {
-        for (const r of resolved)
-          if (r.step) r.step.redo();
-          else this.applyForward(r.col!, r.e!);
-      });
-    if (ok) this.undoStack.push(group);
+      this.stepAllowed(mode, group) && this.replay(mode, group) === undefined;
+    if (ok) other.push(group);
     this.notifyUndoObservers();
     return ok;
+  }
+
+  /** Undos and redos that wait for documents to come in. */
+  private readonly steps: { mode: 'undo' | 'redo'; group: UndoGroup }[] = [];
+
+  private async runSteps(): Promise<void> {
+    for (let next = this.steps[0]; next; next = this.steps[0]) {
+      const { mode, group } = next;
+      let why = await this.bringIn(this.awayFor(mode, group));
+      // (The history was cleared meanwhile.)
+      if (this.closed || this.steps[0] !== next) return;
+      if (why === undefined && !this.stepAllowed(mode, group))
+        why = 'changed since';
+      if (why === undefined) why = this.replay(mode, group, true);
+      this.steps.shift();
+      if (why === undefined) continue;
+      // Nor is there anything to take back of it.
+      for (let i = this.steps.length - 1; i >= 0; i--)
+        if (this.steps[i].group === group) this.steps.splice(i, 1);
+      this.dropStep(group);
+      console.error(`[mesh] ${mode} refused: ${why}`);
+    }
+  }
+
+  /** What undoing (redoing) `group` needs here and isn't: documents of units
+   *  let go since, or unloaded. */
+  private awayFor(mode: 'undo' | 'redo', group: UndoGroup): NodeRef[] {
+    const out = new Map<string, NodeRef>();
+    const need = (ref: NodeRef | null | undefined): void => {
+      if (!ref || this.index.has(ref.id)) return;
+      const { rtype, id } = ref;
+      if (this.lazyUnknown(rtype, id) || this.toSubscribe([rtype], id, false).length)
+        out.set(id, { rtype, id });
+    };
+    for (const e of group.entries) {
+      if ('undo' in e) continue;
+      const undo = mode === 'undo';
+      const absent = undo ? e.op === 'removed' : e.op === 'created' && !e.unsaved;
+      // One that is put back needs what it goes below.
+      need(absent ? (undo ? e.from : e.to)?.place.parent : e);
+    }
+    return [...out.values()];
+  }
+
+  /** Bring `refs` in. Why not, if that fails. */
+  private async bringIn(refs: NodeRef[]): Promise<string | undefined> {
+    if (!refs.length) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.all(refs.map((r) => this.lazyFind([r.rtype], r.id))).then(
+          () => undefined
+        ),
+        new Promise<string>((resolve) => {
+          timer = setTimeout(
+            () => resolve('its documents could not be fetched'),
+            this.cfg.subscribeTimeoutMs ?? 10_000
+          );
+        }),
+      ]);
+    } catch (e) {
+      return errMsg(e);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The policy is checked on the action's net effect, not on every write: one
+   *  that touched a document twice leaves only its final value there. (Mirrored
+   *  for redo: the value before it is the first entry's.) */
+  private stepAllowed(mode: 'undo' | 'redo', group: UndoGroup): boolean {
+    return this.groupPolicyAllows(
+      group.entries.map(resolveEntry(this.collections)),
+      mode === 'undo' ? 'last' : 'first'
+    );
   }
 
   /** Drop the whole undo/redo history (e.g. on project/scene switch). */
   clearUndoHistory(): void {
     if (!this.undoStack.length && !this.redoStack.length) return;
+    this.steps.length = 0;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.notifyUndoObservers();
@@ -1956,13 +2046,18 @@ export class MeshPeer implements PeerCore {
     this.notifyUndoObservers();
   }
 
-  /** Issue the writes that undo or redo `group`. False if they were refused
-   *  here; a refusal by their home comes later (replayRefused). */
+  /** Issue the writes that undo or redo `group`, all or none: a partly applied
+   *  action would leave a state nobody made (half a subtree restored). Why not,
+   *  if they were refused here; a refusal by their home comes later
+   *  (replayRefused). */
   private replay(
     mode: 'undo' | 'redo',
     group: UndoGroup,
-    fn: () => void
-  ): boolean {
+    quiet = false
+  ): string | undefined {
+    const resolved = group.entries.map(resolveEntry(this.collections));
+    // Children were removed before their parent, which has to be back first.
+    if (mode === 'undo') resolved.reverse();
     this.replayMode = mode;
     this.replaying = group;
     let set: OpenSet | null = null;
@@ -1970,20 +2065,30 @@ export class MeshPeer implements PeerCore {
       // An action travels back as it went out: one set.
       this.runLocalSet(() => {
         set = this.currentSet;
-        fn();
+        for (const r of resolved)
+          if (r.step) r.step[mode]();
+          else if (mode === 'undo') this.applyInverse(r.col!, r.e!);
+          else this.applyForward(r.col!, r.e!);
       });
     } finally {
       this.replayMode = 'none';
       this.replaying = undefined;
     }
     const why = (set as OpenSet | null)?.failed;
-    if (why !== undefined) console.error(`[mesh] ${mode} refused: ${why}`);
-    return why === undefined;
+    if (why !== undefined && !quiet)
+      console.error(`[mesh] ${mode} refused: ${why}`);
+    return why;
   }
 
   /** The home refused to undo (or redo) `group`: there is nothing to redo
    *  (or undo) then. */
   private replayRefused(group: UndoGroup, reason: string | undefined): void {
+    const what = this.dropStep(group);
+    if (what) console.error(`[mesh] ${what} refused: ${reason ?? 'rejected'}`);
+  }
+
+  /** Take `group` off the history. What had put it there? */
+  private dropStep(group: UndoGroup): 'undo' | 'redo' | undefined {
     for (const [stack, what] of [
       [this.redoStack, 'undo'],
       [this.undoStack, 'redo'],
@@ -1991,9 +2096,10 @@ export class MeshPeer implements PeerCore {
       const i = stack.indexOf(group);
       if (i < 0) continue;
       stack.splice(i, 1);
-      console.error(`[mesh] ${what} refused: ${reason ?? 'rejected'}`);
       this.notifyUndoObservers();
+      return what;
     }
+    return undefined;
   }
 
   /** created → remove; removed/modified → restore the prior committed doc. */
@@ -2287,8 +2393,7 @@ export class MeshPeer implements PeerCore {
     this.pendingAcks.clear();
     for (const e of this.expiredAcks.values()) clearTimeout(e.timer);
     this.expiredAcks.clear();
-    for (const r of this.pendingRequests.values()) clearTimeout(r.timer);
-    this.pendingRequests.clear();
+    this.mail.close();
     for (const peerId of [...this.clocks.keys()]) this.stopClockSync(peerId);
     this.blobService.close();
   }
@@ -2421,6 +2526,7 @@ export class MeshPeer implements PeerCore {
     if (this.tombChains.delete(id)) this.shake(id);
     this.tombHomes.delete(id);
     if (rtype === SHARE_RTYPE) this.shareHeld(id);
+    this.mail?.changed();
   }
 
   /** Where this peer places document (rtype, id) whose writer placed it at
@@ -2861,7 +2967,7 @@ export class MeshPeer implements PeerCore {
           u.id,
           u.path,
           u.data,
-          u.v,
+          u.v!,
           { origin: u.origin, channel: u.ch, by: u.by },
           u.at
         );
@@ -3861,6 +3967,7 @@ export class MeshPeer implements PeerCore {
     if (rtype !== undefined) this.unitsShift(id);
     this.index.remove(id);
     if (rtype === SHARE_RTYPE) this.shareGone(id);
+    this.mail?.changed();
   }
 
   /** PeerCore: is this peer the home of (rtype, id)? Its tree ends at this
@@ -3894,23 +4001,6 @@ export class MeshPeer implements PeerCore {
     const at = this.placement(rtype, id, place);
     this.index.set(rtype, id, at.parent, at.order);
     return fresh;
-  }
-
-  /** Take out the entry an unstored document's write placed, once the op has
-   *  been routed: a command's document isn't kept, so the entry would outlive
-   *  it.
-   *  `placed`: the index had no entry for `id` before this write. */
-  private dropUnstoredPlace(
-    col: AnyCollection,
-    id: string,
-    placed: boolean
-  ): void {
-    if (
-      placed &&
-      !col.replica.has(id) &&
-      this.index.rtypeOf(id) === col.rtype
-    )
-      this.indexRemove(id);
   }
 
   /** The committed document a write would leave behind, or undefined when
@@ -4427,6 +4517,7 @@ export class MeshPeer implements PeerCore {
           }
       }
     if (this.waiting().some((w) => ids.has(w.id))) return true;
+    for (const id of ids) if (this.mail.busy(id)) return true;
     // What isn't saved can't be loaded again.
     for (const id of ids) {
       const col = this.collections.get(this.index.rtypeOf(id) ?? '');
@@ -4447,6 +4538,7 @@ export class MeshPeer implements PeerCore {
     const col = this.collections.get(rtype);
     col?.replica.forget(id, { origin: this.id, channel: col.baseOf(id) });
     this.indexRemove(id, rtype);
+    if (rtype === MAILBOX_RTYPE) this.mail.unloaded(id);
   }
 
   lazyRead(id: string): void {
@@ -5270,6 +5362,7 @@ export class MeshPeer implements PeerCore {
     if (senderId === this.upstream || !this.upstream) {
       this.admitPending();
       this.revalidateInSubs();
+      this.mail.recheck();
     }
     if (this.isOwnParticipant(senderId)) this.syncTabHome(senderId);
     this.reconcileInterests();
@@ -5396,7 +5489,7 @@ export class MeshPeer implements PeerCore {
   private write(col: AnyCollection, w: LocalWrite): WriteHandle {
     let ch = this.channels.get(w.channel);
     if (!ch) throw new Error(`unknown channel '${w.channel}'`);
-    if (!ch.message && !w.hydrateV) {
+    if (!w.hydrateV) {
       const base = col.replica.baseOf(w.id);
       const value = w.op === 'upsert' || w.op === 'patch' || w.op === 'fields';
       if (base === undefined) {
@@ -5427,56 +5520,6 @@ export class MeshPeer implements PeerCore {
         };
     }
     const meta = { origin: this.id, channel: w.channel, hydrate: !!w.hydrateV };
-
-    // A command: never guarded. Every op gets an
-    // (epoch, seq) identity so a receiver applies it once however many paths
-    // it arrives over.
-    if (ch.message) {
-      // The document of a command isn't stored: it names where it sits, so subtree grants and subscriptions match it.
-      if (
-        w.op === 'upsert' &&
-        !w.path &&
-        w.re === undefined &&
-        !col.replica.has(w.id)
-      ) {
-        const at = this.resolvePlace(col, w);
-        const why =
-          'refused' in at ? at.refused : this.placeRefusal(col, w.id, at);
-        if (why !== undefined) return refusedPlace(why);
-        w = { ...w, place: { parent: (at as Place).parent, order: '' } };
-      } else w = { ...w, place: undefined };
-      const env = this.envelope(col, w, undefined);
-      env.qe = this.epoch;
-      env.q = ++this.seq;
-      // Addressed: routed toward its one recipient, applied only there.
-      if (w.to !== undefined && w.to !== this.id) {
-        const hop = this.nextHop(w.to);
-        if (!hop) return done({ status: 'rejected', reason: 'unreachable' });
-        this.noteSiblingTraffic(w.to);
-        // Not applied here, so not placed by applyOp: place an unstored
-        // document where it says, or egress could not project it to a
-        // recipient whose grant covers only that subtree.
-        const placed =
-          !!w.place && this.placeUnstored(col.rtype, w.id, w.place);
-        this.transmit(hop, env);
-        this.dropUnstoredPlace(col, w.id, placed);
-        return done({ status: 'unguarded' });
-      }
-      // applyOp places an unstored document; the entry goes once routed.
-      const fresh = !this.index.has(w.id);
-      const change = col.applyOp(
-        w.op,
-        w.id,
-        w.path,
-        w.data,
-        undefined,
-        meta,
-        w.place
-      );
-      if (change) this.fanout(col, env, undefined, this.deciderFor(col, w.id));
-      this.dropUnstoredPlace(col, w.id, fresh);
-      return done({ status: 'unguarded' });
-    }
 
     // A guarded write is always part of a set: its own, if none is open.
     const guarded = ch.persisted && !w.hydrateV;
@@ -5898,6 +5941,7 @@ export class MeshPeer implements PeerCore {
     this.announceLinks();
     this.reconcileInterests();
     this.linkChanged(peerId);
+    this.mailLink(peerId, true);
     this.notifyStatus();
   }
 
@@ -5960,6 +6004,7 @@ export class MeshPeer implements PeerCore {
     this.announceLinks();
     this.reconcileInterests();
     this.linkChanged(peerId);
+    this.mailLink(peerId, false);
     this.notifyStatus();
   }
 
@@ -6055,6 +6100,8 @@ export class MeshPeer implements PeerCore {
       case 'ack':
         if (this.routes.isSibling(senderId)) return;
         return this.handleAck(senderId, msg);
+      case 'mail':
+        return this.handleMail(senderId, msg);
       case 'ping':
         // Answer immediately — any handling delay inflates the rtt estimate.
         return this.sendTo(senderId, {
@@ -6077,114 +6124,17 @@ export class MeshPeer implements PeerCore {
     if (this.routes.isSibling(senderId) && !this.siblingOpOk(senderId, env))
       return;
     if (env.origin === this.id) return void this.refuseOwn(senderId, [env]);
-    if (!ch.message) {
-      if (!env.v || ch.local || !col.order.has(env.ch)) return;
-      if (env.op === 'layer') return this.handleLayer(senderId, env, col);
-      // A write that arrives alone is a set of one; one of a stream is
-      // applied and passed on, nothing else.
-      if (
-        ch.transport === 'lossy' &&
-        col.replica.has(env.id) &&
-        this.isValue(env)
-      )
-        return this.handleFrame(senderId, env, col);
-      return this.applySet(senderId, [env]);
-    }
-    if (env.v) return;
-    if (this.alreadySeen(env)) return; // arrived over another path
-
-    // A reply to a request: it has no place in the tree (its request may be
-    // gone already), so no grant covers it. It never touches the replica, and
-    // handleReply accepts only the addressee's answer or a hop's error; one
-    // addressed to someone else is passed on toward them.
-    if (env.re !== undefined) {
-      if (col.cfg.clockFields && env.data !== undefined)
-        env = {
-          ...env,
-          data: this.localizeClocks(col, env.path, env.data, senderId),
-        };
-      if (env.to !== undefined && env.to !== this.id) {
-        const hop = this.nextHop(env.to, senderId);
-        if (hop === env.to) this.noteRelay(env.origin, env.to);
-        if (hop) this.transmit(hop, env);
-      } else this.handleReply(env);
-      return;
-    }
-
-    // These are state: never a command.
+    if (!env.v || ch.local || !col.order.has(env.ch)) return;
+    if (env.op === 'layer') return this.handleLayer(senderId, env, col);
+    // A write that arrives alone is a set of one; one of a stream is
+    // applied and passed on, nothing else.
     if (
-      env.op === 'move' ||
-      env.op === 'restore' ||
-      env.op === 'fields' ||
-      env.op === 'layer'
+      ch.transport === 'lossy' &&
+      col.replica.has(env.id) &&
+      this.isValue(env)
     )
-      return;
-
-    // A document this peer doesn't store isn't in the containment index, so
-    // subtree grants/subscriptions can't match it. Provisionally index it
-    // where the op puts it; rolled back if admission rejects the op.
-    // `provisional` is set only when this op created the entry.
-    const fresh = !this.index.has(env.id);
-    let provisional = false;
-    if (env.op === 'upsert' && !env.path && !col.replica.has(env.id)) {
-      if (!isPlace(env.at)) return;
-      const why = this.placeRefusal(col, env.id, env.at);
-      if (why !== undefined) {
-        console.error(`[mesh] dropped an op of ${env.origin}: ${why}`);
-        return;
-      }
-      provisional = this.placeUnstored(env.rtype, env.id, env.at);
-    }
-
-    if (!this.admitOp(senderId, env, col)) {
-      if (provisional) this.indexRemove(env.id);
-      return;
-    }
-    // Declared clock fields arrive on the sender's clock; from here on
-    // (apply, relay) they are on ours.
-    if (col.cfg.clockFields && env.data !== undefined)
-      env = {
-        ...env,
-        data: this.localizeClocks(col, env.path, env.data, senderId),
-      };
-
-    // Addressed to someone else: pass it on toward them, apply nothing here.
-    if (env.to !== undefined && env.to !== this.id) {
-      const hop = this.nextHop(env.to, senderId);
-      if (hop === env.to) this.noteRelay(env.origin, env.to);
-      if (hop) this.transmit(hop, env);
-      else if (env.mid !== undefined)
-        this.transmit(
-          senderId,
-          this.replyEnvelope(env, undefined, 'unreachable')
-        );
-      this.dropUnstoredPlace(col, env.id, provisional);
-      return;
-    }
-
-    // Shown to observers and relayed, nothing else. A request is surfaced to
-    // observers with what they need to answer it.
-    const change = col.applyOp(
-      env.op,
-      env.id,
-      env.path,
-      env.data,
-      undefined,
-      {
-        origin: env.origin,
-        channel: env.ch,
-        request:
-          env.mid !== undefined
-            ? { mid: env.mid, from: env.origin }
-            : undefined,
-      },
-      env.at
-    );
-    // Delivered to us specifically: nobody else is meant to see it.
-    if (change && env.to !== this.id)
-      this.relay(col, env, senderId, undefined, undefined);
-    // applyOp may have placed it too, if nothing had.
-    this.dropUnstoredPlace(col, env.id, fresh);
+      return this.handleFrame(senderId, env, col);
+    return this.applySet(senderId, [env]);
   }
 
   /** Refuse one incoming committed op: nack its writer with what stands, and
@@ -6356,10 +6306,7 @@ export class MeshPeer implements PeerCore {
         e.t === 'op' &&
         e.v !== undefined &&
         !!col?.order.has(e.ch) &&
-        !this.channels.get(e.ch)?.local &&
-        e.to === undefined &&
-        e.mid === undefined &&
-        e.re === undefined
+        !this.channels.get(e.ch)?.local
       );
     });
     if (!together) {
@@ -6398,20 +6345,16 @@ export class MeshPeer implements PeerCore {
    *  taken. */
   private refuseUnknown(senderId: string, ops: OpEnvelope[]): boolean {
     const bad = ops.find(
-      (e) => !this.collections.has(e.rtype) || !this.channels.get(e.ch)
+      (e) => !this.collections.get(e.rtype)?.stores || !this.channels.get(e.ch)
     );
     if (!bad) return false;
-    const reason = this.collections.has(bad.rtype)
+    const reason = this.collections.get(bad.rtype)?.stores
       ? `unknown-channel: '${bad.ch}'`
       : `unknown-type: '${bad.rtype}'`;
     console.error(
       `[mesh] refused ${bad.op} of ${bad.rtype} '${bad.id}' from ${senderId}: ${reason}`
     );
     this.refuseAll(senderId, ops, reason);
-    // A request gets its answer now rather than a timeout.
-    for (const e of ops)
-      if (e.mid !== undefined)
-        this.transmit(senderId, this.replyEnvelope(e, undefined, reason));
     return true;
   }
 
@@ -6976,7 +6919,7 @@ export class MeshPeer implements PeerCore {
             env.id,
             env.path,
             data,
-            it.v,
+            it.v!,
             {
               origin: own ? this.id : env.origin,
               channel: env.ch,
@@ -7157,7 +7100,7 @@ export class MeshPeer implements PeerCore {
       env.id,
       env.path,
       data,
-      env.v,
+      env.v!,
       { origin: env.origin, channel: env.ch, via: senderId, by: env.by },
       env.at
     );
@@ -9000,7 +8943,7 @@ export class MeshPeer implements PeerCore {
       } catch {
         return;
       }
-    const change = col.applyOp(env.op, env.id, env.path, env.data, env.v, {
+    const change = col.applyOp(env.op, env.id, env.path, env.data, env.v!, {
       origin: env.origin,
       channel: env.ch,
       via: senderId,
@@ -9605,7 +9548,7 @@ export class MeshPeer implements PeerCore {
   }
 
   /** Subscribers whose interest covers document (col, id); with `layer` (a
-   *  layer's channel, or a command's), that too. */
+   *  layer's channel), that too. */
   private recipients(
     col: AnyCollection,
     id: string,
@@ -9775,16 +9718,6 @@ export class MeshPeer implements PeerCore {
     switch (msg.t) {
       case 'op':
         if (this.channels.get(msg.ch)?.local) return null;
-        // A reply goes toward its addressee: to it, its server, or our own
-        // server (the hops `nextHop` picks from). It sits in no tree, so no
-        // grant covers it.
-        if (msg.re !== undefined)
-          return msg.to !== undefined &&
-            (msg.to === peerId ||
-              participantServer(msg.to) === peerId ||
-              peerId === this.upstream)
-            ? msg
-            : null;
         // A write goes to whoever let us make it (or on toward whoever
         // decides it, see towardDecider); everything else to those who may
         // read the document.
@@ -9858,7 +9791,7 @@ export class MeshPeer implements PeerCore {
   }
 
   /** Does `sub` ask for what is on `channel` beside the documents themselves
-   *  (a layer, commands)? The documents it always gets. */
+   *  (a layer)? The documents it always gets. */
   private channelOk(sub: SubScope, channel: string): boolean {
     const selected = sub.channels;
     return !selected?.length || selected.includes(channel);
@@ -9907,25 +9840,21 @@ export class MeshPeer implements PeerCore {
       origin: this.id,
       ch: w.channel,
       ack: opId,
-      to: w.to,
-      mid: w.mid,
-      re: w.re,
     };
   }
 
   // --- sibling links: no documents ---------------------------------------------------------
   //
   // Decided (user, 2026-12-25): a direct link between two tabs of one server
-  // carries what isn't a document (layers, commands, replies, blobs), and the
+  // carries what isn't a document (lossy layers, blobs), and the
   // frames of a stream: writes to a document on a lossy channel that both
-  // have. Documents keep going through the server. Both ends enforce it.
+  // have. Documents and mail keep going through the server. Both ends enforce it.
 
   /** May `env` take a sibling link? */
   private isDirect(env: OpEnvelope): boolean {
     return (
-      !env.v ||
-      (this.channels.get(env.ch)?.transport === 'lossy' &&
-        (env.op === 'layer' || this.isValue(env)))
+      this.channels.get(env.ch)?.transport === 'lossy' &&
+      (env.op === 'layer' || this.isValue(env))
     );
   }
 
@@ -9949,7 +9878,7 @@ export class MeshPeer implements PeerCore {
         return ops.length === msg.ops.length ? msg : { ...msg, ops };
       }
       case 'sub_ok':
-        // The subscription itself (its layers and commands) stands;
+        // The subscription itself (its layers) stands;
         // its documents come from the server, and so does any claim that a
         // snapshot is complete.
         return { ...msg, docs: [], tombstones: [], complete: [] };
@@ -9968,11 +9897,11 @@ export class MeshPeer implements PeerCore {
     return (
       env.origin === senderId &&
       this.isDirect(env) &&
-      (!env.v || !!this.collections.get(env.rtype)?.replica.has(env.id))
+      !!this.collections.get(env.rtype)?.replica.has(env.id)
     );
   }
 
-  // --- addressed delivery + request/reply ------------------------------------------------
+  // --- addressed delivery ------------------------------------------------
   //
   // The routing seam: `nextHop` is where a destination participant becomes a
   // link. Today that is the participant itself, else its server, else our
@@ -9989,83 +9918,157 @@ export class MeshPeer implements PeerCore {
     return undefined;
   }
 
-  /** Has this unstamped op already been applied (it came over another path)?
-   *  Tracks, per origin, its current instance epoch and a window of sequence
-   *  numbers. Ops from an older instance of the origin are dropped too. */
-  private alreadySeen(env: OpEnvelope): boolean {
-    if (env.q === undefined || env.qe === undefined) return false;
-    let s = this.seen.get(env.origin);
-    if (!s || s.qe !== env.qe) {
-      if (s && env.qe < s.qe) return true;
-      s = { qe: env.qe, max: 0, ids: new Set() };
-      this.seen.delete(env.origin); // re-insert: Map order = recency
-      this.seen.set(env.origin, s);
-      if (this.seen.size > SEEN_ORIGINS) {
-        const oldest = this.seen.keys().next().value;
-        if (oldest !== undefined) this.seen.delete(oldest);
-      }
-    }
-    if (env.q <= s.max - SEEN_WINDOW || s.ids.has(env.q)) return true;
-    s.ids.add(env.q);
-    if (env.q > s.max) s.max = env.q;
-    if (s.ids.size > SEEN_WINDOW)
-      for (const q of s.ids) if (q <= s.max - SEEN_WINDOW) s.ids.delete(q);
-    return false;
+  // --- mailboxes (mailbox.ts) ------------------------------------------------------------
+
+  readonly mailboxes: MailboxApi = {
+    create: (which: string | ModelClass, opts: MailboxOptions = {}) => {
+      const type = this.messageType(which);
+      const channels = this.models.get(type)!.channels!;
+      const channel = channelName(opts.channel ?? channels[0]);
+      const id = opts.id ?? uuid();
+      const ms =
+        opts.timeoutMs ??
+        (this.channels.get(channel)?.persisted ? Infinity : MAIL_TIMEOUT_MS);
+      const timeoutMs = ms === Infinity ? null : ms;
+      const doc: MailboxDoc = { id, type, channel, timeoutMs };
+      const col = this.collection(MAILBOX_RTYPE) as Collection<any>;
+      const had = col.replica.raw(id) as MailboxDoc | undefined;
+      const same =
+        had && had.type === type && had.channel === channel;
+      const { ack } =
+        same && had.timeoutMs === timeoutMs
+          ? done({ status: 'acked' })
+          : same
+            ? col.set(id, 'timeoutMs', timeoutMs, { undo: false })
+            : had
+              ? refusedPlace(`id-in-use: mailbox '${id}' is for '${had.type}' on '${had.channel}'`)
+              : col.create(doc, { parent: opts.parent, undo: false });
+      return { ...this.mail.open(type, id), ack };
+    },
+    open: (which: string | ModelClass, id: string, opts?: { home?: string }) =>
+      this.mail.open(this.messageType(which), id, opts?.home),
+  };
+
+  private messageType(which: string | ModelClass): string {
+    const type = typeof which === 'string' ? which : modelOf(which).rtype;
+    if (!this.models.get(type)?.message)
+      throw new Error(`'${type}' is no type of messages declared in models`);
+    return type;
   }
 
-  /** PeerCore: send `w` to `w.to` and await its reply. */
-  request<T extends object>(
-    c: Collection<T>,
-    w: LocalWrite,
-    timeoutMs: number
-  ): Promise<RequestOutcome> {
-    const to = w.to!;
-    if (!this.nextHop(to)) return Promise.resolve({ status: 'unreachable' });
-    const mid = uuid();
-    return new Promise<RequestOutcome>((resolve) => {
-      const timer = setTimeout(() => {
-        this.pendingRequests.delete(mid);
-        resolve({ status: 'timeout' });
-      }, timeoutMs);
-      this.pendingRequests.set(mid, { to, resolve, timer });
-      this.localWrite(c, { ...w, mid });
+  private openMail(): Mailboxes {
+    const col = this.collection(MAILBOX_RTYPE) as AnyCollection;
+    const peer = this;
+    const mail = new Mailboxes({
+      id: this.id,
+      now: () => this.now(),
+      stamp: () => this.clock.tick(),
+      send: (msg) => this.sendMail(msg),
+      reaches: (who) => this.mailHop(who) !== undefined,
+      doc: (id) => col.replica.raw(id) as MailboxDoc | undefined,
+      load: (id) =>
+        !col.replica.has(id) && this.lazyUnknown(MAILBOX_RTYPE, id)
+          ? this.lazyFind([MAILBOX_RTYPE], id)
+          : undefined,
+      homeOf: (id) => {
+        const d = this.deciderFor(col, id);
+        return d === 'self' ? this.id : d;
+      },
+      channel: (name) => this.channels.get(name),
+      model: (type) => {
+        const m = this.models.get(type);
+        return m?.message ? m : undefined;
+      },
+      get documents() {
+        return peer.replicaView;
+      },
+      mayRead: (who, type, box) =>
+        this.allows(this.grantsFor(who), type, box, 'read'),
+      maySend: (who, type, box, id) => this.canCreate(who, type, id, box),
+      sign: (msg) => this.signer.signMail(msg),
+      unproven: (msg) => {
+        const { from, body } = msg;
+        if (body.k !== 'send' || typeof body.sig !== 'string') return 'unsigned';
+        const keys = this.keyRing.of(from, body.v.t);
+        if (!keys.length) return `unknown-key: '${from}'`;
+        return this.signer.verifyMail(msg, keys) ? undefined : 'bad-signature';
+      },
+      store: this.cfg.mailStore,
+      ackTimeoutMs: this.cfg.ackTimeoutMs ?? 4000,
     });
+    col.observe('**', (c: AppliedChange<any>) => {
+      if (c.op === 'remove' && !c.dropped) mail.removed(c.id);
+      else mail.changed();
+    });
+    return mail;
   }
 
-  private handleReply(env: OpEnvelope): void {
-    const p = this.pendingRequests.get(env.re!);
-    // Only the addressee answers; a hop on the way may only report failure.
-    if (!p || (env.origin !== p.to && env.err === undefined)) return;
-    this.pendingRequests.delete(env.re!);
-    clearTimeout(p.timer);
-    p.resolve(
-      env.err === 'unreachable'
-        ? { status: 'unreachable' }
-        : env.err !== undefined
-          ? { status: 'error', reason: env.err }
-          : { status: 'replied', data: env.data }
+  /** Where a message to or from a mailbox goes next: between two tabs, always
+   *  through their server. */
+  private mailHop(to: string, exclude?: string): string | undefined {
+    for (const c of [to, participantServer(to), this.upstream])
+      if (
+        c &&
+        c !== exclude &&
+        c !== this.id &&
+        this.links.has(c) &&
+        !this.routes.isSibling(c)
+      )
+        return c;
+    return undefined;
+  }
+
+  private sendMail(msg: MailMsg, from?: string): boolean {
+    const hop = this.mailHop(msg.to, from);
+    if (hop === undefined) return false;
+    this.transmit(hop, msg, isLossyMail(msg));
+    return true;
+  }
+
+  private handleMail(senderId: string, msg: MailMsg): void {
+    const { to, from, box, body } = msg;
+    if (!soundMail(msg)) {
+      console.warn(`[mesh] dropped a malformed 'mail' from ${senderId}`);
+      return;
+    }
+    // A participant speaks for itself, its server and ours pass it on.
+    if (from === this.id) return;
+    if (this.routes.isSibling(senderId)) return;
+    if (
+      senderId !== from &&
+      senderId !== participantServer(from) &&
+      senderId !== this.upstream
+    )
+      return;
+    this.blobService.noteIngress(senderId, msg);
+    const skew = msg.skew ?? 0;
+    if (to === this.id)
+      return this.mail.receive(msg, (t) => this.toLocalTime(senderId, t + skew));
+    // Between: only for our own participants.
+    if (!this.isOwnParticipant(from) && !this.isOwnParticipant(to)) return;
+    if (body.k === 'sub') this.mailRelay.note(to, from);
+    // (After a sleep, the timer that renews its key may not have run yet.)
+    if (body.k === 'send' && this.isOwnParticipant(from) && this.stateKey(from))
+      this.sendKeys();
+    if (this.sendMail({ ...msg, skew: this.toLocalTime(senderId, skew) }, senderId))
+      return;
+    const back: MailBody | undefined =
+      body.k === 'send'
+        ? { k: 'sent', id: body.id, reason: 'unreachable' }
+        : body.k === 'sub'
+          ? { k: 'off' }
+          : undefined;
+    if (back) this.sendMail({ t: 'mail', to: from, from: to, box, body: back });
+  }
+
+  private mailLink(peer: string, up: boolean): void {
+    if (this.routes.isSibling(peer)) return;
+    if (up) this.mail.linkUp();
+    else this.mail.linkDown();
+    this.mailRelay.link(
+      up,
+      (who) => who === peer || participantServer(who) === peer
     );
-  }
-
-  private replyEnvelope(
-    req: OpEnvelope,
-    data: unknown,
-    err?: string
-  ): OpEnvelope {
-    return {
-      t: 'op',
-      rtype: req.rtype,
-      op: 'upsert',
-      id: req.id,
-      data,
-      origin: this.id,
-      ch: req.ch,
-      to: req.origin,
-      re: req.mid,
-      err,
-      qe: this.epoch,
-      q: ++this.seq,
-    };
   }
 
   /** Drop the subscriptions no grant covers any more, and send the others a
@@ -10242,6 +10245,8 @@ function soundStamps(msg: MeshMessage): boolean {
         msg.tombstones.every((t) => ok(t.v)) &&
         msg.docs.every((d) => Object.values(d.layers ?? {}).every(layers))
       );
+    case 'mail':
+      return msg.body?.k !== 'send' || ok(msg.body.v);
     default:
       return true;
   }

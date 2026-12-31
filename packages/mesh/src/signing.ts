@@ -14,7 +14,7 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { participantServer } from './sync.js';
-import type { OpEnvelope } from './wire.js';
+import type { MailMsg, OpEnvelope } from './wire.js';
 
 /** A key pair as text; the public key is the one to name in a grant. */
 export interface KeyPair {
@@ -115,6 +115,13 @@ function writeBytes(ops: readonly OpEnvelope[]): Uint8Array {
   return sha256(utf8ToBytes(`mesh-write\n${each.join('\n')}`));
 }
 
+const mailBytes = ({ to, from, box, body }: MailMsg): Uint8Array =>
+  sha256(
+    utf8ToBytes(
+      `mesh-mail\n${canonical([to, from, box, { ...body, sig: undefined }])}`
+    )
+  );
+
 const statementBytes = (s: Omit<KeyStatement, 'sig'>): Uint8Array =>
   sha256(
     utf8ToBytes(`mesh-key\n${canonical([s.who, s.key, s.from, s.until])}`)
@@ -173,6 +180,18 @@ export class Signer {
   verifyWrites(ops: readonly OpEnvelope[], keys: readonly string[]): boolean {
     const bytes = writeBytes(ops);
     return keys.some((k) => this.verify(ops[0].sig, bytes, k));
+  }
+
+  /** Sign a message to a mailbox (mailbox.ts). */
+  signMail(msg: MailMsg): void {
+    if (msg.body.k === 'send') msg.body.sig = this.sign(mailBytes(msg));
+  }
+
+  verifyMail(msg: MailMsg, keys: readonly string[]): boolean {
+    const { body } = msg;
+    if (body.k !== 'send') return false;
+    const bytes = mailBytes(msg);
+    return keys.some((k) => this.verify(body.sig, bytes, k));
   }
 
   state(s: Omit<KeyStatement, 'sig'>): KeyStatement {

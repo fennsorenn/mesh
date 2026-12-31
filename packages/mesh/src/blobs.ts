@@ -10,8 +10,8 @@
  * Access is derived at egress (decided by the user, 2026-12-07): when this peer
  * sends a peer a message whose projected content references a blob, that peer
  * may fetch it. For a document on a retained channel the right lasts while the
- * peer can still read that document; for an unretained message (a `control`
- * command, say) it lasts {@link UNRETAINED_ACCESS_MS}.
+ * peer can still read that document; for a message to a mailbox
+ * it lasts {@link UNRETAINED_ACCESS_MS}.
  *
  * A peer fetches from the peers that sent it a reference (most recent first),
  * then from its own server. A peer asked for a blob it does not hold fetches it
@@ -53,7 +53,7 @@ export interface BlobRef {
   size: number;
 }
 
-/** How long a peer may fetch a blob it was sent in an unretained message. */
+/** How long a peer may fetch a blob it was sent in a message to a mailbox. */
 export const UNRETAINED_ACCESS_MS = 10 * 60 * 1000;
 /** Default lifetime of a blob put without a `ttlMs`, and of a fetched copy. */
 export const DEFAULT_BLOB_TTL_MS = 10 * 60 * 1000;
@@ -480,8 +480,6 @@ export interface BlobHost {
   /** May `peer` currently see this document (read any of it, or decide
    *  writes to it)? */
   canRead(peer: string, rtype: string, id: string): boolean;
-  /** Is this channel retained (a document's state, not a one-shot)? */
-  retained(channel: string): boolean;
   now(): number;
   uuid(): string;
 }
@@ -799,15 +797,15 @@ export class BlobService implements MeshBlobs {
     } else if (msg.t === 'op') {
       const refs = this.refsOf(msg, msg.data);
       if (!refs.size) return;
-      const retained = this.host.retained(msg.ch);
       for (const hash of refs.keys())
-        this.allow(
-          peer,
-          hash,
-          retained
-            ? { doc: { rtype: msg.rtype, id: msg.id } }
-            : { expiresAt: this.host.now() + UNRETAINED_ACCESS_MS }
-        );
+        this.allow(peer, hash, { doc: { rtype: msg.rtype, id: msg.id } });
+    } else if (msg.t === 'mail') {
+      const { body } = msg;
+      if (!('data' in body)) return;
+      for (const hash of this.refsOf(msg, body.data).keys())
+        this.allow(peer, hash, {
+          expiresAt: this.host.now() + UNRETAINED_ACCESS_MS,
+        });
     } else if (msg.t === 'sub_ok') {
       for (const d of msg.docs) {
         const refs = this.refsOf(d, [d.doc, d.layers]);
@@ -825,6 +823,7 @@ export class BlobService implements MeshBlobs {
     }
     let value: unknown;
     if (msg.t === 'op') value = msg.data;
+    else if (msg.t === 'mail') value = 'data' in msg.body ? msg.body.data : undefined;
     else if (msg.t === 'sub_ok') value = msg.docs;
     else return;
     const refs = this.refsOf(msg, value);

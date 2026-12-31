@@ -25,7 +25,8 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Declared types (0.4, M2): classes only, all open at creation, unknown types refused with an error; models that extend each other, abstract models | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#models-that-extend-each-other) |
 | Channels as layers (0.4, M3): a base channel per document and a patch per other channel, values that end with their writer, rights by channel, removing keys | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#channels-and-layers) |
 | Grants as documents (0.4, M4): built-in `grant` type, tabs issue by what they hold, `grants.types()`, mount times | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#grants) |
-| Subscriptions by unit (0.4, M5): what a peer without a loader reads it subscribes, held while observed or read; `subscribe({ unit })` | `@fennsorenn/mesh` | implemented (on `feature/mesh-0.4-units`, unreleased) | [modules/mesh.md](modules/mesh.md#units) |
+| Subscriptions by unit (0.4, M5): what a peer without a loader reads it subscribes, held while observed or read; `subscribe({ unit })` | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#units) |
+| Mailboxes (0.4, M6): messages consumed once, `message: true` types, `peer.mailboxes`, requests, queues that survive a restart (`mailStore`); instead of the `control` channel | `@fennsorenn/mesh` | implemented (on `feature/mesh-0.4-mailboxes`, unreleased) | [modules/mesh.md](modules/mesh.md#mailboxes) |
 | Signed writes: key pairs, statements of tabs' keys, the home checks writes that want an ack (0.4, M4); signatures to subscribers and by the home planned for M8 | `@fennsorenn/mesh` | WIP | [modules/mesh.md](modules/mesh.md#signed-writes) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
@@ -60,9 +61,10 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
 - A channel is a layer of a document. The one it was created on is its base;
   on each other channel its type lists it can have a patch, and reads show the
   topmost value, field by field. Built in are `committed` (the only one that is
-  saved, decided by the home and undoable), `runtime`, `preview`, `local` (never
-  sent) and `control` (commands, not a layer); apps declare more with
-  `defineChannel`.
+  saved, decided by the home and undoable), `runtime`, `preview` and `local`
+  (never sent); apps declare more with `defineChannel`.
+- What is consumed once instead of being state (a command, an alert) is a
+  message, sent to a mailbox: a document in the tree, whose home keeps the queue.
 - Transports implement a small SPI (`transport.ts`); `loopback.ts` is the
   reference implementation used throughout the tests.
 - UI bindings (React, Svelte) are thin reactive wrappers over

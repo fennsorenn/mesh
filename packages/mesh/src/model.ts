@@ -31,6 +31,7 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import {
   channelName,
   DEFAULT_CHANNELS,
+  MESSAGE_CHANNELS,
   type ChannelProps,
   type ChannelRef,
 } from './channels.js';
@@ -101,6 +102,9 @@ export interface ModelOptions {
   /** Only a base for other models: no document is created as this type
    *  itself (`ModelDecl.abstract`). Not inherited. */
   abstract?: boolean;
+  /** A type of messages, not of documents (`ModelDecl.message`): sent to a
+   *  mailbox (`peer.mailboxes`), whose place `parents` is about. */
+  message?: boolean;
 }
 
 /** A document's data: the class's fields without its methods. What is
@@ -280,6 +284,18 @@ export function modelOf<T extends object>(
   };
   if (meta.base !== undefined) decl.base = meta.base;
   if (meta.options.abstract) decl.abstract = true;
+  if (meta.options.message) {
+    decl.message = true;
+    decl.channels = [...MESSAGE_CHANNELS];
+    for (const o of ['lazy', 'unit', 'ordered'] as const)
+      if (meta.options[o] !== undefined)
+        throw new Error(`${meta.rtype}: '${o}' means nothing for messages`);
+    for (const c of meta.options.channels ?? [])
+      if (typeof c === 'string' ? c === 'local' : c.props.local)
+        throw new Error(
+          `${meta.rtype}: messages can't go on '${channelName(c)}', which is never sent`
+        );
+  }
   if (cls.validate)
     decl.validate = (doc: unknown, ctx: ValidateContext<F>) =>
       cls.validate!(doc as F, ctx);
@@ -379,6 +395,10 @@ export function compileModels(
         throw new Error(
           `models: '${metaOf(cls)!.rtype}' extends another '${rtype}' than the one listed`
         );
+      if (!!decl.message !== !!modelOf(cls).decl.message)
+        throw new Error(
+          `models: '${metaOf(cls)!.rtype}' extends '${rtype}', and only one of them is a type of messages`
+        );
     }
   return out;
 }
@@ -402,6 +422,7 @@ export function declarationHash(
         rtype,
         d.base ?? null,
         !!d.abstract,
+        !!d.message,
         [...new Set(d.parents ?? [HOME_RTYPE])].sort(),
         [...new Set((d.channels ?? DEFAULT_CHANNELS).map(channelName))],
         d.unit ?? 'field',

@@ -107,12 +107,12 @@ function fill(s: MeshPeer) {
   add('note', 'k');
 }
 
-async function world(types = TYPES) {
+async function world(types = TYPES, cfg: Partial<MeshPeerConfig> = {}) {
   const w = net();
   const s = w.peer('S');
   fill(s);
   s.grants.grant(atHome('S', 'S', types, RUCD, { id: 'tabs' }));
-  const t = w.peer('S#t');
+  const t = w.peer('S#t', cfg);
   const { l, atX: atS, atY: atT } = w.join(s, t);
   await w.flush();
   atS.length = atT.length = 0;
@@ -775,7 +775,7 @@ describe('a source that loads', () => {
     const { atY: atT } = w.join(s, t);
     await w.flush();
     calls.length = 0;
-    return { ...w, s, t, calls, atT, fail };
+    return { ...w, s, t, from, calls, atT, fail };
   }
 
   it('loads the unit that was asked for, no more, and answers for it', async () => {
@@ -796,6 +796,19 @@ describe('a source that loads', () => {
       [{ home: 'S', root: { rtype: 'scene', id: 's1' }, bounded: true }],
       [{ home: 'S', root: { rtype: 'project', id: 'p1' }, bounded: true }],
     ]);
+  });
+
+  it('undoes its own edits in what it has unloaded', async () => {
+    const w = await stored();
+    await col(w.s, 'node').load('n1');
+    col(w.s, 'node').set('n1', 'x', 5);
+    col(w.from, 'node').set('n1', 'x', 5); // (stored)
+    w.s.lazy.unload({ rtype: 'scene', id: 's1' });
+    expect(col(w.s, 'node').replica.has('n1')).toBe(false);
+    expect(w.s.undo()).toBe(true);
+    await w.flush();
+    expect(col(w.s, 'node').get('n1')?.x).toBe(0);
+    expect(w.s.canRedo()).toBe(true);
   });
 
   it('finds what is listed by an id alone', async () => {
@@ -884,5 +897,140 @@ describe('reads beside other subscriptions', () => {
     expect(done).toBe(false);
     await w.idle(w.t, IDLE * 2);
     expect(done).toBe(true);
+  });
+});
+
+describe('undo in a unit let go since', () => {
+  /** What `edit` did on the tab, undone and redone with nothing held. */
+  const cases: Record<string, (t: MeshPeer) => void> = {
+    'an edit': (t) => col(t, 'node').set('n1', 'x', 7),
+    'a move': (t) => col(t, 'node').move('n2', { parent: { rtype: 'scene', id: 's1' } }),
+    'a move to another unit': (t) =>
+      col(t, 'node').move('n1', { parent: { rtype: 'scene', id: 's2' } }),
+    'a removal': (t) => col(t, 'node').remove('n1'),
+    'a removed unit': (t) => col(t, 'scene').remove('s1'),
+    'a create': (t) => col(t, 'node').create({ id: 'n9' }, at('node', 'n1')),
+    'edits in two units': (t) =>
+      t.batch(() => {
+        col(t, 'node').set('n1', 'x', 1);
+        col(t, 'node').set('n3', 'x', 1);
+      }),
+  };
+  const state = (p: MeshPeer) =>
+    p.tree.subtree('S').map((r) => [r.id, p.tree.parentOf(r.id)?.id, col(p, r.rtype === 'home' ? 'note' : r.rtype).get(r.id)?.x].join());
+
+  it.each(Object.keys(cases))('%s: the unit comes back first', async (what) => {
+    const w = await world();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => err.mockRestore());
+    col(w.t, 'node').get('n1');
+    col(w.t, 'node').get('n3');
+    await w.flush();
+    const before = state(w.s);
+    cases[what](w.t);
+    await w.flush();
+    const after = state(w.s);
+    expect(after).not.toEqual(before);
+    await w.idle(w.t, IDLE * 2);
+    expect(held(w.t)).toBe('');
+
+    expect(w.t.undo()).toBe(true);
+    expect(w.t.undoStatus()).toEqual({ canUndo: false, canRedo: true });
+    await w.flush();
+    expect(state(w.s)).toEqual(before);
+    await w.idle(w.t, IDLE * 2);
+    expect(held(w.t)).toBe('');
+    expect(w.t.redo()).toBe(true);
+    await w.flush();
+    expect(state(w.s)).toEqual(after);
+    expect(w.t.undoStatus()).toEqual({ canUndo: true, canRedo: false });
+    expect(err).not.toHaveBeenCalled();
+  });
+
+  /** Two edits of n1's x (0 → 1 → 2), its unit let go. */
+  async function edited(cfg?: Partial<MeshPeerConfig>) {
+    const w = await world(TYPES, cfg);
+    const n = col(w.t, 'node');
+    n.get('n1');
+    await w.flush();
+    n.set('n1', 'x', 1);
+    n.set('n1', 'x', 2);
+    await w.flush();
+    await w.idle(w.t, IDLE * 2);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => err.mockRestore());
+    return { ...w, err, x: () => col(w.s, 'node').get('n1')?.x };
+  }
+
+  it('steps go in the order they were asked for', async () => {
+    const w = await edited();
+    expect([w.t.undo(), w.t.undo(), w.t.redo()]).toEqual([true, true, true]);
+    expect(w.t.undoStatus()).toEqual({ canUndo: true, canRedo: true });
+    await w.flush();
+    expect(w.x()).toBe(1);
+    expect(w.t.undo()).toBe(true);
+    await w.flush();
+    expect(w.x()).toBe(0);
+  });
+
+  it('one that could go at once waits for the one before it', async () => {
+    const w = await world();
+    const n = col(w.t, 'node');
+    onTestFinished(n.observe('n3', () => {}));
+    n.get('n1');
+    await w.flush();
+    n.set('n3', 'x', 1);
+    n.set('n1', 'x', 1);
+    await w.flush();
+    await w.idle(w.t, IDLE * 2);
+    expect(held(w.t)).toBe('n3 s2');
+    expect([w.t.undo(), w.t.undo()]).toEqual([true, true]);
+    expect(n.get('n3')?.x).toBe(1);
+    await w.flush();
+    expect([n.get('n1')?.x, n.get('n3')?.x]).toEqual([0, 0]);
+  });
+
+  it('what somebody else changed stays, and that is logged', async () => {
+    const w = await edited();
+    col(w.s, 'node').set('n1', 'x', 9);
+    expect([w.t.undo(), w.t.redo()]).toEqual([true, true]);
+    await w.flush();
+    expect(w.x()).toBe(9);
+    expect(w.err.mock.calls).toEqual([['[mesh] undo refused: changed since']]);
+    // Neither to redo nor to undo; the edit before it is still listed.
+    expect(w.t.undoStatus()).toEqual({ canUndo: true, canRedo: false });
+  });
+
+  it('one that nobody can bring in is given up', async () => {
+    const w = await edited({ subscribeTimeoutMs: 30 });
+    w.l.disconnect();
+    await w.flush();
+    expect(w.t.undo()).toBe(true);
+    await vi.waitFor(() => expect(w.err).toHaveBeenCalled());
+    expect(w.err.mock.calls).toEqual([
+      ['[mesh] undo refused: its documents could not be fetched'],
+    ]);
+    expect(w.t.undoStatus()).toEqual({ canUndo: true, canRedo: false });
+    w.l.connect();
+    await w.flush();
+    expect(w.x()).toBe(2);
+  });
+
+  it('clearing the history ends what waits', async () => {
+    const w = await edited();
+    w.t.undo();
+    w.t.clearUndoHistory();
+    await w.flush();
+    expect(w.x()).toBe(2);
+    expect(w.err).not.toHaveBeenCalled();
+  });
+
+  it('a new edit ends what could be redone', async () => {
+    const w = await edited();
+    w.t.undo();
+    col(w.t, 'note').create({ id: 'k9' }, { parent: home('S') });
+    await w.flush();
+    expect(w.x()).toBe(1);
+    expect(w.t.canRedo()).toBe(false);
   });
 });
