@@ -23,13 +23,18 @@ const MODELS: Record<string, ModelDecl<any>> = {
   status: { channels: ['runtime'], parents: ['node'] },
 };
 const TYPES = Object.keys(MODELS);
+/** The same types with layers, and documents on any base channel. */
+const ALL = ['committed', 'runtime', 'preview'];
+const LAYERED: typeof MODELS = Object.fromEntries(
+  Object.entries(MODELS).map(([t, m]) => [t, { ...m, channels: ALL }])
+);
 
 export type PeerName = 'A' | 'A#a' | 'B' | 'B#t' | 'B#u';
 /** The links, by their ends' last letters. */
 export type LinkName = 'ab' | 'aa' | 'bt' | 'bu';
 export type Edit = {
   p: PeerName;
-  m: 'create' | 'move' | 'remove' | 'set';
+  m: 'create' | 'move' | 'remove' | 'set' | 'save' | 'cancelPreview';
   t: string;
   a: unknown[];
 };
@@ -78,9 +83,16 @@ export interface WorldOptions {
   /** B and its tabs get no parts: they place documents among siblings they
    *  don't all see. */
   hidden?: boolean;
+  /** Documents have layers, and are created on any channel. */
+  layers?: boolean;
 }
 
-export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) {
+export async function twoServers({
+  ackMs,
+  outside,
+  hidden,
+  layers,
+}: WorldOptions = {}) {
   let ms = 1_000_000;
   const links: Record<LinkName, LoopbackPair> = {
     ab: createLoopbackPair('A', 'B'),
@@ -91,7 +103,7 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
   const mk = (peerId: string, ...transports: LoopbackPair['a'][]) => {
     const p = createMeshPeer({
       identity: { peerId },
-      models: declare(MODELS),
+      models: declare(layers ? LAYERED : MODELS),
       transports,
       ackTimeoutMs: ackMs ?? 60_000,
       now: () => ms,
@@ -142,6 +154,7 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
     const h: WriteHandle = (p.collection(e.t) as any)[e.m](
       ...structuredClone(e.a)
     );
+    if (!h) return; // cancelPreview
     const w: (typeof writes)[number] = { edit: e };
     writes.push(w);
     void h.ack.then(
@@ -171,6 +184,11 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
         if (d.id !== root && !p.tree.isDescendant(d.id, root)) continue;
         const at = colOf<Doc>(p, t).replica.placeOf(d.id);
         docs[d.id] = { t, d, under: at?.parent?.id, order: at?.order };
+        if (layers)
+          Object.assign(docs[d.id] as object, {
+            base: colOf<Doc>(p, t).baseOf(d.id),
+            saved: colOf<Doc>(p, t).saved(d.id),
+          });
       }
     const order = Object.fromEntries(
       Object.keys(docs).map((id) => [
@@ -290,9 +308,23 @@ export async function playRandom(
     const p = w.peers[name];
     const k = r(batched ? 17 : 20);
     const x = pick(p);
+    if (opts.layers && x && r(3) === 0) {
+      const channel = ALL[1 + r(2)];
+      const j = r(8);
+      if (j < 1) return edit(name, 'save', x.id);
+      if (j < 2) return edit(name, 'cancelPreview', x.id);
+      return edit(name, 'set', x.id, ['v', 'w', 'o.x'][r(3)], r(100), {
+        channel,
+      });
+    }
     if (k < 6 || !x) {
       const t = k === 0 ? 's' : k < 3 ? 'p' : 'n';
-      return make(name, `${t}${n++}`, place(p));
+      const at = place(p);
+      return make(
+        name,
+        `${t}${n++}`,
+        opts.layers && r(3) === 0 ? { ...at, channel: ALL[1 + r(2)] } : at
+      );
     }
     if (k < 11) return edit(name, 'move', x.id, place(p));
     if (k < 13) return edit(name, 'remove', x.id);

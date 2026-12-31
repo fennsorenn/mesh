@@ -362,7 +362,12 @@ export class Collection<T extends object> {
     const channels = cfg.channels ?? DEFAULT_CHANNELS;
     this.allowedChannels = channels.map(channelName);
     this.order = new LayerOrder(rtype, channels, peer.channels);
-    this.replica = new Replica<T>(rtype, this.order, () => peer.now());
+    this.replica = new Replica<T>(
+      rtype,
+      this.order,
+      () => peer.now(),
+      peer.id
+    );
     this.asInstances = !!cfg.instances && !!cfg.ctor;
   }
 

@@ -2,7 +2,8 @@
  * Seeded random edits on two servers and their tabs (twoServers.ts), all in
  * the tree the one shares with the other. A failure prints its script. Env:
  * TWO_FUZZ_FROM, TWO_FUZZ_SEEDS, TWO_FUZZ_STEPS; TWO_FUZZ_DROPS (link names,
- * comma-separated: these are cut and restored).
+ * comma-separated: these are cut and restored); TWO_FUZZ_LAYERS=1 (documents
+ * have layers, and any base channel).
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { playRandom, type LinkName } from './twoServers.js';
@@ -15,6 +16,7 @@ const STEPS = env('STEPS', 15);
 const DROPS = (process.env.TWO_FUZZ_DROPS ?? '')
   .split(',')
   .filter(Boolean) as LinkName[];
+const LAYERS = !!process.env.TWO_FUZZ_LAYERS;
 
 beforeAll(() => void vi.spyOn(console, 'error').mockImplementation(() => {}));
 afterAll(() => void vi.restoreAllMocks());
@@ -27,6 +29,7 @@ describe('random edits of two servers agree', () => {
         ackMs: DROPS.length ? 100 : undefined,
         outside: seed % 3 === 0,
         hidden: seed % 4 === 1,
+        layers: LAYERS,
       });
       if (difference)
         expect.fail(

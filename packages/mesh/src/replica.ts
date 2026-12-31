@@ -19,7 +19,8 @@
  * every other channel a document can have a layer: values by path, each with
  * its own stamp, LWW among themselves and shown over what lies below. A
  * removed layer value leaves its stamp, so an older write doesn't bring it
- * back. A layer goes with its document.
+ * back. A layer goes with its document: of one that is created again, only
+ * what was written after the removal counts, wherever that arrives when.
  */
 import { compareHLC, type HLC } from './sync.js';
 import {
@@ -113,8 +114,11 @@ interface ParkedPatch {
   v: HLC;
   gone?: true;
   place?: Place;
-  /** The channel of a patch. */
+  /** The channel of a patch, or of a layer's value. */
   ch?: string;
+  /** A value of a layer, and who it came from (LayerValue). */
+  layer?: true;
+  via?: string;
 }
 
 /** One path of a layer: a value, or none (it was cleared), and its stamp,
@@ -158,6 +162,8 @@ export interface DocState<T> {
   paths: Map<string, HLC>;
   place: Place | undefined;
   tomb: { v: HLC; at: number } | undefined;
+  /** The last removal before it was created (Replica.removedBefore). */
+  removal?: HLC;
   /** The channel the document is based on, if known. */
   base?: string;
   creator?: Creator;
@@ -232,7 +238,10 @@ export class Replica<T extends object> {
       get: (n) =>
         (BUILTIN_CHANNELS as Record<string, ChannelProps>)[n],
     }),
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = Date.now,
+    /** Whose replica this is: its own values are its own whoever sends them
+     *  back. */
+    private readonly self?: string
   ) {}
 
   private readonly docs = new Map<string, T>();
@@ -241,6 +250,9 @@ export class Replica<T extends object> {
   /** id → where the document sits, under its own stamp (see `Place`). */
   private readonly places = new Map<string, Place>();
   private readonly tombs = new Map<string, { v: HLC; at: number }>();
+  /** id → the last removal of a document that was created again: no value of a
+   *  layer from before counts. */
+  private readonly removals = new Map<string, HLC>();
   /** id → the channel the document is based on. */
   private readonly bases = new Map<string, string>();
   /** id → its creator, for a document that isn't persisted. */
@@ -427,6 +439,7 @@ export class Replica<T extends object> {
     meta: ApplyMeta,
     place: Place | undefined
   ): AppliedChange<T> {
+    this.wasRemoved(id, this.tombs.get(id)?.v);
     this.tombs.delete(id);
     const same = this.bases.get(id) === meta.channel;
     const had = same ? this.creators.get(id) : undefined;
@@ -621,13 +634,19 @@ export class Replica<T extends object> {
     // before them, they apply.
     const doc = this.docs.get(id);
     const place = this.places.get(id);
+    const base = this.bases.get(id);
     const later = [
       ...(this.parked.get(id) ?? []),
       ...[...(this.pathStamps.get(id) ?? [])].map(
         ([path, pv]): ParkedPatch =>
           hasPath(doc, path)
-            ? { path, value: getPath(doc, path), v: pv }
-            : { path, value: undefined, gone: true, v: pv }
+            ? { path, value: getPath(doc, path), v: pv, ch: base }
+            : { path, value: undefined, gone: true, v: pv, ch: base }
+      ),
+      ...[...this.layersOf(id)].flatMap(([ch, l]) =>
+        [...l].map(
+          ([path, e]): ParkedPatch => ({ path, ch, layer: true, value: e.value, ...e })
+        )
       ),
       ...(place?.v ? [{ path: '', value: undefined, v: place.v, place }] : []),
     ].filter((p) => compareHLC(p.v, v) > 0);
@@ -640,6 +659,7 @@ export class Replica<T extends object> {
     this.creators.delete(id);
     this.layers.delete(id);
     this.parked.delete(id);
+    this.removals.delete(id);
     for (const p of later) this.park(id, p);
     this.tombs.set(id, { v, at: Date.now() });
     return { op: 'remove', id, v, ...this.about(meta) };
@@ -692,6 +712,7 @@ export class Replica<T extends object> {
     this.creators.delete(id);
     this.layers.delete(id);
     this.parked.delete(id);
+    this.removals.delete(id);
     this.tombs.delete(id);
     if (!had) return null;
     return { op: 'remove', id, ...this.about(meta), dropped: true };
@@ -723,7 +744,9 @@ export class Replica<T extends object> {
   // --- layers ------------------------------------------------------------------
 
   /** Write (or clear) values of `id` on `channel`, which it is not based on.
-   *  Null when nothing won, or the document isn't here: a layer needs one. */
+   *  Null when nothing won, or the document isn't here: a layer needs one.
+   *  Of a removed one they wait: it may have been created again, or its
+   *  removal be refused. */
   layer(
     id: string,
     channel: string,
@@ -731,7 +754,23 @@ export class Replica<T extends object> {
     v: HLC,
     meta: ApplyMeta
   ): AppliedChange<T> | null {
-    if (!this.docs.has(id) || !this.order.has(channel)) return null;
+    if (!this.order.has(channel)) return null;
+    if (!this.docs.has(id)) {
+      const tomb = this.tombs.get(id);
+      if (tomb)
+        for (const { path, value, gone, v: own = v } of writes)
+          if (compareHLC(own, tomb.v) > 0)
+            this.park(id, {
+              path,
+              value,
+              gone,
+              v: own,
+              ch: channel,
+              layer: true,
+              via: meta.via,
+            });
+      return null;
+    }
     if (this.bases.get(id) === channel) {
       // Based on it here: its creator, or whoever saves it, is ahead of us.
       return this.fields(id, writes, v, meta);
@@ -768,9 +807,11 @@ export class Replica<T extends object> {
     const props = this.order.props(channel)!;
     let all = this.layers.get(id);
     let l = all?.get(channel);
+    const removed = this.removals.get(id);
     const out: string[] = [];
     for (const { path, value, gone, v = stamp } of writes) {
       if (path === 'id' || path.startsWith('id.')) continue;
+      if (removed && compareHLC(v, removed) <= 0) continue;
       const base = props.clearedByBase && this.effectiveStamp(id, path);
       if (base && compareHLC(v, base) <= 0) continue;
       if (
@@ -787,7 +828,7 @@ export class Replica<T extends object> {
       const e: LayerValue = { v, at: this.now() };
       if (gone) e.gone = true;
       else e.value = value;
-      if (via !== undefined) e.via = via;
+      if (via !== undefined && v.n !== this.self) e.via = via;
       l.set(path, e);
       out.push(path);
     }
@@ -808,6 +849,35 @@ export class Replica<T extends object> {
   /** Every document with layers. */
   layered(): string[] {
     return [...this.layers.keys()];
+  }
+
+  /** Forget the layer values that wait for a removed document and that `pick`
+   *  picks. */
+  dropWaiting(
+    pick: (id: string, channel: string, via: string | undefined, w: LayerWrite) => boolean
+  ): void {
+    for (const [id, list] of [...this.parked]) {
+      const left = list.filter((p) => !p.layer || !pick(id, p.ch!, p.via, p));
+      if (left.length) this.parked.set(id, left);
+      else this.parked.delete(id);
+    }
+  }
+
+  /** `id` was removed at `v`, before it was created as it is now. Layer
+   *  values from before go; returns a change per channel (see dropLayers). */
+  removedBefore(
+    id: string,
+    v: HLC,
+    meta: Omit<ApplyMeta, 'channel'>
+  ): AppliedChange<T>[] {
+    if (!this.docs.has(id)) return [];
+    this.wasRemoved(id, v);
+    return this.dropLayers(id, (_ch, e) => compareHLC(e.v, v) <= 0, meta);
+  }
+
+  private wasRemoved(id: string, v: HLC | undefined): void {
+    const last = this.removals.get(id);
+    if (v && (!last || compareHLC(v, last) > 0)) this.removals.set(id, v);
   }
 
   /** Take out the layer values of `id` that `pick` picks, without a trace.
@@ -909,6 +979,7 @@ export class Replica<T extends object> {
       paths: new Map(this.pathStamps.get(id) ?? []),
       place: this.places.get(id),
       tomb: tomb ? { ...tomb } : undefined,
+      removal: this.removals.get(id),
       base: this.bases.get(id),
       creator: this.creators.get(id),
       layers: copyLayers(this.layers.get(id)),
@@ -929,8 +1000,14 @@ export class Replica<T extends object> {
   }
 
   /** Wholesale rollback to a captured state. Bypasses LWW (the caller gated
-   *  on `newestStamp`); emits a restored change for observers. */
-  restoreState(id: string, s: DocState<T>, meta: ApplyMeta): AppliedChange<T> {
+   *  on `newestStamp`); emits a restored change for observers. `exact`: it
+   *  was written just now, so the layers it cleared are put back. */
+  restoreState(
+    id: string,
+    s: DocState<T>,
+    meta: ApplyMeta,
+    exact = false
+  ): AppliedChange<T> {
     this.composed.delete(id);
     const had = this.docs.has(id);
     if (s.doc === undefined) {
@@ -949,6 +1026,8 @@ export class Replica<T extends object> {
       if (s.layers && !this.layers.has(id) && !had)
         this.layers.set(id, copyLayers(s.layers)!);
       const base = s.base ?? this.bases.get(id) ?? meta.channel;
+      if (!had && !s.removal) this.removals.delete(id);
+      this.wasRemoved(id, s.removal);
       this.bases.set(id, base);
       if (s.creator && !this.order.persisted(base))
         this.creators.set(id, s.creator);
@@ -965,6 +1044,11 @@ export class Replica<T extends object> {
         this.layers.get(id)!.delete(base);
         for (const [p, e] of own) this.applyLeaf(id, p, e.value, e.v, e.gone);
       }
+      if (!had) this.replayLayers(id);
+      else if (exact)
+        for (const [ch, l] of s.layers ?? [])
+          for (const [path, e] of l)
+            if (ch !== base) this.replayLayer(id, { path, ch, value: e.value, ...e });
     }
     if (s.doc !== undefined && s.place) this.places.set(id, s.place);
     else this.places.delete(id);
@@ -1016,7 +1100,12 @@ export class Replica<T extends object> {
   pruneTombstones(olderThanMs: number): void {
     const cutoff = Date.now() - olderThanMs;
     for (const [id, t] of [...this.tombs])
-      if (t.at < cutoff) this.tombs.delete(id);
+      if (t.at < cutoff) {
+        this.tombs.delete(id);
+        this.parked.delete(id);
+      }
+    for (const [id, v] of [...this.removals])
+      if (v.t < cutoff) this.removals.delete(id);
     for (const [id, stamps] of [...this.pathStamps]) {
       const doc = this.docs.get(id);
       for (const [p, v] of [...stamps])
@@ -1082,6 +1171,23 @@ export class Replica<T extends object> {
     if (list.length > MAX_PARKED_PER_ID) list.shift();
   }
 
+  /** The removal of `id` that layer values waited out was refused. */
+  private replayLayers(id: string): void {
+    const list = this.parked.get(id);
+    if (!list?.some((p) => p.layer)) return;
+    this.parked.delete(id);
+    for (const p of list)
+      if (p.layer) this.replayLayer(id, p);
+      else this.park(id, p);
+  }
+
+  private replayLayer(id: string, p: ParkedPatch): void {
+    const { path, value, gone, v } = p;
+    if (p.ch === this.bases.get(id)) this.applyLeaf(id, path, value, v, gone);
+    else this.writeLayer(id, p.ch!, [{ path, value, gone }], v, p.via);
+  }
+
+  /** Apply what waited for `id`. */
   private replayParked(id: string): void {
     const list = this.parked.get(id);
     if (!list) return;
@@ -1089,9 +1195,15 @@ export class Replica<T extends object> {
     const base = this.bases.get(id);
     for (const p of list) {
       if (!this.docs.has(id)) break;
+      if (p.layer) {
+        this.replayLayer(id, p);
+        continue;
+      }
       if (p.ch !== undefined && p.ch !== base) {
-        // It may still be saved (see offBase).
-        if (this.order.persisted(p.ch)) this.park(id, p);
+        // It may still be saved (see offBase); on a channel above, it is a
+        // layer's.
+        if (this.order.above(base!, p.ch)) this.park(id, p);
+        else this.replayLayer(id, p);
         continue;
       }
       if (p.place) this.applyPlace(id, p.place, p.v);
