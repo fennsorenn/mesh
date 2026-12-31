@@ -42,11 +42,17 @@ interface Sent {
   lossy: boolean;
 }
 
+/** What gets lost: values that may, or answers. */
+interface Lose {
+  on: boolean;
+  acks?: boolean;
+}
+
 function spied(
   t: MeshTransport,
   from: string,
   sent: Sent[],
-  lose: { on: boolean }
+  lose: Lose
 ): MeshTransport {
   return {
     start: (h) =>
@@ -57,7 +63,7 @@ function spied(
             ...link,
             send: (msg) => {
               sent.push({ from, to, msg, lossy: false });
-              link.send(msg);
+              if (!lose.acks || msg.t !== 'ack') link.send(msg);
             },
             sendLossy: (msg) => {
               sent.push({ from, to, msg, lossy: true });
@@ -86,7 +92,7 @@ async function world(
   const types = opts.types ?? NODE;
   const names = Object.keys(types);
   const sent: Sent[] = [];
-  const lose = { on: false };
+  const lose: Lose = { on: false };
   const links: Record<string, LoopbackPair> = {};
   const make = (id: string): Side => {
     const peer = createMeshPeer({
@@ -715,18 +721,68 @@ describe('layers: when the document comes and goes', () => {
       expect(nodes.get('n')).toEqual({ id: 'n', x: 2, y: 4 });
   });
 
-  it('what is written while a removal waits is there when it is refused', async () => {
-    const w = await world({ tabs: { read: true, update: true, create: true } });
-    w.s.nodes.create({ id: 'n', x: 1 });
+  it.each(['before', 'after'])(
+    'values stamped %s a removal they cross outlive its refusal',
+    async (when) => {
+      const rights = { read: true, update: true, create: true };
+      const w = await world({ tabs: RUCD, onH: rights, now: () => 1e12 });
+      w.h.nodes.create({ id: 'n', x: 1 });
+      await w.flush();
+      // The clocks of the two are apart, so the values' stamps lie on either
+      // side of the removal's; the messages cross.
+      const ahead = when === 'after' ? w.h : w.a;
+      for (let i = 0; i < 50; i++) ahead.peer.clock.tick();
+      const removal = w.a.nodes.remove('n').ack;
+      w.h.nodes.set('n', 'x', 2, { channel: 'runtime' });
+      w.h.nodes.set('n', 'y', 3, { channel: 'preview' });
+      await w.flush();
+      expect(await removal).toMatchObject({ status: 'rejected' });
+      await w.flush();
+      for (const { nodes } of w.all)
+        expect(nodes.get('n')).toEqual({ id: 'n', x: 2, y: 3 });
+    }
+  );
+
+  it('nor does one whose refusal is lost take them', async () => {
+    const onH = { read: true, update: true, create: true };
+    const w = await world({ onH, tabs: RUCD, now: () => 1e12 });
+    w.h.nodes.create({ id: 'n', x: 1 });
     await w.flush();
-    w.b.nodes.set('n', 'x', 2, { channel: 'runtime' });
+    w.lose.acks = true;
     const removal = w.a.nodes.remove('n').ack;
-    w.s.nodes.set('n', 'y', 3, { channel: 'runtime' });
+    for (let i = 0; i < 50; i++) w.h.peer.clock.tick();
+    w.h.nodes.set('n', 'x', 2, { channel: 'runtime' });
     await w.flush();
-    expect(await removal).toMatchObject({ status: 'rejected' });
+    expect(await removal).toMatchObject({ status: 'reverted' });
     await w.flush();
-    for (const { nodes } of [w.s, w.a, w.b])
-      expect(nodes.get('n')).toEqual({ id: 'n', x: 2, y: 3 });
+    expect(read(w.all, 'n')).toEqual([2, 2, 2, 2]);
+  });
+
+  it('a commit the home refuses puts back the previews it cleared on its way', async () => {
+    const w = await world({
+      types: {
+        node: {
+          parents,
+          channels: ALL,
+          validate: (d, ctx) => {
+            if (ctx.decides && (d as Doc).x === 13) throw new Error('unlucky');
+            return d as Doc;
+          },
+        },
+      },
+    });
+    w.h.nodes.create({ id: 'n', x: 1 });
+    await w.flush();
+    w.b.nodes.set('n', 'x', 2, { channel: 'preview' });
+    await w.flush();
+    const commit = w.a.nodes.set('n', 'x', 13);
+    expect(await settle(w, commit)).toMatchObject({ status: 'rejected' });
+    await w.flush();
+    expect(read(w.all, 'n')).toEqual([2, 2, 2, 2]);
+    // It is still b's to end.
+    w.b.nodes.cancelPreview('n');
+    await w.flush();
+    expect(read(w.all, 'n')).toEqual([1, 1, 1, 1]);
   });
 });
 
