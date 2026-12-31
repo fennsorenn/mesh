@@ -879,6 +879,12 @@ it for free, collaboration-safe by construction.
   left, when somebody else moved a document it moved, or, for a create, when
   others put persisted documents below it (undoing would take them along).
   `naive` always applies.
+- **What isn't here any more** (its [unit](#units) was let go, or unloaded) is
+  brought in first (`runSteps`): `undo()` returns true, and steps asked for
+  meanwhile wait their turn. If that fails, takes longer than
+  `subscribeTimeoutMs`, or the policy then says no, the step is logged as
+  refused and is gone. A new write meanwhile ends what could be redone.
+  **Decided** (supervising session, 0.4 M6).
 - **A refused undo** (or redo) restores nothing, so `undo()` returns false, logs
   the reason with `console.error`, and there is nothing to redo. That covers what
   this peer can tell itself, such as undoing a removal without the right to
@@ -1221,10 +1227,9 @@ other way round. Each of these was found by `unitsFuzz.test.ts`:
 - A unit that went while the link was down is answered by "nothing for you"
   (`sub_wait`): from its home that means it is gone (`unitGone`).
 
-**Known gap: undo.** Undoing a write in a unit that has been let go since does
-nothing (`undo()` returns false), as its documents aren't here to compare with,
-and uses the step up: it doesn't work later either. If the unit is read again
-before the undo, it works.
+**Ids are not confidential** (**Decided**, supervising session): a subscriber
+learns the ids of what sits above a unit, within its grants, also of types it
+may not read. Apps must not put secrets in ids; contents stay protected.
 
 **Cost to know about.** A rooted subscription by type at a source that loads
 still loads the whole subtree, also when it only lists (`['scene']` below a

@@ -1873,55 +1873,120 @@ export class MeshPeer implements PeerCore {
   /** Re-emit the inverse of this peer's last committed action as a fresh
    *  committed write. Returns false when there's nothing to undo, the target
    *  collection is gone, or (guarded policy) a collaborator has since changed
-   *  the doc — in which case the action is consumed without applying. */
+   *  the doc — in which case the action is consumed without applying. True also
+   *  when what it changed isn't here any more: then it is brought in first, and
+   *  what fails after that is logged. */
   undo(): boolean {
-    const group = this.undoStack.pop();
-    if (!group) return false;
-    // All-or-nothing: a partially applied action would leave the graph in a
-    // state the user never authored (half a deleted subtree restored).
-    const resolved = group.entries.map(resolveEntry(this.collections));
-    // Policy is checked on the action's NET effect, not every write: an action that
-    // touched one doc twice leaves only its final value on that doc, and the
-    // intermediate state it passed through was never the committed state.
-    const ok =
-      this.groupPolicyAllows(resolved, 'last') &&
-      this.replay('undo', group, () => {
-        // Reverse order: children were removed before their parent, so the
-        // parent must come back first.
-        for (let i = resolved.length - 1; i >= 0; i--) {
-          const r = resolved[i];
-          if (r.step) r.step.undo();
-          else this.applyInverse(r.col!, r.e!);
-        }
-      });
-    if (ok) this.redoStack.push(group);
-    this.notifyUndoObservers();
-    return ok;
+    return this.step('undo');
   }
 
   /** Re-apply the last undone action (forward direction). Same policy gate as
    *  `undo`, checked against the value the undo restored. */
   redo(): boolean {
-    const group = this.redoStack.pop();
+    return this.step('redo');
+  }
+
+  private step(mode: 'undo' | 'redo'): boolean {
+    const [stack, other] =
+      mode === 'undo'
+        ? [this.undoStack, this.redoStack]
+        : [this.redoStack, this.undoStack];
+    const group = stack.pop();
     if (!group) return false;
-    const resolved = group.entries.map(resolveEntry(this.collections));
-    // Mirror of undo: the pre-action value of each doc is the FIRST entry's
-    // `before`, whatever the action did to it afterwards.
+    if (this.steps.length || this.awayFor(mode, group).length) {
+      // (Steps go in the order they were asked for.)
+      other.push(group);
+      this.steps.push({ mode, group });
+      if (this.steps.length === 1) void this.runSteps();
+      this.notifyUndoObservers();
+      return true;
+    }
     const ok =
-      this.groupPolicyAllows(resolved, 'first') &&
-      this.replay('redo', group, () => {
-        for (const r of resolved)
-          if (r.step) r.step.redo();
-          else this.applyForward(r.col!, r.e!);
-      });
-    if (ok) this.undoStack.push(group);
+      this.stepAllowed(mode, group) && this.replay(mode, group) === undefined;
+    if (ok) other.push(group);
     this.notifyUndoObservers();
     return ok;
+  }
+
+  /** Undos and redos that wait for documents to come in. */
+  private readonly steps: { mode: 'undo' | 'redo'; group: UndoGroup }[] = [];
+
+  private async runSteps(): Promise<void> {
+    for (let next = this.steps[0]; next; next = this.steps[0]) {
+      const { mode, group } = next;
+      let why = await this.bringIn(this.awayFor(mode, group));
+      // (The history was cleared meanwhile.)
+      if (this.closed || this.steps[0] !== next) return;
+      if (why === undefined && !this.stepAllowed(mode, group))
+        why = 'changed since';
+      if (why === undefined) why = this.replay(mode, group, true);
+      this.steps.shift();
+      if (why === undefined) continue;
+      // Nor is there anything to take back of it.
+      for (let i = this.steps.length - 1; i >= 0; i--)
+        if (this.steps[i].group === group) this.steps.splice(i, 1);
+      this.dropStep(group);
+      console.error(`[mesh] ${mode} refused: ${why}`);
+    }
+  }
+
+  /** What undoing (redoing) `group` needs here and isn't: documents of units
+   *  let go since, or unloaded. */
+  private awayFor(mode: 'undo' | 'redo', group: UndoGroup): NodeRef[] {
+    const out = new Map<string, NodeRef>();
+    const need = (ref: NodeRef | null | undefined): void => {
+      if (!ref || this.index.has(ref.id)) return;
+      const { rtype, id } = ref;
+      if (this.lazyUnknown(rtype, id) || this.toSubscribe([rtype], id, false).length)
+        out.set(id, { rtype, id });
+    };
+    for (const e of group.entries) {
+      if ('undo' in e) continue;
+      const undo = mode === 'undo';
+      const absent = undo ? e.op === 'removed' : e.op === 'created' && !e.unsaved;
+      // One that is put back needs what it goes below.
+      need(absent ? (undo ? e.from : e.to)?.place.parent : e);
+    }
+    return [...out.values()];
+  }
+
+  /** Bring `refs` in. Why not, if that fails. */
+  private async bringIn(refs: NodeRef[]): Promise<string | undefined> {
+    if (!refs.length) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.all(refs.map((r) => this.lazyFind([r.rtype], r.id))).then(
+          () => undefined
+        ),
+        new Promise<string>((resolve) => {
+          timer = setTimeout(
+            () => resolve('its documents could not be fetched'),
+            this.cfg.subscribeTimeoutMs ?? 10_000
+          );
+        }),
+      ]);
+    } catch (e) {
+      return errMsg(e);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The policy is checked on the action's net effect, not on every write: one
+   *  that touched a document twice leaves only its final value there. (Mirrored
+   *  for redo: the value before it is the first entry's.) */
+  private stepAllowed(mode: 'undo' | 'redo', group: UndoGroup): boolean {
+    return this.groupPolicyAllows(
+      group.entries.map(resolveEntry(this.collections)),
+      mode === 'undo' ? 'last' : 'first'
+    );
   }
 
   /** Drop the whole undo/redo history (e.g. on project/scene switch). */
   clearUndoHistory(): void {
     if (!this.undoStack.length && !this.redoStack.length) return;
+    this.steps.length = 0;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.notifyUndoObservers();
@@ -1956,13 +2021,18 @@ export class MeshPeer implements PeerCore {
     this.notifyUndoObservers();
   }
 
-  /** Issue the writes that undo or redo `group`. False if they were refused
-   *  here; a refusal by their home comes later (replayRefused). */
+  /** Issue the writes that undo or redo `group`, all or none: a partly applied
+   *  action would leave a state nobody made (half a subtree restored). Why not,
+   *  if they were refused here; a refusal by their home comes later
+   *  (replayRefused). */
   private replay(
     mode: 'undo' | 'redo',
     group: UndoGroup,
-    fn: () => void
-  ): boolean {
+    quiet = false
+  ): string | undefined {
+    const resolved = group.entries.map(resolveEntry(this.collections));
+    // Children were removed before their parent, which has to be back first.
+    if (mode === 'undo') resolved.reverse();
     this.replayMode = mode;
     this.replaying = group;
     let set: OpenSet | null = null;
@@ -1970,20 +2040,30 @@ export class MeshPeer implements PeerCore {
       // An action travels back as it went out: one set.
       this.runLocalSet(() => {
         set = this.currentSet;
-        fn();
+        for (const r of resolved)
+          if (r.step) r.step[mode]();
+          else if (mode === 'undo') this.applyInverse(r.col!, r.e!);
+          else this.applyForward(r.col!, r.e!);
       });
     } finally {
       this.replayMode = 'none';
       this.replaying = undefined;
     }
     const why = (set as OpenSet | null)?.failed;
-    if (why !== undefined) console.error(`[mesh] ${mode} refused: ${why}`);
-    return why === undefined;
+    if (why !== undefined && !quiet)
+      console.error(`[mesh] ${mode} refused: ${why}`);
+    return why;
   }
 
   /** The home refused to undo (or redo) `group`: there is nothing to redo
    *  (or undo) then. */
   private replayRefused(group: UndoGroup, reason: string | undefined): void {
+    const what = this.dropStep(group);
+    if (what) console.error(`[mesh] ${what} refused: ${reason ?? 'rejected'}`);
+  }
+
+  /** Take `group` off the history. What had put it there? */
+  private dropStep(group: UndoGroup): 'undo' | 'redo' | undefined {
     for (const [stack, what] of [
       [this.redoStack, 'undo'],
       [this.undoStack, 'redo'],
@@ -1991,9 +2071,10 @@ export class MeshPeer implements PeerCore {
       const i = stack.indexOf(group);
       if (i < 0) continue;
       stack.splice(i, 1);
-      console.error(`[mesh] ${what} refused: ${reason ?? 'rejected'}`);
       this.notifyUndoObservers();
+      return what;
     }
+    return undefined;
   }
 
   /** created → remove; removed/modified → restore the prior committed doc. */
