@@ -10,7 +10,7 @@ and persist from `onCommitted`.
 
 | Package | What |
 |---|---|
-| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels as layers of a document, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
+| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels as layers of a document, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). Mailboxes (`peer.mailboxes`: messages consumed once, requests, queues). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
 | `@fennsorenn/mesh-transports` | `./wsServer` (Node, `ws`), `./wsClient` (browser), `./webrtc` (tab↔tab, doubling redial backoff capped by `maxRedialMs`), `./browser` (`browserTransports`: both for a tab), `./pacing` (`BinaryPacer` for binary frames) |
 | `@fennsorenn/mesh-react` | React hooks (`useMeshDoc`, `useMeshField`, …) |
 | `@fennsorenn/mesh-svelte` | Svelte 5 rune bindings (`meshDoc(...).current`, `meshField`, …) |
@@ -110,7 +110,6 @@ lamps.set('l1', 'level', 5);                         // the commit ends the prev
 | `runtime` | state that lives while its writer is linked (an override, a status) |
 | `preview` | high-frequency values where the latest counts (a drag, a pose) |
 | `local` | values this peer works out for itself, never sent |
-| `control` | commands: delivered once, never kept |
 
 - `defineChannel(name, { type, ...overrides })` makes one of your own from the
   settings of a built-in one. Without `channels` a model has `committed` and
@@ -124,6 +123,40 @@ lamps.set('l1', 'level', 5);                         // the commit ends the prev
   gets the document itself.
 - `removeKey(id, path)`, or `REMOVE` as a value, removes a key; `undefined` throws.
   `path('labels', 'v1.2')` is the path of a key with a dot in it.
+
+### Mailboxes
+
+What should happen once, a command or an alert, is a message, not a document.
+Its type is declared like a model, with `message: true`; it is sent to a mailbox,
+which is a document in the tree.
+
+```ts
+@model('obsCommand', { message: true })
+class ObsCommand {
+  @field('uuid') id!: string;
+  @field('string') scene!: string;
+}
+
+server.mailboxes.create(ObsCommand, { id: 'obs' });
+
+// Anywhere, with `create` (send) or `read` (subscribe) on 'obsCommand':
+const obs = peer.mailboxes.open(ObsCommand, 'obs');
+obs.subscribe(async (mail) => {
+  await switchTo(mail.data.scene);
+  mail.reply?.({ done: true });
+});
+obs.send({ scene: 'intro' });
+const outcome = await obs.request({ scene: 'outro' }); // { status: 'replied', data }
+```
+
+- Every subscriber gets every message, in order, at least once: one whose link
+  drops while it handles a message gets it again. Each message has an id.
+- A message is kept for `timeoutMs` (default 60 s), also for who subscribes
+  later; with `Infinity` until every subscriber, at least one, has it.
+- The place of a subscriber in the queue is kept for `keepMs` (default 60 s) once
+  its link drops. `subscribe(fn, { name, keepMs: Infinity })` keeps it for good.
+- On a persisted channel the queue survives a restart, in the `mailStore` of the
+  peer that hosts the mailbox.
 
 ### Models
 

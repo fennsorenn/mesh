@@ -296,7 +296,7 @@ has at most one persisted channel, and it is the lowest.
 
 **A reader always gets the document itself.** Neither a subscription's
 `channels` nor a read right limited to some channels leaves out a document,
-whatever channel it is based on. They only select layers and commands.
+whatever channel it is based on. They only select layers.
 
 **Only writes to saved documents are decided.** A write on a persisted channel
 is guarded: acked by the home, persisted, undoable. On the other channels the
@@ -445,14 +445,12 @@ app field. Tests: `packages/mesh/test/tree.test.ts`, `placement.test.ts`.
   moves the later wins whole, and a field write never undoes a move. The
   replica keeps it beside the document (`Replica.placeOf`).
 - **On the wire** it travels as `at` on every whole-document upsert, on moves
-  and restores, in snapshot documents and in acks that carry a value. A
-  command carries an unstamped one with no order key. An upsert of a document
+  and restores, in snapshot documents and in acks that carry a value. An upsert of a document
   without `at` is refused `no-place`; a snapshot
   document without it is skipped with an error.
 - **Declaration.** `ModelDecl.parents` lists the types a document may sit
   under, as plain data (default `['home']`; `[]` for `home` itself).
-  `ordered: false` turns sibling order off; a type that only carries
-  commands never has one.
+  `ordered: false` turns sibling order off; mailboxes have none.
 - **Writing.** `create(doc, { parent, at, before, after })` and
   `move(id, { parent, at, before, after })`: one position, `at: 'start'`,
   `at: 'end'` (the default), right `before` or right `after` a sibling. A
@@ -647,25 +645,11 @@ order; `peer.tree` spans types (see [Placement](#placement)). Reading what
 isn't here brings it in, where its type is loaded or subscribed by unit (see
 [Units](#units)).
 
-The document of a command (a write on a message channel such as `control`) is
-not stored. While the command is routed it is placed in the index where its op
-says (`at`, from the `parent` option; `Collection.applyOp`), so subtree
-subscriptions and grants match it. The writer places an *addressed* command
-(`to`) the same way before transmitting it, since it isn't applied locally and
-the egress filter needs its place to let it through. Test:
+An incoming create of an unsaved document that isn't applied yet is placed in
+the index where its op says while it is checked and routed, so subtree
+subscriptions and grants match it (`placeUnstored` in `peer.ts`). A place its type may not have, or an id another type uses, is
+refused. The entry goes again if the write isn't applied. Test:
 `packages/mesh/test/ephemeralPlacement.test.ts`.
-
-Rules for them (`placeUnstored` and `dropUnstoredPlace` in `peer.ts`):
-
-- **Same refusals.** A place its type may not have, or an id another type
-  uses, is refused at the writer; an incoming one is dropped with an error.
-- **No lasting entry.** The entry is removed after `fanout` (local write),
-  after `transmit` (local addressed write), or once an incoming op has been
-  forwarded, answered as a reply, or applied and relayed — and only if that
-  write created it.
-- A reply to a request carries no parent of its own and is sent after the
-  request's entry has gone, so a grant scoped to a subtree would not carry
-  such a reply; in vspark every grant on a command type covers the whole home.
 
 ### Writes (apply local → fan out → ack lifecycle)
 
@@ -691,12 +675,10 @@ which `path('labels', 'v1.2')` does; `update` takes keys as they are.
 
 `WriteOpts` (last argument; `move` and `save` take only `undo`): `channel` (a
 name or a `defineChannel` constant; default: the document's base channel, for a
-new document the lowest its type lists), `undo: false` (see
-[Undo / redo](#undo--redo-per-peer)), and `to` — addressed delivery, see
-[Addressing and request/reply](#addressing-and-requestreply). `to` is only
-allowed on message channels: on any other the write throws
-(`Collection.writeChannel` → `requireMessage`; covered in
-`control.test.ts`), because shared state is never per-recipient.
+new document the lowest its type lists) and `undo: false` (see
+[Undo / redo](#undo--redo-per-peer)). A write is never for one recipient:
+shared state is the same for all. What is for someone goes to a
+[mailbox](#mailboxes).
 
 All writes are subject to:
 - Reachability gating: if no link leads toward the peer that decides the write
@@ -736,14 +718,13 @@ collection.observe(selector, callback): Unsubscribe
 //   AppliedChange<T> = { op, rtype, id, path?, paths?, doc?, place?, v?, origin, channel }
 //   op: 'upsert' | 'patch' | 'move' | 'remove': the document itself
 //       'layer': values on another channel written, cleared or gone (`paths`)
-//       'message': a command, not kept
 
 collection.onCommitted(callback): Unsubscribe
 //   the persistence tap: changes to saved documents, of any origin
 ```
 
 `doc` is the document with its layers, on the taps without them. The taps never
-see a layer, a command, or a document that isn't saved; saving one is an
+see a layer, or a document that isn't saved; saving one is an
 `upsert`.
 
 A move reaches observers of the subtree it left and of the one it entered, once
@@ -867,7 +848,7 @@ it for free, collaboration-safe by construction.
     parent back first).
 - **Recorded steps (`peer.recordUndoStep({undo, redo})`, type `UndoStep`).**
   For an action that is not a document write — e.g. a server-side file copy
-  over a control command — the caller records its own step. It joins the open
+  asked for by a message — the caller records its own step. It joins the open
   batch's undo group (or forms its own group outside a batch). Undo runs
   recorded steps after the group's document inverses, in reverse order; redo
   runs them in forward order. The guarded policy never checks them.
@@ -942,7 +923,6 @@ A type that lists none has `['committed', 'preview']`.
 | `runtime` | reliable | no | yes | | state that lives while its writer runs, see [Runtime state](#runtime-state-the-runtime-channel) |
 | `preview` | lossy | no | yes | `clearedByBase`, `timeoutMs` 60 s | high-frequency, latest wins (a drag, a pose stream) |
 | `local` | never sent | no | no | `local` | values this peer works out for itself |
-| `control` | reliable | no | no | `message` | commands: delivered once, never kept |
 
 - **`transport`**: `'lossy'` values may get lost. Never sent lossy: the write
   that creates a document, a cleared value, and whatever is sent again.
@@ -962,8 +942,9 @@ A type that lists none has `['committed', 'preview']`.
   stream that can't afford it. A persisted channel can't.
 - **`priority`** (default 0): a higher one lies on top, before the order in the
   list; equal ones keep that order.
-- **`message`**: not a layer. It can't be overridden; use `type: 'control'`.
-  Until 0.4 M6 (mailboxes) commands stay as they are.
+
+Commands are not on a channel of their own any more (`control`, until 0.4 M6):
+they are messages, see [Mailboxes](#mailboxes).
 
 A model that extends another and lists `channels` names all of the other's, in
 the same order, with its own wherever it likes.
@@ -1055,41 +1036,12 @@ see [Placement](#placement)). Without the flag, values and documents stay.
   newer than its last removal count, in whatever order they arrive. Values that
   arrive while it is removed wait for that.
 
-### Commands are applied once
+### Routing to a participant
 
-Commands (`control`) carry no HLC, so LWW cannot discard a
-duplicate. Each one carries an `(epoch, seq)` identity instead (`qe` / `q` on
-the envelope): `epoch` is fixed per `MeshPeer` instance, `seq` counts up. A
-receiver keeps, per origin, the current epoch and a window of seen sequence
-numbers (`alreadySeen` in `peer.ts`; window 1024, at most 4096 origins tracked)
-and drops an op it has already applied or one from an older epoch of that
-origin. This is what lets the same op arrive over more than one path.
-
-### Addressing and request/reply
-
-`WriteOpts.to` addresses a command to one participant. The author does
-not apply it; it sends it to `nextHop(to)` and resolves `unguarded` (or
-`rejected: 'unreachable'` when there is no hop). A peer that receives an op
-addressed to someone else forwards it to its own next hop and applies nothing;
-only the addressee applies it.
-
-`nextHop` is the **routing seam**: it picks the first linked candidate of the
-participant itself (a direct link), its server (`participantServer`), then this
-peer's own server when it is a participant (a tab).
-
-On top of addressing:
-
-```ts
-collection.request(id, data, { to, channel?: 'control', timeoutMs?: 5000 }): Promise<RequestOutcome>
-collection.reply(change, data): void   // change.request is set on the receiver
-// RequestOutcome: { status: 'replied', data } | 'timeout' | 'unreachable' | { status: 'error', reason }
-```
-
-`request` throws on a channel that isn't for messages. The receiver sees an applied change with
-`change.request = { mid, from }` and answers with `reply`. A hop that cannot
-forward a request answers `unreachable` on the addressee's behalf; any other
-reply is accepted only from the addressee. Delivery is at most once, so a lost
-request or reply ends in `timeout`. Tests: `packages/mesh/test/control.test.ts`.
+`nextHop` is where a participant becomes a link: the first one linked of the
+participant itself (a direct link), its server (`participantServer`), and this
+peer's own server when it is a participant (a tab). Writes toward a home, link
+signals and mail use it; mail skips links between tabs of one server (`mailHop`).
 
 ### Subscriptions and grant delivery
 
@@ -1108,7 +1060,7 @@ overlapping it (`sourcesFor`), plus that issuer's own participants over a
 direct link, who serve on their server's behalf. Another tab of its own server
 is a source only over a sibling link that beats the relay, and then not for
 documents (see [Sibling links](#sibling-links-tabs-of-one-server)).
-`channels` selects which layers and commands to send; the documents always
+`channels` selects which layers to send; the documents always
 come. The set of sources follows grants and links as they change (`reconcileInterest`), and the caller
 keeps one handle throughout, across reconnects. `subscribe()` resolves when the
 first source has sent its snapshot. `subscribe(sub, { signal })` ends the
@@ -1242,8 +1194,8 @@ A tab tells its own server which participants it gets data from directly: a
 subscription leg with. The server records it per sender (`directLinks`) and,
 when relaying a **lossy** op, skips recipients that reach the op's origin
 directly — they already have it first-hand. Reliable ops are still relayed, as
-the path that survives a direct link dropping silently; the receiver's dedup
-(or LWW, for anything but a command) absorbs the second copy. Tests:
+the path that survives a direct link dropping silently; the receiver's LWW
+absorbs the second copy. Tests:
 `packages/mesh/test/links.test.ts`.
 
 ### Compatibility check (version message)
@@ -1385,24 +1337,24 @@ server is a remote rendezvous: every relayed message pays two internet legs.
 
 - **Offer.** The server (`SiblingPairs`) counts what it relays between two of
   its tabs: what could take a sibling link (below) and it fans out from one to
-  the other (`relay`), and
-  addressed ops and replies passing through it (`handleOp`). At 8 messages
+  the other (`relay`). At 8 messages
   within 5 s the pair streams; if `rtt(S,A) + rtt(S,B) >= minGainMs`
   (default 10 ms) each gets the other in its roster, with the relay leg's cost
   (`RosterMsg.cost`). A shared collection alone links nobody.
 - **Use.** A tab (`DirectRoutes`) prefers the link only while its RTT beats
   `upstream RTT + cost` by 2 ms for 3 clock samples in a row; until then the
-  link stays open, unused. `nextHop` (addressed traffic) and `sourcesFor`
+  link stays open, unused. `nextHop` (writes toward a tab's home) and `sourcesFor`
   (subscriptions) follow the preference.
 - **Idle.** Tabs report the siblings they exchanged traffic with in
   `idleMs` (default 120 s) as `LinksMsg.keep`; a pair nobody keeps and the
   server no longer relays for leaves the rosters, and the transport closes
   it. Rosters and `links` are re-checked every second.
 - **What travels.** **Decided** (user, 2026-12-25): what isn't a document. That
-  is commands, replies, values on a lossy channel (a layer's, or of a document
+  is values on a lossy channel (a layer's, or of a document
   based on one: the frames of a stream), and blobs fetched from a sibling that
   sent the reference. Documents keep going through the server: creates, moves,
-  removals, snapshots. Both ends enforce it. `directOnly` in egress sends a
+  removals, snapshots. So does mail: a mailbox's home is the one place that
+  decides who gets it, and in what order. Both ends enforce it. `directOnly` in egress sends a
   sibling nothing else, no `drop`, `gone` or `ack`, and an empty `sub_ok`. On
   receipt a tab ignores the rest, and layer values and frames of a document it
   doesn't hold (`siblingOpOk`); a sibling's `sub_ok` neither applies anything
@@ -1528,7 +1480,7 @@ values the sender doesn't have go, unless they were written here since the leg's
 `sub` went out, or end with a writer on this side.
 
 A write that places a document provisionally (`placeUnstored`: a create not
-applied yet, a command) leaves a removed document's recorded place
+applied yet) leaves a removed document's recorded place
 (`tombChains`, `tombHomes`) alone; applying the write clears it. Otherwise a
 write that loses to a tombstone (a hydrate `put` older than the delete record)
 would take the tombstone out of its scope, and a complete snapshot could no
@@ -1818,7 +1770,7 @@ doesn't take this hop: it ends at the tab's home.
 
 **Per document.** There are no field-level grants (**Decided**, user, phase 2:
 cut; restricted fields move into a child document of a more restrictive type).
-A `read` that lists channels limits the layers and commands: whoever may read a
+A `read` that lists channels limits the layers: whoever may read a
 document always gets the document itself, whatever it is based on. An `update`
 that lists channels allows writes on those only, also to documents based on
 them; a move needs it on the document's base channel. A peer
@@ -1985,6 +1937,94 @@ state, snapshots) signed by it, and whether lossy values are.
 Blob access is not a stored grant: it is derived from the documents that
 reference the blob, at egress — see [Blobs](#blobs).
 
+## Mailboxes
+
+Code: `mailbox.ts`; `// --- mailboxes` in `peer.ts`. Tests: `mailbox.test.ts`,
+`control.test.ts` (requests, routing), `mailboxFuzz.test.ts` (random link drops
+and restarts). **Decided** (user, 2026-12-30, decisions 23 and 24): what is
+consumed once is a message in a mailbox; a stream is state, a document with its
+values on a lossy layer. The details marked below were decided by the
+supervising session on 2026-12-31.
+
+```ts
+@model('obsCommand', { message: true, parents: ['home', 'project'], channels: ['runtime'] })
+class ObsCommand { … }
+
+const box = peer.mailboxes.create(ObsCommand, { id, parent, channel, timeoutMs }); // box.ack
+const same = peer.mailboxes.open(ObsCommand, id, { home? });
+box.send(data, { id? }): { id, ack }
+box.request(data, { id?, timeoutMs = 5000 }): Promise<RequestOutcome>
+//   { status: 'replied', data } | 'timeout' | 'unreachable' | { status: 'error', reason }
+box.subscribe((mail) => …, { name?, keepMs = 60_000, signal? }): { state, unsubscribe() }
+//   mail: { id, from, at, data, reply? }
+```
+
+- **Message types** are models with `message: true`, so fields, `validate`, clock
+  fields, inheritance and the declaration hash work as for documents. There are
+  no documents of one: `peer.collection(ObsCommand)` throws. `parents` says where
+  a *mailbox* of the type may sit. `lazy`, `unit`, `ordered` and `local` channels
+  are refused; the default for `channels` is `['runtime']`.
+- **A mailbox** is a document of the built-in type `mailbox`, made, moved and
+  removed at run time (*decided*). Its message type and its channel stay as they
+  were made. `create` with an id that is there sets the timeout and leaves the
+  place alone. It isn't on the undo stack.
+- **Its home hosts the queue.** All others talk to the home (`MailMsg`), by way of
+  the servers between, which only pass on. A tab may host one too.
+
+### Delivery
+
+- **Order and numbers.** The home gives each message a number. They follow the
+  clock (`numberAt`), so they don't repeat after a restart that lost the queue. A
+  delivery names the number before it (`prev`): a subscriber that sees a gap asks
+  again from where it was (`sub` with `after`), and drops what it already has.
+- **At least once** (*decided*). A position moves past a message when the callback
+  has finished; a callback that throws is logged, and the message counts as
+  taken. Callbacks run side by side: the next one doesn't wait. While the peer
+  runs, a message comes once; after a restart, the unfinished ones come again.
+  `mail.id` tells them apart.
+- **How long a message is kept** (*decided*). With `timeoutMs`: that long, also
+  for who subscribes later and also if all have it. With `Infinity`: until every
+  position is past it, and at least one is there. Default 60 s, on a persisted
+  channel `Infinity`. A mailbox without a timeout that nobody subscribes to
+  grows.
+- **How long a position is kept** (*decided*): `keepMs` after the link to the
+  subscriber is gone, default 60 s. `Infinity` needs a `name`, and is stored
+  with the queue on a persisted channel. `unsubscribe` always ends it, and is
+  repeated until the home has confirmed it (`ended`). A position whose subscriber
+  has lost its read right gets nothing and goes after 60 s: a server that has just
+  linked says a moment later what its tabs may do. While that server isn't linked
+  the position stays, as long as the server itself may read.
+- **Lossy channel**: nothing is kept. A message goes to who is subscribed and
+  linked, on the lossy way; `ack` is `unguarded`.
+- **Requests.** The first reply of all subscribers is the answer; an error a
+  callback throws counts as one. The queue keeps a request no longer than its
+  sender waits. Only who is subscribed can reply. A reply is plain data: clock
+  fields in it aren't translated.
+- **Not reachable.** Sending toward a home no link leads to ends at once
+  (`unreachable`), nothing waits at the sender. A subscription waits (`offline`)
+  and goes on by itself. Servers between tell both sides (`MailRelay`: `off`,
+  `again`, `away`).
+
+### Rights and signatures
+
+Sending needs `create`, subscribing `read` on the *message type*, by a grant
+rooted at or above the mailbox. The mailbox document itself is read like any
+other (type `mailbox`); who opens it by id with `home` needs no read of it.
+The home checks the sender's grant, its signature on reliable messages (see
+[Signed writes](#signed-writes)) and the model's `validate`, which the sender ran
+too. **Known limit**: a tab that hosts a mailbox can check the signature of
+another server's tab only if its grant names that tab's key.
+
+### Storage
+
+A mailbox on a persisted channel needs `MeshPeerConfig.mailStore` on its home:
+`load`, `add`, `drop`, `setPosition`, `dropPosition`, `remove` (`MailStore`). Each
+call takes effect before it returns; if `add` throws, the message is refused.
+`test/mailStore.ts` is one in memory; the storage adapter of M9 will have one.
+A mailbox that is loaded on demand is loaded by what is sent to it, and stays in
+memory while its queue holds anything or it has a position. Unloading it isn't
+removing it; removing it removes its queue.
+
 ## Blobs
 
 Code: `packages/mesh/src/blobs.ts` (`BlobService`), wired into `MeshPeer`
@@ -2022,8 +2062,8 @@ references a blob grants the recipient fetch access to it (`noteEgress`):
 - a **document**, or a layer of one: for as long as the recipient can still
   read that document, or is the document's write grantor (writes go to it
   whole);
-- a **command** (`control`): for 10 minutes
-  (`UNRETAINED_ACCESS_MS`).
+- a **message** of a mailbox, or a reply: for 10 minutes from when it was sent
+  on (`UNRETAINED_ACCESS_MS`).
 
 **Routing.** Sources are noted at ingress (`noteIngress`, on `op` and
 `sub_ok`): a peer fetches a hash from the peers that sent it a reference, most
@@ -2182,7 +2222,7 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   committed write, which is a set of one. Only guarded writes take part in the
   decision: those on a persisted channel, and not hydration.
   *Inferred:* layers, writes to documents that aren't saved, hydration and
-  commands in a batch are no part of it. Where the batch is written, a
+  messages sent in a batch are no part of it. Where the batch is written, a
   refusal of the set neither refuses them nor rolls them back. Their
   `afterCommit` callbacks run at once.
 
@@ -2192,7 +2232,7 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   join the outer one). Writes still apply locally as they are issued. The
   stamped ops they send are held per recipient (`deliver`) and go out when the
   scope closes: as one `tx` when a recipient gets several, as single ops
-  otherwise. Previews in a batch wait too. Commands go out at once. Only what `fn` issues synchronously
+  otherwise. Previews in a batch wait too. Messages go out at once. Only what `fn` issues synchronously
   is held: a write after an `await` inside the batch is a set of its own.
   Egress filters each op of a `tx` as it would filter it alone and drops the
   ops the recipient may not see.
@@ -2206,8 +2246,8 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
     sent;
   - every handle of it settles `rejected` with that reason.
 
-  Later writes in the same set are rejected at once and not applied. Commands
-  issued in the set that were already sent can't be recalled.
+  Later writes in the same set are rejected at once and not applied. Messages
+  sent in the set that were already sent can't be recalled.
 - **Any refusal refuses the set.** *Inferred* (the spec named only
   `cross-home` and tap failures): the same roll-back follows any refusal of
   one of the set's guarded writes on this peer. That covers a `validate`
@@ -2740,9 +2780,8 @@ with `endsWithWriter: false`.
   the writer's own tree (see [Runtime patches in the writer's
   tree](#runtime-patches-in-the-writers-tree)).
 
-**One-shot commands are the counter-example.** They are events, so they stay on
-`control`, which keeps nothing. Keeping them would replay every past
-command to each new client — the opposite of what a late joiner wants.
+**One-shot commands are the counter-example.** They are events, so they go to a
+[mailbox](#mailboxes), which each subscriber takes them from once.
 
 ## Write outcomes are visible
 
@@ -2809,7 +2848,7 @@ These were in this repo's `dev` (c02a378) and are kept in git history there.
 - **TURN detection** (`PeerLink.info()`) and bulk `prefer: 'direct'` —
   deferred. Sibling links themselves are back since 50a58b0 (see
   [Sibling links](#sibling-links-tabs-of-one-server)).
-- **This repo's own blob transfer** (`BlobStore` over `control`) — vspark's is
+- **This repo's own blob transfer** (`BlobStore` over the then `control` channel) — vspark's is
   taken instead; caller cancellation was ported onto it.
 - **The preview bench** (`bench/preview.bench.ts`) — stale.
 
@@ -2838,12 +2877,14 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 
 - `packages/mesh/src/peer.ts` — `MeshPeer`, `MeshPeerConfig`, `MeshStatus`.
 - `packages/mesh/src/collection.ts` — `Collection`, `ModelDecl`,
-  `ValidateContext`, `StoreView`, write/request API.
+  `ValidateContext`, `StoreView`, write API.
 - `packages/mesh/src/replica.ts` — LWW storage, layers, `forget`.
 - `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
   `applyChains`.
 - `packages/mesh/src/units.ts` — `Units`: which units reading holds, and how
   long; `lazy.ts` — loading and unloading.
+- `packages/mesh/src/mailbox.ts` — `Mailboxes`: queues, positions, both ends of
+  a mailbox; `MailRelay`, `MailStore`.
 - `packages/mesh/src/home.ts`, `share.ts`, `grant.ts` — the built-in `home`, `share` and `grant`
   document types.
 - `packages/mesh/src/channels.ts` — `defineChannel`, the built-in channels,
