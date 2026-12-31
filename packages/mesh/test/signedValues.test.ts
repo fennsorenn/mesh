@@ -381,3 +381,63 @@ describe('a home’s documents come from the home', () => {
     expect(xs(w.t)).toEqual([0]);
   });
 });
+
+describe('what is above a document is gone here', () => {
+  /** `low`, below `n` of H; `p` has forgotten `n`. */
+  async function orphan(forget: 's' | 'a', known = true) {
+    const w = await world();
+    w.t.grants.grant(atHome('T', 'S', ['node'], RUCD));
+    nodes(w.h).create({ id: 'low', x: 1 }, { parent: { rtype: 'node', id: 'n' } });
+    w.join(w.t, w.s);
+    await w.flush();
+    const p = w[forget];
+    nodes(p).forgetLocal('n', { origin: p.id, channel: 'committed' });
+    if (!known) p['lastHomes'].clear();
+    expect(nodes(p).get('low')?.x).toBe(1);
+    expect(p['homeKey']('node', 'low')).toBeUndefined();
+    const from = (sender: MeshPeer) => {
+      p['onMessage'](sender.id, { t: 'drop', docs: [{ rtype: 'node', id: 'low' }] });
+      return nodes(p).get('low')?.x;
+    };
+    return { ...w, p, from };
+  }
+
+  it('its home is remembered: only that can change it', async () => {
+    const { h, t, from } = await orphan('s');
+    expect(from(t)).toBe(1);
+    expect(from(h)).toBeUndefined();
+  });
+
+  it('nobody knows its home: it stays as it is until that is known', async () => {
+    const { h, t, s, from, flush } = await orphan('s', false);
+    expect([from(t), from(h)]).toEqual([1, 1]);
+    // What it is in is back, and says whose it is.
+    void s.subscribe({ types: ['node'], root: home('H') });
+    await flush();
+    expect(s['homeKey']('node', 'low')).toBe('H');
+    nodes(h).set('low', 'x', 2);
+    await flush();
+    expect(nodes(s).get('low')?.x).toBe(2);
+  });
+
+  it('a tab believes its own server', async () => {
+    const { s, from } = await orphan('a', false);
+    expect(from(s)).toBeUndefined();
+  });
+
+  it('what a refused message claimed isn’t remembered', async () => {
+    const { t, s } = await orphan('s');
+    s['onMessage']('T', {
+      t: 'op', rtype: 'node', op: 'upsert', id: 'n', data: { id: 'n', x: 9 }, origin: 'T', ch: 'committed',
+      v: { t: 1, c: 0, n: 'T' }, at: { parent: home('H'), order: 'V' },
+    } as OpEnvelope);
+    expect(s['lastHomes'].get('n')).toBe('H');
+    s['onMessage']('T', {
+      t: 'op', rtype: 'node', op: 'upsert', id: 'zz', data: { id: 'zz', x: 9 }, origin: 'T', ch: 'committed',
+      v: { t: 1, c: 0, n: 'T' }, at: { parent: home('H'), order: 'V' },
+    } as OpEnvelope);
+    expect(nodes(s).get('zz')).toBeUndefined();
+    expect(s['lastHomes'].has('zz')).toBe(false);
+    expect(t.id).toBe('T');
+  });
+});

@@ -12,7 +12,7 @@ with a fake `RTCPeerConnection`, binary pacing).
 subtrees](#moving-and-removing-subtrees) and [How peers agree
 again](#how-peers-agree-again-after-refused-and-racing-writes).
 
-**0.4, phase M8 (on `feature/mesh-0.4-wire`, not on `dev` yet):** signed writes
+**0.4, phase M8 (on `dev`):** signed writes
 checked at the home, hidden parents, blob lifetime, and values as binary frames. See
 [Signed writes](#signed-writes), [Parents the subscriber isn't
 shown](#parents-the-subscriber-isnt-shown), [Blobs](#blobs) and [Wire
@@ -21,14 +21,19 @@ shapes](#wire-shapes).
 **0.4, phase M3 (on `dev`):** a channel is
 a layer of a document. See [Channels and layers](#channels-and-layers).
 
+**0.4, phase M9 (on `dev`):** storage adapters, in
+a package of their own, and what the core tells and asks them. See [Storage
+adapters](#storage-adapters).
+
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
 whitelist grants checked per document at one egress point, and an ack lifecycle
 driven by the peer that decides each document. No durability in the package:
 durable peers hydrate from their own storage (`put` / `putTombstone`) and persist
-through `onCommitted` taps.
+through `onCommitted` taps, by hand or with [mesh-storage](mesh-storage.md).
 
-Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings).
+Related modules: [mesh-svelte](mesh-svelte.md) (Svelte 5 bindings),
+[mesh-storage](mesh-storage.md) (storage adapters).
 
 This document is the generic part of vspark's `dev-notes/modules/mesh.md`. Where
 a section says "phase N", it means a phase of vspark's
@@ -279,6 +284,9 @@ documents.
   `useMeshCanWrite(collection)` — connection/ack status and reachability of
   the deciding peer.
 
+**`@fennsorenn/mesh-storage`** — storage adapters, subpaths `/json` and `/typed`. See
+[mesh-storage.md](mesh-storage.md).
+
 **`@fennsorenn/mesh-transports`** — transport implementations, one subpath
 export each (no root export, so `ws` stays out of browser bundles):
 - `WsServerTransport` (`./wsServer`) — server side of the client socket:
@@ -496,9 +504,12 @@ app field. Tests: `packages/mesh/test/tree.test.ts`, `placement.test.ts`.
     new place (`noteSettled`).
   - The home looks up neighbours only (first and last child, the ones next to a
     given one: `firstChild`, `lastChild`, `neighbours` in `containment.ts`),
-    never the whole list. **Until M9** those see what is in memory: under a
-    parent whose children are partly in storage, "last" is last of the loaded
-    ones. From M9 a storage adapter answers.
+    never the whole list. Under a parent whose children are partly in storage it
+    asks the loader for the stored ones too (`MeshLoader.siblings`,
+    `storedBeside`). Without that function, "last" is last of the loaded ones.
+  - In an open batch of the home itself a loader that answers asynchronously can't
+    be waited for: positions among siblings that aren't loaded are worked out from
+    memory only.
   - *Inferred:* when the sibling named is gone from there by the time the write
     arrives, the writer's key stands; the write isn't refused.
   - Undo sends the exact key, or a position where the siblings got other keys
@@ -524,7 +535,7 @@ outcomes are visible](#write-outcomes-are-visible)):
 | `parent-removed` | the parent was removed |
 | `parent-unknown` | the home never saw the parent (**decided**, user, 2026-12-30, for creates as for moves); one created earlier in the same batch counts as known. `incomplete` if the parent may be in storage |
 | `two-positions` | more than one of `at`, `before`, `after` |
-| `not-a-sibling` | `before` / `after` isn't held, or sits under another parent |
+| `not-a-sibling` | `before` / `after` isn't held by the writer (one that is only in its storage counts as not held), or sits under another parent |
 | `not-found` | a move of a document that isn't held (a field write to one is refused with it too) |
 | `cycle` | the new parent is the document or sits below it |
 | `cross-home` | a held document would leave its home's tree, also in a batch over both homes |
@@ -612,6 +623,8 @@ mount sits in keeps since when it mounts what it mounts, beside the document and
 compared with nothing: `peer.mountedAt(rtype, id)` (ms, the stamp of the write
 that made it point there), `AppliedChange.mountedAt` for storing it,
 `put(doc, { v, mountedAt })` to give it back.
+
+`peer.mountsOf(shareId)` lists the documents of this peer's home that mount a share.
 
 **Lazy subscription.** On a server, `noteMount` (called from
 `Collection.applyOp`, `forgetLocal` and after rollbacks) counts the mounts of
@@ -741,6 +754,11 @@ see a layer, or a document that isn't saved; saving one is an
 A move reaches observers of the subtree it left and of the one it entered, once
 for the document and once for each document it carried along (`notifyCarried`).
 The taps get only the moved document's change: nothing else changed its place.
+
+The taps get more than observers, for a peer that stores what they say: all stamps of
+the document (`stamps`), whether it is a copy of another home's (`cached`, `share`) and
+which removal it went with (`removal`). See [What the core offers a
+storage](#what-the-core-offers-a-storage).
 
 A remove may carry `dropped: true` (the peer stopped holding the document, it
 was not deleted; see [Caches follow their
@@ -1215,8 +1233,10 @@ learns the ids of what sits above a unit, within its grants, also of types it
 may not read. Apps must not put secrets in ids; contents stay protected.
 
 **Cost to know about.** A rooted subscription by type at a source that loads
-still loads the whole subtree, also when it only lists (`['scene']` below a
-project).
+brings in only the documents of those types, with the path to each, if the loader has
+`loadTypes`; else the whole subtree, also when it only lists (`['scene']` below a
+project). While it is open, it holds every unit at or below its root in memory that is
+loaded, whatever types it names.
 
 #### Parents the subscriber isn't shown
 
@@ -2038,10 +2058,15 @@ it. At the home itself a signed write counts whoever brings it.
   algorithm, like every other) and ignored now, so it needs no protocol break.
 - **Direct links**: a peer takes from a writer directly that writer's own values
   that nobody saves.
-- **Home not known**: the source is taken at its word only for documents already
-  here, or being recovered, whose parent is gone. Of a parent the peer isn't
-  shown, the source [says whose it is](#parents-the-subscriber-isnt-shown). A new
-  document below a parent nobody told of isn't admitted, as no grant covers it.
+- **Home not known** (**decided**, supervising session, 2026-12-31): nobody is
+  believed, except a tab's own server; the peer keeps what it has until it knows
+  whose it is. It seldom comes to that: a peer remembers whose the last 10,000
+  documents were that went without a tombstone (`lastHomes`), so what is left below
+  one still has a home. Of a parent the peer isn't shown, the source [says whose it
+  is](#parents-the-subscriber-isnt-shown). A home document is its own home.
+  What remains: after a restart, or past those 10,000, a document whose parent is
+  gone can't be dropped even by its home, as it can't be told from another server.
+  It stays, unchanged and below nothing, until what it was in is here again.
 
 Blob access is not a stored grant: it is derived from the documents that
 reference the blob — see [Blobs](#blobs).
@@ -2206,7 +2231,9 @@ another server's tab only if its grant names that tab's key.
 A mailbox on a persisted channel needs `MeshPeerConfig.mailStore` on its home:
 `load`, `add`, `drop`, `setPosition`, `dropPosition`, `remove` (`MailStore`). Each
 call takes effect before it returns; if `add` throws, the message is refused.
-`test/mailStore.ts` is one in memory; the storage adapter of M9 will have one.
+`test/mailStore.ts` is one in memory; [mesh-storage](mesh-storage.md#mailboxes) has one
+in the database. On an asynchronous database that one stores a message only after it was
+accepted.
 A mailbox that is loaded on demand is loaded by what is sent to it, and stays in
 memory while its queue holds anything or it has a position. Unloading it isn't
 removing it; removing it removes its queue.
@@ -2248,7 +2275,11 @@ Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
 - **At a document's home**, the blobs a saved document refers to are kept as long
   as a reference exists, whatever their lifetime and the store's size (they don't
   count toward `maxBytes`). After the last reference they have the default 10
-  minutes, so undoing a removal later than that can find the bytes gone.
+  minutes. A removed subtree the home keeps for an undo (`undo.keepRemoved`, the
+  last 1000 by default) still refers to its blobs (`removedBodies` in `peer.ts`).
+  That ends with the process, so a store that outlasts it has to end those
+  references itself. [mesh-storage](mesh-storage.md#blob-references) does that
+  (`keepBlobs`).
 - Values on channels that aren't saved, unsaved documents and messages don't
   count: those blobs have their lifetime only.
 - **At any other peer** a blob is a copy: LRU with a lifetime, and can be fetched
@@ -2318,8 +2349,8 @@ this peer's home refers to: all of them, whenever they change and when the
 document is loaded; none when it is gone; nothing when it is only unloaded.
 `LruStore` keeps this in memory. A store that outlasts the process has to keep
 the references too, since after a restart it hears of a document only once that
-is loaded. A storage adapter (planned, M9) that deletes documents that aren't
-loaded has to call it with none for them. A store without `refer` behaves as if
+is loaded. Whoever deletes documents that aren't loaded has to call it with none for
+them. `keepBlobs` of [mesh-storage](mesh-storage.md#blob-references) does both. A store without `refer` behaves as if
 nothing referred to its blobs: they end with their lifetime, and the home doesn't
 fetch what it lacks.
 
@@ -2654,9 +2685,10 @@ these go through one private primitive, `forgetDocs`, described under [Caches
 follow their subscriptions](#caches-follow-their-subscriptions). Observers and
 taps see a `remove` with `dropped: true`.
 
-Neither of the old eviction's two known limits has a test of its own under the
-cache rule: a write from the home already on its way when the subscription
-ended, and a tab not linked at the moment of the drop. *Inferred* from the
+The old eviction had two known limits. The first, a write from the home already on its
+way when the subscription ended, is confirmed under the cache rule: see [the known
+gap](#known-gap-late-write-after-unmount). The second, a tab not linked at the moment of
+the drop, has no test of its own. *Inferred* from the
 code: a tab that is disconnected while its server forgets a cache, and that
 reconnects while that cache's author is offline (or after the server stopped
 caching it), gets no complete scope for those documents from its server and
@@ -2716,11 +2748,13 @@ every peer, and undo restores it from the home. This supersedes the decision of
   root is back, or for its place (e.g. `parent-removed`). A restore needs
   `create`.
 
-**Not built until M9 (storage adapters):** the home expands a removal over what
-it holds in memory only. It does not load unloaded parts of a lazy subtree
-first, so their rows stay in storage; the adapter is to soft-delete them. Kept
-subtrees don't survive a restart of the home, so an older removal can't be
-undone after one.
+**Parts that aren't loaded.** The home expands a removal over what it holds in memory. It
+does not load the rest of a lazy subtree first: removing that is the storage's job, when
+it is told of the removed document. For an undo the home asks the storage what the
+removal took (`MeshLoader.removed`, `recall`), if part of the subtree wasn't loaded or
+the home has the subtree no more, e.g. after a restart. Without that function, only what
+is in memory comes back. [mesh-storage](mesh-storage.md#removing-and-undo) does both and
+keeps removed data for a day.
 
 ### How peers agree again after refused and racing writes
 
@@ -2887,6 +2921,12 @@ and acks are left hanging.
 **Known gap** (for 0.4 M11; older than M7): an undo or redo that times out
 (`reverted`) is reported, but its step stays on the other stack, as if it had
 been done: `expirePending` doesn't call `replayRefused`.
+
+<a id="known-gap-late-write-after-unmount"></a>
+**Known gap** (for 0.4 M11; `mesh-storage`'s `fuzz.test.ts`, seed 115): a write from a
+home that is already on its way when the last mount of its share goes stays in this
+server's memory until a restart. A todo in `divergences.test.ts`. It is the first limit
+named under [Dropping a subtree](#dropping-a-subtree-formerly-meshpeerevict).
 
 ## Data shapes
 
@@ -3106,23 +3146,90 @@ residency this repo had before 4f4fa8b. **Decided** design points (user,
   `subtree` of an incomplete node start a `'subtree'` load. A write this peer
   decides — local or incoming — waits for its document, the parent it names and
   its type's declared `reads`; incoming sets from one sender keep their order.
-  A rooted subscription waits for a `'subtree'` load of its root (`sub_wait`,
-  then the snapshot; `sub_err` `'load-failed'` if the load fails). A rootless
+  A rooted subscription waits for the documents of its types below its root
+  (`loadTypes`, or a `'subtree'` load without it): `sub_wait`,
+  then the snapshot; `sub_err` `'load-failed'` if the load fails. A rootless
   one is served from memory.
+- **Where nothing is lazy**, lazy loading is off even with a loader
+  (`peer.lazy.active` is false): everything is in memory and nothing waits.
+- **While a set is open**, no load starts and nothing is unloaded. A load asked for
+  then starts right after: the set may still be refused, and a storage that takes part
+  in its transaction would answer with what it wrote.
+- **Later writes stay behind.** While a local write waits, later ones about the same
+  document go behind it, as do those that name it as parent or sibling
+  (`writesWaiting`). A write that still waits when the peer is closed is refused
+  `closed`: its storage may be closed too.
 - **Checks.** On a write this peer decides, the `StoreView` given to
   `validate` throws on a `get` or `parentOf` of something not loaded and on `descendants`
   below a node that is not complete; the write is refused `'incomplete'`. A
   write whose load failed is refused `'load-failed'`.
 - **Completeness.** A node is complete after a `'subtree'` load or
   `peer.lazy.markComplete(ids)`; snapshots are marked complete only for a
-  complete subscription root (and participants' homes). Moving an incomplete
+  subscription root of whose types everything is in memory (and participants' homes).
+  A node can be complete for some types only (`isCompleteFor`, after `loadTypes`). Moving an incomplete
   subtree makes its new ancestors incomplete.
 - **Unloading.** `peer.lazy.unload(ref)` or the `unloadIdleMs` sweep drops a
   unit's whole subtree when nothing holds any of it (incoming subscriptions,
-  pending writes, `peer.lazy.retain(ref)`, local observers other than `'**'`),
+  pending writes, `peer.lazy.retain(ref)`, local observers other than `'**'`,
+  a busy mailbox, layers or documents that aren't saved),
   without taps, tombstones or messages; its ancestors become incomplete;
-  `onUnload` fires.
+  `onUnload` fires. Copies of another home's documents are never unloaded:
+  nothing would bring them back.
 - **Removals** don't load what they remove (see [Removals](#removals)).
+
+## Storage adapters
+
+**Status:** implemented (0.4, M9), on `dev`.
+
+`@fennsorenn/mesh-storage` is an optional package outside the core, for peers that store
+their tree in SQLite or PostgreSQL: one JSON table (`/json`) or a table per type
+(`/typed`). How to use it, its tables and its decisions:
+[mesh-storage.md](mesh-storage.md).
+
+### What the core offers a storage
+
+Any storage can use this, not only that package. Tests:
+`packages/mesh/test/storageSeam.test.ts`.
+
+**What it is told**, through `onCommitted` (`AppliedChange`; `forTaps` in `peer.ts`):
+
+| On a change that leaves the document | |
+|---|---|
+| `doc`, `place`, `mountedAt` | as they stand, to store and give back to `put` |
+| `stamps` | all stamps, `{ v, paths }`, as `put` takes them. `v` beside it is the stamp of this change alone |
+| `cached` | it is a copy of another home's document, or of one whose home isn't known |
+| `share` | the share such a copy is under, if any. A tab's own document is under none |
+
+| On a `remove` | Store |
+|---|---|
+| neither of the flags below | a tombstone, with `v` and `ancestors`. `removal` (`{ id, v }`) names the removed document it went with; what was below comes first, each by itself |
+| `cached` | nothing; delete the copy |
+| `dropped` | nothing; this peer holds it no more, or its save was undone |
+| `tombstoneCleared` | nothing; delete the tombstone |
+
+- **What a server writes into another home's documents** is told once that home has it,
+  not when it is written (`tellStanding`). If the write is taken back, the document is
+  told as it stands then, or as removed: another change may have been told together with
+  it.
+- **A document put before what it is in** is told again once its home is known.
+
+**What it is asked** (`MeshLoader`, the peer's `loader`; all but `load` optional):
+
+| | Asked when |
+|---|---|
+| `load({ rtype, id, scope })` | a unit or a subtree is needed; see [Lazy loading](#lazy-loading) |
+| `loadTypes(root, types)` | a rooted subscription names types: only those documents, with the path up to `root` |
+| `siblings(parent, at, except)` | a document goes below a parent whose children aren't all loaded: the stored ones next to that place (see [Placement](#placement)) |
+| `removed(ref, v)` | an undo wants what a removal took: the document first, parents before children (see [Removals](#removals)) |
+
+`siblings` and `removed` may answer at once or with a promise, which the write waits for.
+
+**Beside those:** `commitSet` for the transaction of a set (see [Sending a
+set](#sending-a-set-batch-txscope)), `mailStore` (see [Mailboxes](#storage)),
+`BlobStore.refer` (see [Blobs](#blobs)), `peer.types()` (the declared types that have
+documents, built-in ones included), `peer.mountsOf(shareId)`, and
+`peer.lazy.affected(rtype)`: is the type loaded on demand here? If not, its documents
+have to be put at the start.
 
 ## Not in the code since 4f4fa8b
 
@@ -3173,7 +3280,7 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 - `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
   `applyChains`.
 - `packages/mesh/src/units.ts` — `Units`: which units reading holds, and how
-  long; `lazy.ts` — loading and unloading.
+  long; `lazy.ts` — loading and unloading, `MeshLoader`.
 - `packages/mesh/src/mailbox.ts` — `Mailboxes`: queues, positions, both ends of
   a mailbox; `MailRelay`, `MailStore`.
 - `packages/mesh/src/home.ts`, `share.ts`, `grant.ts` — the built-in `home`, `share` and `grant`

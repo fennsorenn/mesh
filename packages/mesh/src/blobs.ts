@@ -196,7 +196,9 @@ export interface BlobStore {
    *  `BlobError('too_large')` when the store has no room for it. */
   writer(size: number, mime: string): BlobWriter;
   /** Which blobs saved document `doc` of this peer's home refers to, all of
-   *  them, held already or not; none: it doesn't any more, or was removed.
+   *  them, held already or not; none: it doesn't any more. A removed one counts
+   *  as long as it is kept for an undo, which ends with the process: a store
+   *  that outlasts it has to end those itself.
    *  Said whenever that changes, and when `doc` is loaded, but not when it is
    *  only unloaded. Keep a blob as long as some document refers to it, then for
    *  its lifetime as any other. A store that outlasts the process keeps this
@@ -962,10 +964,10 @@ export class BlobService implements MeshBlobs {
     f.chain.catch((e) => this.finish(h.rid, e as Error));
   }
 
-  /** Saved document `doc` of this peer's home is (now) this; undefined: gone.
-   *  Its blobs stay here from now on, so the ones that aren't are fetched. */
-  noteDoc(doc: NodeRef, body: unknown): void {
-    const refs = body === undefined ? [] : [...collectBlobRefs(body).keys()].sort();
+  /** Saved document `doc` of this peer's home is (now) this, or was, in a
+   *  removed subtree kept for an undo; none: gone. Its blobs stay here from now on, so the ones that aren't are fetched. */
+  noteDoc(doc: NodeRef, bodies: readonly unknown[]): void {
+    const refs = bodies.length ? [...collectBlobRefs(bodies).keys()].sort() : [];
     const is = refs.join(' ');
     if (is === (this.referred.get(doc.id)?.is ?? '')) return;
     if (is) this.referred.set(doc.id, { doc, is });

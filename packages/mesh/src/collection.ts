@@ -270,6 +270,10 @@ export interface LocalWrite {
   partOf?: { v?: HLC };
   /** hydration: apply with this restored stamp; never acked; taps skip it. */
   hydrateV?: HLC;
+  /** Those it had to go behind are in. */
+  queued?: boolean;
+  /** What it needs to be decided here was loaded. */
+  loaded?: boolean;
 }
 
 /** A document of a removed subtree, as it was. */
@@ -298,6 +302,8 @@ export interface PeerCore {
   reachable(decider: string): boolean;
   readonly tree: TreeApi;
   cancelPreview(col: Collection<any>, id: string, path: string): void;
+  /** What a persistence tap is told about `change` beside the change. */
+  forTaps(change: AppliedChange<any>): Partial<AppliedChange<any>>;
   /** Is this peer the home of document (rtype, id) — its tree ends at this
    *  peer's home, or at no home this peer can find? */
   isOwnHome(rtype: string, id: string): boolean;
@@ -803,8 +809,10 @@ export class Collection<T extends object> {
 
   /** Changes to saved documents (based on a persisted channel) that
    *  represent NEW committed state — the persistence tap. Layers and documents
-   *  that aren't saved never get here; saving one is an `upsert`. Skips hydration puts (data came FROM the store) and
-   *  local reverts. Runs for local AND remote origins: on the peer that
+   *  that aren't saved never get here; saving one is an `upsert`. Skips
+   *  hydration puts (data came FROM the store) and what a refused set of this
+   *  peer's own home leaves (`commitSet` rolls that back). A write to another
+   *  home that is taken back is told like any change. Runs for local AND remote origins: on the peer that
    *  decides a write, a local (e.g. REST-initiated) write persists exactly
    *  like a remote one. There, a throw refuses the whole set the write
    *  belongs to (MeshPeerConfig.commitSet rolls the host's store back); on
@@ -976,10 +984,21 @@ export class Collection<T extends object> {
     )
       return;
     // What is stored: never a layer shown over it.
-    if (change.doc !== undefined)
-      change = { ...change, doc: this.replica.raw(change.id) };
-    for (const col of [this, ...this.bases])
-      for (const tap of col.taps) tap(change);
+    const cols = [this, ...this.bases].filter((c) => c.taps.length);
+    if (!cols.length) return;
+    change = { ...change, ...this.peer.forTaps(change) };
+    if (change.doc !== undefined) {
+      const { id } = change;
+      change.doc = this.replica.raw(id);
+      change.place = this.replica.placeOf(id);
+      const paths = this.replica.pathStampsOf(id);
+      change.stamps = {
+        v: this.replica.rootStamp(id)!,
+        ...(paths ? { paths } : {}),
+      };
+      change.mountedAt = this.cfg.mountOf && this.peer.mountedAt(this.rtype, id);
+    }
+    for (const col of cols) for (const tap of col.taps) tap(change);
   }
 
   /** @internal Validate the composed document a write would leave behind;
