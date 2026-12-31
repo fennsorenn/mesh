@@ -8,7 +8,7 @@
  * value" with no store-mirroring plumbing.
  *
  * An app provides its peer once (`<MeshProvider peer={peer}>`); components then
- * reach any collection by name (`useCollection('scene_node')`) and bind fields
+ * reach any collection by its model (`useCollection(SceneNode)`) and bind fields
  * to documents (`useMeshField`).
  */
 import {
@@ -28,6 +28,8 @@ import {
   type Collection,
   type MeshPeer,
   type MeshStatus,
+  type ModelClass,
+  type ModelRead,
   type Selector,
   type WriteHandle,
   type WriteOpts,
@@ -183,11 +185,16 @@ export function useMesh(): MeshPeer {
   return peer;
 }
 
-/** A collection of the provided peer, by name. */
-export function useCollection<T extends object = Record<string, unknown>>(
+/** A collection of the provided peer, typed by its model class (by name: of
+ *  untyped documents). */
+export function useCollection<C extends ModelClass>(
+  model: C
+): Collection<ModelRead<C>>;
+export function useCollection(
   rtype: string
-): Collection<T> {
-  return useMesh().collection<T>(rtype);
+): Collection<Record<string, unknown>>;
+export function useCollection(model: string | ModelClass): Collection<any> {
+  return useMesh().collection(model as ModelClass);
 }
 
 /** Whether a committed write to `col` can be decided right now (its authority

@@ -4,6 +4,7 @@ import type { ModelDecl } from '../src/collection.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import { atHome, home, RUCD } from './grantShapes.js';
+import { declare, colOf } from './declare.js';
 
 interface Doc {
   id: string;
@@ -15,8 +16,8 @@ const GROUPS: Record<string, ModelDecl<any>> = {
 };
 const group = (id: string) => ({ parent: { rtype: 'group', id } });
 const cols = (p: MeshPeer) => ({
-  groups: p.collection<Doc>('group'),
-  items: p.collection<Doc>('item'),
+  groups: colOf<Doc>(p, 'group'),
+  items: colOf<Doc>(p, 'item'),
 });
 const under = (p: MeshPeer, id: string) =>
   p.tree
@@ -25,7 +26,7 @@ const under = (p: MeshPeer, id: string) =>
     .map((c) => c.id);
 
 function solo() {
-  const p = createMeshPeer({ identity: { peerId: 'S' }, models: GROUPS });
+  const p = createMeshPeer({ identity: { peerId: 'S' }, models: declare(GROUPS) });
   return { p, ...cols(p) };
 }
 
@@ -33,7 +34,7 @@ function solo() {
 async function pair(models = GROUPS) {
   const l = createLoopbackPair('S', 'S#t');
   const mk = (peerId: string, end: typeof l.a) =>
-    createMeshPeer({ identity: { peerId }, models, transports: [end] });
+    createMeshPeer({ identity: { peerId }, models: declare(models), transports: [end] });
   const s = mk('S', l.a);
   const t = mk('S#t', l.b);
   const at = { s: cols(s), t: cols(t) };

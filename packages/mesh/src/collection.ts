@@ -7,13 +7,22 @@
  * and observer notification.
  *
  * Documents must carry a string `id` field — it is the replica key.
+ *
+ * A model another one extends has a collection that also shows the documents
+ * of the models extending it, each as what it was created as. There is one
+ * replica per type: a write through any collection that shows a document goes
+ * to the one of its own type, and happens once.
  */
 import type { HLC, NodeRef } from './sync.js';
 import type { HlcClock } from './clock.js';
 import type { ChannelRegistry } from './channels.js';
 import { Replica, type AppliedChange, type ApplyMeta } from './replica.js';
 import type { DocOp } from './wire.js';
-import type { FieldDecl } from './model.js';
+import {
+  DEFAULT_CHANNELS,
+  modelTypeOf,
+  type FieldDecl,
+} from './model.js';
 import type { Place, TreeApi } from './containment.js';
 
 export type WriteOutcome =
@@ -110,6 +119,11 @@ export interface StoreView {
 /** What every peer knows about a document type: declared once, shared by all
  *  peers that open the collection (see {@link MeshPeerConfig.models}). */
 export interface ModelDecl<T extends object = Record<string, unknown>> {
+  /** The type of the model this one extends (model.ts). */
+  base?: string;
+  /** No document of this type itself: only a base for others. Creating one
+   *  is refused, on every peer. */
+  abstract?: boolean;
   /** The types a document of this one may sit under. A document's parent
    *  is mesh-managed: given at `create`, read through `peer.tree`, never an
    *  app field. A create or move under any other type is refused. Default:
@@ -186,6 +200,13 @@ export interface LoadRequest {
 }
 
 export type CollectionConfig<T extends object> = ModelDecl<T>;
+
+/** Part of a document, at any depth ({@link Collection.update}). */
+export type DocPatch<T> = T extends readonly unknown[]
+  ? T
+  : T extends object
+    ? { [K in keyof T]?: DocPatch<T[K]> }
+    : T;
 
 export type Selector = string | { subtree: string } | '**';
 
@@ -279,11 +300,13 @@ export interface PeerCore {
   lazyRead?(rtype: string, id: string, hit: boolean): void;
   /** Lazy loading: something listed below `id`. */
   lazyList?(id: string): void;
-  lazyEnsure?(
-    rtype: string,
-    id: string,
-    scope: 'node' | 'subtree'
-  ): Promise<void>;
+  /** Lazy loading: is it open whether there is a document `id` of this type
+   *  in our tree (not in memory, not known to be absent)? */
+  lazyUnknown?(rtype: string, id: string): boolean;
+  /** Lazy loading: load the document `id`, which is of one of `rtypes`. */
+  lazyFind?(rtypes: string[], id: string): Promise<void>;
+  /** Is a set of writes open (`batch`)? */
+  readonly inSet?: boolean;
   lazyIsLoading?(id: string): boolean;
   lazyIsComplete?(id: string): boolean;
 }
@@ -294,8 +317,8 @@ interface Observer<T> {
 }
 
 export class Collection<T extends object> {
-  /** @internal */
-  readonly replica = new Replica<T>();
+  /** @internal The documents of this type itself. */
+  readonly replica: Replica<T>;
   /** @internal */
   readonly retainedChannel: string | undefined;
   /** @internal */
@@ -306,15 +329,72 @@ export class Collection<T extends object> {
    *  until it changes, so an instance is the same object until then. */
   private readonly instances = new WeakMap<object, T>();
   private readonly asInstances: boolean;
+  /** The collections whose documents this one shows: itself, and those of
+   *  the models that extend its own. */
+  private readonly members: Collection<any>[] = [this];
+  /** Those that show this one's documents too. */
+  private readonly bases: Collection<any>[] = [];
 
   constructor(
     private readonly peer: PeerCore,
     readonly rtype: string,
     readonly cfg: CollectionConfig<T>
   ) {
-    this.allowedChannels = cfg.channels ?? ['committed', 'preview'];
+    this.replica = new Replica<T>(rtype);
+    this.allowedChannels = cfg.channels ?? DEFAULT_CHANNELS;
     this.retainedChannel = peer.channels.retainedOf(this.allowedChannels);
     this.asInstances = !!cfg.instances && !!cfg.ctor;
+  }
+
+  /** @internal This one's model extends `base`'s. */
+  extend(base: Collection<any>): void {
+    this.bases.push(base);
+    base.members.push(this);
+  }
+
+  /** The collection of the type document `id` is, among those shown here;
+   *  undefined when none has (or had) it. */
+  private holder(id: string): Collection<any> | undefined {
+    if (this.members.length === 1) return this;
+    return (
+      this.members.find((m) => m.replica.has(id)) ??
+      this.members.find((m) => m.replica.isTombstoned(id))
+    );
+  }
+
+  /** The types shown here. */
+  private rtypes(): string[] {
+    return this.members.map((m) => m.rtype);
+  }
+
+  /** Issue a write to `id` in the collection of its own type. What is not in
+   *  memory is loaded first, to know which that is; in a set of writes, which
+   *  can't wait, it is refused like any write to what is not loaded. */
+  private on(
+    id: string,
+    write: (col: Collection<any>) => WriteHandle
+  ): WriteHandle {
+    const held = this.holder(id);
+    if (held) return write(held);
+    const open = this.members.filter((m) => this.peer.lazyUnknown?.(m.rtype, id));
+    if (!open.length) return write(this);
+    if (this.peer.inSet) return write(open[0]);
+    return {
+      ack: this.peer.lazyFind!(this.rtypes(), id).then(
+        () => write(this.holder(id) ?? this).ack,
+        () => write(open[0]).ack
+      ),
+    };
+  }
+
+  /** Where a new document goes: an instance of a model class is of that
+   *  model's type, anything else of this collection's. */
+  private memberFor(doc: unknown): Collection<any> {
+    const rtype = modelTypeOf(doc);
+    if (rtype === undefined) return this;
+    const m = this.members.find((x) => x.rtype === rtype);
+    if (!m) throw new Error(`${this.rtype}: a '${rtype}' does not go here`);
+    return m;
   }
 
   // --- reads -----------------------------------------------------------------
@@ -323,14 +403,20 @@ export class Collection<T extends object> {
    *  miss starts loading it, and observers of `id` hear when it arrives;
    *  `isLoading(id)` tells "loading" from "absent", `load(id)` waits. */
   get(id: string): T | undefined {
-    const doc = this.replica.get(id);
-    this.peer.lazyRead?.(this.rtype, id, doc !== undefined);
-    return this.out(doc);
+    const m = this.holder(id);
+    if (!m) {
+      if (this.members.some((x) => this.peer.lazyUnknown?.(x.rtype, id)))
+        this.peer.lazyFind!(this.rtypes(), id).catch(() => {});
+      return undefined;
+    }
+    const doc = m.replica.get(id);
+    this.peer.lazyRead?.(m.rtype, id, doc !== undefined);
+    return m.out(doc);
   }
 
   /** Load the document if needed, then read it. */
   async load(id: string): Promise<T | undefined> {
-    await this.peer.lazyEnsure?.(this.rtype, id, 'node');
+    await this.peer.lazyFind?.(this.rtypes(), id);
     return this.get(id);
   }
 
@@ -346,26 +432,31 @@ export class Collection<T extends object> {
   }
 
   all(): T[] {
-    return this.replica.ids().map((id) => this.out(this.replica.get(id)) as T);
+    return this.members.flatMap((m) =>
+      m.replica.ids().map((id) => m.out(m.replica.get(id)) as T)
+    );
   }
 
   /** Direct children of `id` in this collection, in sibling order. */
   children(id: string): T[] {
     this.peer.lazyList?.(id);
-    return this.peer.tree
-      .children(id, this.rtype)
-      .map((c) => this.out(this.replica.get(c.id)))
-      .filter((d): d is T => d !== undefined);
+    return this.docsOf(this.peer.tree.children(id));
   }
 
   /** Docs of THIS collection within the (cross-type) subtree under `rootId`,
    *  including the root itself when it belongs to this collection. */
   subtree(rootId: string): T[] {
     this.peer.lazyList?.(rootId);
-    return this.peer.tree
-      .subtree(rootId)
-      .map((d) => this.out(this.replica.get(d.id)))
-      .filter((d): d is T => d !== undefined);
+    return this.docsOf(this.peer.tree.subtree(rootId));
+  }
+
+  /** The documents of `refs` that belong to this collection. */
+  private docsOf(refs: NodeRef[]): T[] {
+    return refs.flatMap((r) => {
+      const m = this.members.find((x) => x.rtype === r.rtype);
+      const doc = m?.out(m.replica.get(r.id)) as T | undefined;
+      return doc === undefined ? [] : [doc];
+    });
   }
 
   /** What a read hands out: the document, or with instances on, the
@@ -385,7 +476,8 @@ export class Collection<T extends object> {
    *  Anything else passes through. */
   private plain(value: unknown): unknown {
     const ctor = this.cfg.ctor;
-    if (!ctor || !(value instanceof ctor)) return value;
+    if (!ctor || (!(value instanceof ctor) && modelTypeOf(value) === undefined))
+      return value;
     const src = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     const names = this.cfg.fields?.length
@@ -399,42 +491,49 @@ export class Collection<T extends object> {
 
   /** Put `doc` into the tree: under `opts.parent` (default: the home), at
    *  the given position (default: last). Creating an id that exists replaces
-   *  the document, and moves it only if `opts` says where to. */
+   *  the document, and moves it only if `opts` says where to. It is of this
+   *  collection's own type; an instance of a model that extends it is of
+   *  that one's. */
   create(doc: T, opts?: WriteOpts & PlaceOpts): WriteHandle {
-    return this.peer.localWrite(this, {
+    const m = this.memberFor(doc);
+    return this.peer.localWrite(m, {
       op: 'upsert',
       id: this.idOf(doc),
-      data: this.plain(doc),
+      data: m.plain(doc),
       at: placeOpts(opts),
-      channel: this.writeChannel(opts),
+      channel: m.writeChannel(opts),
       undo: opts?.undo,
       to: opts?.to,
     });
   }
 
   /** Merge-patch: leaves of `partial` are applied under one stamp. */
-  update(id: string, partial: object, opts?: WriteOpts): WriteHandle {
-    return this.peer.localWrite(this, {
-      op: 'patch',
-      id,
-      data: this.plain(partial),
-      channel: this.writeChannel(opts),
-      undo: opts?.undo,
-      to: opts?.to,
-    });
+  update(id: string, partial: DocPatch<T>, opts?: WriteOpts): WriteHandle {
+    return this.on(id, (m) =>
+      this.peer.localWrite(m, {
+        op: 'patch',
+        id,
+        data: m.plain(partial),
+        channel: m.writeChannel(opts),
+        undo: opts?.undo,
+        to: opts?.to,
+      })
+    );
   }
 
   /** Dotted-path write. `path === ''` replaces the whole doc. */
   set(id: string, path: string, value: unknown, opts?: WriteOpts): WriteHandle {
-    return this.peer.localWrite(this, {
-      op: path === '' ? 'upsert' : 'patch',
-      id,
-      path: path === '' ? undefined : path,
-      data: path === '' ? this.plain(value) : value,
-      channel: this.writeChannel(opts),
-      undo: opts?.undo,
-      to: opts?.to,
-    });
+    return this.on(id, (m) =>
+      this.peer.localWrite(m, {
+        op: path === '' ? 'upsert' : 'patch',
+        id,
+        path: path === '' ? undefined : path,
+        data: path === '' ? m.plain(value) : value,
+        channel: m.writeChannel(opts),
+        undo: opts?.undo,
+        to: opts?.to,
+      })
+    );
   }
 
   /** Put `id` somewhere else, with everything below it: under `to.parent`,
@@ -444,18 +543,20 @@ export class Collection<T extends object> {
    *  (`ctx.parent`), and it can be undone. It stays in its home's tree
    *  (`cross-home` otherwise). Fields written meanwhile are untouched. */
   move(id: string, to: PlaceOpts, opts?: { undo?: boolean }): WriteHandle {
-    return this.peer.localWrite(this, {
-      op: 'move',
-      id,
-      at: {
-        parent: to.parent,
-        at: to.at,
-        before: to.before,
-        after: to.after,
-      },
-      channel: this.requireRetained('move'),
-      undo: opts?.undo,
-    });
+    return this.on(id, (m) =>
+      this.peer.localWrite(m, {
+        op: 'move',
+        id,
+        at: {
+          parent: to.parent,
+          at: to.at,
+          before: to.before,
+          after: to.after,
+        },
+        channel: m.requireRetained('move'),
+        undo: opts?.undo,
+      })
+    );
   }
 
   /** Send `data` to one participant on an unstamped channel (default
@@ -479,7 +580,8 @@ export class Collection<T extends object> {
   reply(change: AppliedChange<T>, data: unknown): void {
     if (!change.request)
       throw new Error(`${this.rtype}: change is not a request`);
-    this.peer.localWrite(this, {
+    const m = this.members.find((x) => x.rtype === change.rtype) ?? this;
+    this.peer.localWrite(m, {
       op: 'upsert',
       id: change.id,
       data,
@@ -495,13 +597,15 @@ export class Collection<T extends object> {
    *  is needed. Undo brings the persisted documents back from the home;
    *  runtime ones stay gone until their writer sets them again. */
   remove(id: string, opts?: WriteOpts): WriteHandle {
-    return this.peer.localWrite(this, {
-      op: 'remove',
-      id,
-      channel: this.writeChannel(opts),
-      undo: opts?.undo,
-      to: opts?.to,
-    });
+    return this.on(id, (m) =>
+      this.peer.localWrite(m, {
+        op: 'remove',
+        id,
+        channel: m.writeChannel(opts),
+        undo: opts?.undo,
+        to: opts?.to,
+      })
+    );
   }
 
   /** Hydrate one doc with its restored stamp (durable peers, boot).
@@ -515,15 +619,16 @@ export class Collection<T extends object> {
     opts: { v: HLC; paths?: Record<string, HLC>; place?: Place }
   ): void {
     const id = this.idOf(doc);
-    this.peer.localWrite(this, {
+    const m = this.memberFor(doc);
+    this.peer.localWrite(m, {
       op: 'upsert',
       id,
-      data: this.plain(doc),
-      channel: this.requireRetained('put'),
+      data: m.plain(doc),
+      channel: m.requireRetained('put'),
       hydrateV: opts.v,
       place: opts.place,
     });
-    if (opts.paths) this.replica.restorePathStamps(id, opts.v, opts.paths);
+    if (opts.paths) m.replica.restorePathStamps(id, opts.v, opts.paths);
   }
 
   /** Hydrate one tombstone with its restored stamp. `ancestors` (nearest
@@ -573,7 +678,10 @@ export class Collection<T extends object> {
    *  - `op: 'remove', tombstoneCleared: true` — only a tombstone was
    *    forgotten (no document was held). Delete the stored tombstone.
    *  - `op: 'remove', cached: true` — a real removal of a document of
-   *    another home: store no tombstone for it. */
+   *    another home: store no tombstone for it.
+   *
+   *  Like observers, a base model's taps get the documents of the models
+   *  that extend it too (`AppliedChange.rtype` tells them apart). */
   onCommitted(cb: (change: AppliedChange<T>) => void): () => void {
     this.taps.push(cb);
     return () => {
@@ -585,7 +693,8 @@ export class Collection<T extends object> {
   /** Can a committed write be decided right now: does this peer decide it,
    *  or is there a link toward the peer that does? */
   canWrite(id?: string): boolean {
-    return this.peer.reachable(this.peer.deciderFor(this, id));
+    const m = (id !== undefined && this.holder(id)) || this;
+    return this.peer.reachable(this.peer.deciderFor(m, id));
   }
 
   // --- internal (peer-facing) ---------------------------------------------------
@@ -682,6 +791,7 @@ export class Collection<T extends object> {
       if (hadTomb)
         this.safeTaps({
           op: 'remove',
+          rtype: this.rtype,
           id,
           origin: meta.origin,
           channel: meta.channel,
@@ -721,7 +831,8 @@ export class Collection<T extends object> {
     // What is stored: never a preview shown over it.
     if (change.doc !== undefined)
       change = { ...change, doc: this.replica.raw(change.id) };
-    for (const tap of this.taps) tap(change);
+    for (const col of [this, ...this.bases])
+      for (const tap of col.taps) tap(change);
   }
 
   /** @internal Validate the composed document a write would leave behind;
@@ -758,12 +869,16 @@ export class Collection<T extends object> {
     above: ReadonlySet<string>,
     by: AppliedChange<any>
   ): void {
-    const obs = this.observers.filter(
-      (o) => typeof o.sel === 'object' && above.has(o.sel.subtree)
+    const obs = [this, ...this.bases].flatMap((c) =>
+      c.observers.filter(
+        (o: Observer<any>) =>
+          typeof o.sel === 'object' && above.has(o.sel.subtree)
+      )
     );
     if (!obs.length) return;
     const change: AppliedChange<T> = {
       op: 'move',
+      rtype: this.rtype,
       id,
       doc: this.out(this.replica.get(id)),
       place: this.replica.placeOf(id),
@@ -780,6 +895,10 @@ export class Collection<T extends object> {
   notify(change: AppliedChange<T>, preChain?: string[]): void {
     if (this.asInstances && change.doc !== undefined)
       change = { ...change, doc: this.out(change.doc) };
+    for (const col of [this, ...this.bases]) col.tell(change, preChain);
+  }
+
+  private tell(change: AppliedChange<T>, preChain?: string[]): void {
     for (const o of [...this.observers]) {
       if (o.sel === '**') o.cb(change);
       else if (typeof o.sel === 'string') {

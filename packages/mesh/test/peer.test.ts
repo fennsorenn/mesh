@@ -9,7 +9,14 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { Collection } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
-import { home, homeParent, RUCD, placed } from './grantShapes.js';
+import { home, homeParent, RUCD, placed, placedModels } from './grantShapes.js';
+import { colOf, type Decls } from './declare.js';
+
+const TYPES: Decls = {
+  node: {},
+  stream: { channels: ['preview'], parents: ['node'] },
+};
+const MODELS = placedModels(TYPES);
 
 interface Node {
   id: string;
@@ -57,21 +64,20 @@ function rig(opts?: {
 }): Rig {
   const lb = createLoopbackPair('A', 'B');
   const a = createMeshPeer({
+    models: placedModels({ ...TYPES, node: { validate: opts?.validateA } }),
     identity: { peerId: 'A' },
     transports: [opts?.ackDelayMs ? delayAcks(lb.a, opts.ackDelayMs) : lb.a],
     ackTimeoutMs: 60,
   });
   const b = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'B' },
     transports: [lb.b],
     ackTimeoutMs: 60,
   });
   const parent = (n: Node) =>
     n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
-  const na = placed<Node>(a, 'node', {
-    parent,
-    validate: opts?.validateA,
-  });
+  const na = placed<Node>(a, 'node', { parent });
   const nb = placed<Node>(b, 'node', { parent });
 
   const db = new Map<string, Node>();
@@ -317,8 +323,8 @@ describe('mesh peer pair', () => {
 
   it('ungranted peers get nothing: no source, no data', async () => {
     const lb = createLoopbackPair('A', 'C');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const c = createMeshPeer({ identity: { peerId: 'C' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const c = createMeshPeer({ models: MODELS, identity: { peerId: 'C' }, transports: [lb.b] });
     // Both hang off A's home: C's write is A's to decide.
     const na = placed<Node>(a, 'node', { parent: homeParent('A') });
     const nc = placed<Node>(c, 'node', { parent: homeParent('A') });
@@ -355,8 +361,8 @@ describe('mesh peer pair', () => {
 describe('one-way place (read grant + subscribe, no write rights)', () => {
   function placeRig() {
     const lb = createLoopbackPair('O', 'R');
-    const o = createMeshPeer({ identity: { peerId: 'O' }, transports: [lb.a] });
-    const r = createMeshPeer({ identity: { peerId: 'R' }, transports: [lb.b] });
+    const o = createMeshPeer({ models: MODELS, identity: { peerId: 'O' }, transports: [lb.a] });
+    const r = createMeshPeer({ models: MODELS, identity: { peerId: 'R' }, transports: [lb.b] });
     const parent = (n: Node) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('O');
     const no = placed<Node>(o, 'node', { parent });
@@ -396,20 +402,19 @@ describe('one-way place (read grant + subscribe, no write rights)', () => {
 describe('pure-stream collections (preview-only, routed by containment)', () => {
   it("frames under a node ride subtree subscriptions", async () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [lb.b] });
     const parent = (n: Node) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
     const na = placed<Node>(a, 'node', { parent });
     placed<Node>(b, 'node', { parent });
-    const STREAM = { channels: ['preview'], parents: ['node'] };
     interface Frame {
       id: string;
       kind: string;
       [k: string]: unknown;
     }
-    const sa = a.collection<Frame>('stream', STREAM);
-    const sb = b.collection<Frame>('stream', STREAM);
+    const sa = colOf<Frame>(a, 'stream');
+    const sb = colOf<Frame>(b, 'stream');
     const under = (id: string) => ({
       channel: 'preview',
       parent: { rtype: 'node', id },
@@ -457,9 +462,18 @@ describe('relay carries the validated (localized) doc to subscribers', () => {
     // re-scoped projectId, not A's.
     const ab = createLoopbackPair('A', 'B');
     const bt = createLoopbackPair('B', 'T');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [ab.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [ab.b] });
-    const t = createMeshPeer({ identity: { peerId: 'T' }, transports: [bt.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [ab.a] });
+    const b = createMeshPeer({
+      models: placedModels({
+        ...TYPES,
+        node: {
+          validate: (data) => ({ ...(data as Doc), projectId: 'B-proj' }),
+        },
+      }),
+      identity: { peerId: 'B' },
+      transports: [ab.b],
+    });
+    const t = createMeshPeer({ models: MODELS, identity: { peerId: 'T' }, transports: [bt.b] });
     b.addTransport(bt.a);
 
     interface Doc {
@@ -472,10 +486,7 @@ describe('relay carries the validated (localized) doc to subscribers', () => {
       d.parentId ? { rtype: 'node', id: d.parentId } : home('A');
     const na = placed<Doc>(a, 'node', { parent });
     // B re-scopes every incoming doc's projectId to 'B-proj' (the collab localize).
-    const nb = placed<Doc>(b, 'node', {
-      parent,
-      validate: (data) => ({ ...(data as Doc), projectId: 'B-proj' }),
-    });
+    const nb = placed<Doc>(b, 'node', { parent });
     const nt = placed<Doc>(t, 'node', { parent });
 
     // A grants B (collab subtree), B grants T (its tab — full rights).
@@ -515,8 +526,9 @@ describe('peer clock sync', () => {
   it('converges on an injected skew and translates timestamps both ways', async () => {
     const lb = createLoopbackPair('A', 'B');
     const SKEW = 5000; // B's wall clock runs 5s ahead of A's
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
     const b = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'B' },
       transports: [lb.b],
       now: () => Date.now() + SKEW,
@@ -539,7 +551,7 @@ describe('peer clock sync', () => {
 
   it('falls back to offset 0 for unknown peers', () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
     expect(a.clockOffset('nobody')).toBe(0);
     expect(a.toLocalTime('nobody', 123)).toBe(123);
     a.close();
@@ -562,8 +574,8 @@ describe('tombstone scoping + epoch reset', () => {
 
   it("a snapshot's out-of-scope tombstones can't kill docs of another subtree", async () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [lb.b] });
     const na = placed<Node>(a, 'node', { parent });
     const nb = placed<Node>(b, 'node', { parent });
 
@@ -595,8 +607,8 @@ describe('tombstone scoping + epoch reset', () => {
 
   it('in-scope snapshot tombstones still propagate (offline-delete reconcile)', async () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [lb.b] });
     const na = placed<Node>(a, 'node', { parent });
     const nb = placed<Node>(b, 'node', { parent });
 
@@ -622,7 +634,7 @@ describe('tombstone scoping + epoch reset', () => {
 
   it('clearTombstone voids a deletion so older-stamped state applies again', () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
     const na = placed<Node>(a, 'node', { parent });
 
     na.put(
@@ -653,12 +665,13 @@ describe('snapshot relay (subscribe-through topology)', () => {
     // subscribes to O. O's snapshot must flow through to T.
     const st = createLoopbackPair('S', 'S#t');
     const so = createLoopbackPair('S', 'O');
-    const s = createMeshPeer({ identity: { peerId: 'S' }, transports: [st.a] });
+    const s = createMeshPeer({ models: MODELS, identity: { peerId: 'S' }, transports: [st.a] });
     const t = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S#t' },
       transports: [st.b],
     });
-    const o = createMeshPeer({ identity: { peerId: 'O' }, transports: [so.b] });
+    const o = createMeshPeer({ models: MODELS, identity: { peerId: 'O' }, transports: [so.b] });
     s.addTransport(so.a);
 
     const parent = (n: Node) =>
@@ -700,8 +713,8 @@ describe('snapshot relay (subscribe-through topology)', () => {
 describe('subtree-scoped collab (grant on a root, not the rtype)', () => {
   it('admits creates of brand-new children under the granted subtree', async () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [lb.b] });
     const parent = (n: Node) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('A');
     const na = placed<Node>(a, 'node', { parent });

@@ -25,6 +25,7 @@ import type {
 } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
 import { home, homeParent, RUCD } from './grantShapes.js';
+import { declare, colOf } from './declare.js';
 
 interface Doc {
   id: string;
@@ -137,7 +138,7 @@ function world(
   const net = new DirectNet(opts.directMs ?? 2);
   const s = createMeshPeer({
     identity: { peerId: 'S' },
-    models,
+    models: declare(models),
     transports: [],
     directSiblings: true,
     ...opts.server,
@@ -157,8 +158,8 @@ function world(
     types: ['locked'],
     rights: { read: true },
   });
-  s.collection<Doc>('doc');
-  s.collection<Doc>('locked');
+  colOf<Doc>(s, 'doc');
+  colOf<Doc>(s, 'locked');
   const tab = (name: string) => {
     const id = `S#${name}`;
     const lb = createLoopbackPair('S', id, { delayMs: opts.legMs ?? 15 });
@@ -166,15 +167,15 @@ function world(
     s.addTransport(lb.a);
     const p = createMeshPeer({
       identity: { peerId: id },
-      models,
+      models: declare(models),
       transports: [lb.b, net.transport()],
       ...opts.tab,
     });
     peers.push(p);
     return {
       peer: p,
-      docs: p.collection<Doc>('doc'),
-      locked: p.collection<Doc>('locked'),
+      docs: colOf<Doc>(p, 'doc'),
+      locked: colOf<Doc>(p, 'locked'),
     };
   };
   const a = tab('a');

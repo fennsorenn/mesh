@@ -104,8 +104,10 @@ import {
   type DirectSiblingsConfig,
 } from './siblings.js';
 import {
-  isModelClass,
+  compileModels,
+  declarationHash,
   modelOf,
+  sameModel,
   type ModelClass,
   type ModelRead,
 } from './model.js';
@@ -120,10 +122,12 @@ import {
 
 export interface MeshPeerConfig {
   identity: { peerId: string; displayName?: string };
-  /** Document types, declared once and shared by every peer (typically from
-   *  app-wide shared code). `collection(rtype)` opens a declared type; what a
-   *  peer passes there is added on top (its own checks). */
-  models?: Record<string, ModelDecl<any>> | readonly ModelClass[];
+  /** The document types, declared once and shared by every peer (typically
+   *  from app-wide shared code): classes decorated with `@model` (model.ts).
+   *  All of them are open from the start; there are no others. What only
+   *  this peer adds to a type (its own checks, a loader) it declares in a
+   *  subclass without `@model`, listed in place of the shared class. */
+  models?: readonly ModelClass[];
   /** Loads what a lazy type's model does not load itself (see lazy.ts and
    *  dev-notes/plans/lazy-types.md). A peer with no loader and no model
    *  `load` never loads: lazy data reaches it through subscriptions. */
@@ -135,13 +139,14 @@ export interface MeshPeerConfig {
    *  model.ts); a model's own `instances` option overrides this. Default
    *  false: plain objects. */
   instances?: boolean;
-  /** Channels beyond the built-in four, declared once like the models. */
+  /** Channels beyond the built-in four, declared once like the models: every
+   *  peer needs the same ones. */
   channels?: Record<string, ChannelProps>;
   transports?: MeshTransport[];
-  /** Version of the application's models (and channels), declared next to
-   *  them and bumped by hand on any change an older peer would misread. Both
-   *  ends of a link must state the same one, like the mesh protocol; peers
-   *  upgrade together. Default `'0'`. */
+  /** The app's own part of what both ends of a link must agree on. The mesh
+   *  compares a hash of the declarations itself (`models`, `channels`), so
+   *  this is only for a change the hash can't see: what a value means, what
+   *  a check lets through. Default `''`. */
   modelsVersion?: string | number;
   /** Guarded-write ack timeout (ms) before the recency-gated local revert. */
   ackTimeoutMs?: number;
@@ -323,7 +328,8 @@ class SetRefused extends Error {}
 export interface MeshIncompatible {
   id: string;
   /** `protocol`: another mesh version (or one from before the version message);
-   *  `models`: same mesh, other application models. */
+   *  `models`: same mesh, other declarations (`models`, `channels`) or
+   *  another `modelsVersion`. */
   reason: 'protocol' | 'models';
   /** What it said, when it said anything. */
   theirs?: { protocol: number; models: string };
@@ -551,6 +557,8 @@ export class MeshPeer implements PeerCore {
   private readonly collections = new Map<string, AnyCollection>();
   /** The declared models by type, from `MeshPeerConfig.models` in either
    *  form. */
+  /** Of our declarations: what a peer we talk to must have too. */
+  private readonly modelsHash: string;
   private readonly models: Map<string, ModelDecl<any>>;
   /** Lazy loading state (lazy.ts); inert without a loader or model load. */
   private readonly lazyState: Lazy;
@@ -741,7 +749,7 @@ export class MeshPeer implements PeerCore {
     this.models = compileModels(cfg.models);
     this.lazyState = new Lazy(
       {
-        modelOf: (rtype) => this.collections.get(rtype)?.cfg ?? this.models.get(rtype),
+        modelOf: (rtype) => this.collections.get(rtype)?.cfg,
         holds: (rtype, id) => {
           const r = this.collections.get(rtype)?.replica;
           return !!r && (r.has(id) || r.isTombstoned(id));
@@ -759,8 +767,14 @@ export class MeshPeer implements PeerCore {
     for (const builtin of [HOME_RTYPE, SHARE_RTYPE])
       if (this.models.has(builtin))
         throw new Error(`'${builtin}' is a built-in mesh type`);
+    this.modelsHash = declarationHash(
+      this.models,
+      this.channels.all(),
+      String(cfg.modelsVersion ?? '')
+    );
+    this.openCollections();
     const displayName = cfg.identity.displayName;
-    this.collection<HomeDoc>(HOME_RTYPE).put(
+    this.collection(HOME_RTYPE).put(
       {
         id: this.id,
         kind: participantServer(this.id) === this.id ? 'server' : 'client',
@@ -768,8 +782,7 @@ export class MeshPeer implements PeerCore {
       },
       { v: this.clock.tick(), place: { parent: null, order: '' } }
     );
-    // What other homes share with this peer (see share.ts).
-    this.collection(SHARE_RTYPE);
+    if (this.upstream) this.issueHomeGrant();
     const sib = cfg.directSiblings
       ? {
           ...SIBLING_DEFAULTS,
@@ -812,7 +825,7 @@ export class MeshPeer implements PeerCore {
 
   /** This peer's home document (see home.ts). */
   home(): HomeDoc {
-    return this.collection<HomeDoc>(HOME_RTYPE).get(this.id)!;
+    return this.collection(HOME_RTYPE).get(this.id)!;
   }
 
   /** Attach (and start) an additional transport — for links that only come up
@@ -850,68 +863,51 @@ export class MeshPeer implements PeerCore {
 
   // --- public API ----------------------------------------------------------------
 
-  channel(name: string, props: ChannelProps): void {
-    this.channels.define(name, props);
-  }
-
   /** Content-addressed bytes on the mesh links (see blobs.ts). */
   get blobs(): MeshBlobs {
     return this.blobService;
   }
 
-  /** The collection for `rtype`, opening it on first use. A type declared in
-   *  `models` brings its declaration; `local` adds what only this peer
-   *  contributes, and can only be given when the collection is opened. A
-   *  local `validate` runs after the declared one, on its result. */
-  collection<C extends ModelClass>(
-    model: C,
-    local?: CollectionConfig<ModelRead<C>>
-  ): Collection<ModelRead<C>>;
-  collection<T extends object>(
-    rtype: string,
-    local?: CollectionConfig<T>
-  ): Collection<T>;
-  collection<T extends object>(
-    which: string | ModelClass,
-    local?: CollectionConfig<T>
-  ): Collection<T> {
-    // A class opens its type: the peer's declared model of that type if it
-    // has one (say a backend subclass adding `load`), else the class itself.
-    let rtype: string;
-    let fromClass: ModelDecl<T> | undefined;
-    if (typeof which === 'string') rtype = which;
-    else ({ rtype, decl: fromClass } = modelOf(which));
-    const open = this.collections.get(rtype);
-    if (open) {
-      if (local) throw new Error(`collection '${rtype}' already defined`);
-      return open as unknown as Collection<T>;
-    }
-    local ??= {};
-    // `home` and `share` are the mesh's own types (see home.ts, share.ts),
-    // never app models.
-    const model = (
-      rtype === HOME_RTYPE
-        ? HOME_MODEL
-        : rtype === SHARE_RTYPE
-          ? SHARE_MODEL
-          : (this.models.get(rtype) ?? fromClass)
-    ) as ModelDecl<T> | undefined;
-    const cfg: CollectionConfig<T> = { ...model, ...local };
-    cfg.instances ??= this.cfg.instances ?? false;
-    if (model?.validate && local.validate) {
-      const shared = model.validate;
-      const own = local.validate;
-      cfg.validate = (doc, ctx) => own(shared(doc, ctx), ctx);
-    }
-    const col = new Collection<T>(this, rtype, cfg);
-    this.collections.set(rtype, col as unknown as AnyCollection);
-    if (col.retainedChannel) {
-      // What the home grant and the cached tab homes cover follows the
-      // retained types open here.
-      if (this.upstream) this.issueHomeGrant();
-      else for (const tab of [...this.tabHomes.keys()]) this.syncTabHome(tab);
-    }
+  /** The collection of a model: its documents, and those of the models that
+   *  extend it. Typed by the class; by name, of untyped documents. The types
+   *  are the declared ones (`MeshPeerConfig.models`) and the mesh's own `home`
+   *  and `share`; any other throws. */
+  collection(rtype: typeof HOME_RTYPE): Collection<HomeDoc>;
+  collection(rtype: typeof SHARE_RTYPE): Collection<ShareDoc>;
+  collection(rtype: string): Collection<Record<string, unknown>>;
+  collection<C extends ModelClass>(model: C): Collection<ModelRead<C>>;
+  collection(which: string | ModelClass): Collection<any> {
+    const rtype = typeof which === 'string' ? which : modelOf(which).rtype;
+    const col = this.collections.get(rtype);
+    if (!col) throw new Error(`type '${rtype}' is not declared in models`);
+    if (typeof which !== 'string' && !sameModel(which, col.cfg.ctor ?? which))
+      throw new Error(`models: '${rtype}' is declared by another class`);
     return col;
+  }
+
+  /** Open every declared type, before anything can arrive for it. */
+  private openCollections(): void {
+    const all: [string, ModelDecl<any>][] = [
+      // The mesh's own types, never app models (see home.ts, share.ts).
+      [HOME_RTYPE, HOME_MODEL],
+      [SHARE_RTYPE, SHARE_MODEL],
+      ...this.models,
+    ];
+    for (const [rtype, decl] of all)
+      this.collections.set(
+        rtype,
+        new Collection<any>(this, rtype, {
+          ...decl,
+          instances: decl.instances ?? this.cfg.instances ?? false,
+        })
+      );
+    for (const col of this.collections.values())
+      for (
+        let base = col.cfg.base;
+        base !== undefined;
+        base = this.models.get(base)?.base
+      )
+        col.extend(this.collections.get(base)!);
   }
 
   /** The id of the grant a participant issues its server on its home. */
@@ -920,39 +916,34 @@ export class MeshPeer implements PeerCore {
   }
 
   /** A participant (a tab) lets its server read its home tree: the home
-   *  document and every retained type open here, at and below its home. The
+   *  document and every retained type, at and below its home. The
    *  server caches that tree while the tab is linked (see syncTabHome), so
    *  what the tab decides in its home (its presence) reaches the server and
-   *  the server's other subscribers. Reissued (same id) as types open. */
+   *  the server's other subscribers. */
   private issueHomeGrant(): void {
     const up = this.upstream;
     if (!up) return;
     const types = [...this.collections]
       .filter(([, c]) => c.retainedChannel)
       .map(([rtype]) => rtype);
-    const g: GrantInput = {
+    this.grantStore.add({
       id: MeshPeer.homeGrantId(this.id),
       grantee: up,
       root: { rtype: HOME_RTYPE, id: this.id },
       types,
       rights: { read: true },
-    };
-    const had = this.grantStore.list().find((x) => x.id === g.id);
-    if (had && sameGrant(had, g)) return;
-    this.grantStore.add(g);
+    });
   }
 
-  /** Single-cell sugar: a one-document collection of `{ id, value }` docs. */
+  /** Single-cell sugar: one document of a model with a `value` field. */
   value<V>(
-    rtype: string,
-    id: string,
-    cfg: CollectionConfig<{ id: string; value: V }> = {}
+    model: ModelClass<{ id: string; value: V }>,
+    id: string
   ): MeshValue<V> {
-    let col = this.collections.get(rtype) as
-      | Collection<{ id: string; value: V }>
-      | undefined;
-    if (!col) col = this.collection<{ id: string; value: V }>(rtype, cfg);
-    return new MeshValue(col, id);
+    return new MeshValue(
+      this.collection(model) as unknown as Collection<{ id: string; value: V }>,
+      id
+    );
   }
 
   /** The whitelist. Nothing is readable or writable by another participant
@@ -2315,6 +2306,8 @@ export class MeshPeer implements PeerCore {
     place: Place,
     live?: LivePlaces
   ): string | undefined {
+    if (col.cfg.abstract)
+      return `abstract: '${id}' has to be of a type that extends '${col.rtype}'`;
     const other = this.index.clash(col.rtype, id);
     if (other !== undefined) return idInUse(col.rtype, id, other);
     const p = place.parent;
@@ -3198,7 +3191,7 @@ export class MeshPeer implements PeerCore {
     if (share && share.holder === this.id) {
       const link = this.links.has(share.home) ? 'up' : 'down';
       if (share.link !== link)
-        this.collection<ShareDoc>(SHARE_RTYPE).update(
+        this.collection(SHARE_RTYPE).update(
           id,
           { link },
           { undo: false }
@@ -3270,7 +3263,7 @@ export class MeshPeer implements PeerCore {
       const offer = share.grants.find((g) => g.offer)?.offer;
       if (offer) share.offer = offer;
     }
-    const col = this.collection<ShareDoc>(SHARE_RTYPE);
+    const col = this.collection(SHARE_RTYPE);
     const gone = col
       .all()
       .filter(
@@ -3919,11 +3912,27 @@ export class MeshPeer implements PeerCore {
     lazy.ensure({ rtype, id }, 'subtree').catch(() => {});
   }
 
-  /** PeerCore: load (rtype, id) now (see Collection.load). */
-  lazyEnsure(rtype: string, id: string, scope: 'node' | 'subtree'): Promise<void> {
-    if (!this.lazyState.active || !this.lazyDecides({ rtype, id }))
-      return Promise.resolve();
-    return this.lazyState.ensure({ rtype, id }, scope);
+  /** PeerCore: load document `id`, of one of `rtypes`, now (see
+   *  Collection.load). */
+  async lazyFind(rtypes: string[], id: string): Promise<void> {
+    if (!this.lazyState.active) return;
+    // Asked for as each type in turn: a loader answers for the type it is
+    // asked for, but may bring the document in as another.
+    for (const rtype of rtypes) {
+      if (!this.lazyDecides({ rtype, id })) continue;
+      await this.lazyState.ensure({ rtype, id }, 'node');
+      if (this.index.has(id)) return;
+    }
+  }
+
+  lazyUnknown(rtype: string, id: string): boolean {
+    return (
+      this.lazyState.needsLoad(rtype, id) && this.lazyDecides({ rtype, id })
+    );
+  }
+
+  get inSet(): boolean {
+    return this.currentSet !== null;
   }
 
   lazyIsLoading(id: string): boolean {
@@ -4576,7 +4585,7 @@ export class MeshPeer implements PeerCore {
     const mine: VersionMsg = {
       t: 'version',
       protocol: MESH_PROTOCOL,
-      models: this.modelsVersion,
+      models: this.modelsHash,
     };
     link.send(mine);
     const early = this.earlyVersion.get(peerId);
@@ -4584,10 +4593,6 @@ export class MeshPeer implements PeerCore {
       this.earlyVersion.delete(peerId);
       this.handleVersion(peerId, early);
     }
-  }
-
-  private get modelsVersion(): string {
-    return String(this.cfg.modelsVersion ?? '0');
   }
 
   /** The other side's version message: open the link if it speaks our versions, else
@@ -4604,7 +4609,7 @@ export class MeshPeer implements PeerCore {
     const theirs = { protocol: msg.protocol, models: String(msg.models) };
     if (
       theirs.protocol !== MESH_PROTOCOL ||
-      theirs.models !== this.modelsVersion
+      theirs.models !== this.modelsHash
     ) {
       this.refuseLink(peerId, {
         id: peerId,
@@ -4622,7 +4627,7 @@ export class MeshPeer implements PeerCore {
     console.warn(
       `[mesh] not talking to ${peerId}: ${why.reason} version differs` +
         (why.theirs
-          ? ` (theirs ${why.theirs.protocol}/${why.theirs.models}, ours ${MESH_PROTOCOL}/${this.modelsVersion})`
+          ? ` (theirs ${why.theirs.protocol}/${why.theirs.models}, ours ${MESH_PROTOCOL}/${this.modelsHash})`
           : ' (it sent no version message)')
     );
     this.notifyStatus();
@@ -4645,7 +4650,7 @@ export class MeshPeer implements PeerCore {
    *  drop is not a grant loss. */
   private linkChanged(peer: string): void {
     if (this.upstream) return;
-    for (const share of this.collection<ShareDoc>(SHARE_RTYPE).all())
+    for (const share of this.collection(SHARE_RTYPE).all())
       if (share.home === peer && share.holder === this.id)
         this.shareDue(share.id);
   }
@@ -4795,9 +4800,9 @@ export class MeshPeer implements PeerCore {
   // --- incoming ops ----------------------------------------------------------------------
 
   private handleOp(senderId: string, env: OpEnvelope): void {
-    const col = this.collections.get(env.rtype);
-    const ch = this.channels.get(env.ch);
-    if (!col || !ch) return;
+    if (this.refuseUnknown(senderId, [env])) return;
+    const col = this.collections.get(env.rtype)!;
+    const ch = this.channels.get(env.ch)!;
     if (this.routes.isSibling(senderId) && !this.siblingOpOk(senderId, env))
       return;
     if (env.origin === this.id) return void this.refuseOwn(senderId, [env]);
@@ -5057,6 +5062,7 @@ export class MeshPeer implements PeerCore {
       for (const e of ops) if (e.t === 'op') this.handleOp(senderId, e);
       return;
     }
+    if (this.refuseUnknown(senderId, ops)) return;
     // Only stamped, retained writes travel together. Anything else in a set
     // (an older or newer sender) is handled one by one.
     const together = ops.every((e) => {
@@ -5083,16 +5089,43 @@ export class MeshPeer implements PeerCore {
    *  us to decide it isn't ours, and refuses its set. */
   private refuseOwn(senderId: string, ops: OpEnvelope[]): boolean {
     if (!ops.some((e) => e.origin === this.id && e.ack)) return false;
+    this.refuseAll(senderId, ops, 'denied');
+    return true;
+  }
+
+  private refuseAll(senderId: string, ops: OpEnvelope[], reason: string): void {
     for (const { ack, rtype, id } of ops)
       if (ack)
         this.sendTo(senderId, {
           t: 'ack',
           opId: ack,
           status: 'rejected',
-          reason: 'denied',
+          reason,
           rtype,
           id,
         });
+  }
+
+  /** Is there an op of a type or on a channel nobody declared here among
+   *  `ops`? Peers that talk declare the same (see declarationHash), so this
+   *  is an error of the sender: said here and to it, and none of the set is
+   *  taken. */
+  private refuseUnknown(senderId: string, ops: OpEnvelope[]): boolean {
+    const bad = ops.find(
+      (e) => !this.collections.has(e.rtype) || !this.channels.get(e.ch)
+    );
+    if (!bad) return false;
+    const reason = this.collections.has(bad.rtype)
+      ? `unknown-channel: '${bad.ch}'`
+      : `unknown-type: '${bad.rtype}'`;
+    console.error(
+      `[mesh] refused ${bad.op} of ${bad.rtype} '${bad.id}' from ${senderId}: ${reason}`
+    );
+    this.refuseAll(senderId, ops, reason);
+    // A request gets its answer now rather than a timeout.
+    for (const e of ops)
+      if (e.mid !== undefined)
+        this.transmit(senderId, this.replyEnvelope(e, undefined, reason));
     return true;
   }
 
@@ -5821,6 +5854,7 @@ export class MeshPeer implements PeerCore {
       for (const e of w.carried)
         this.safeTaps(e.col, {
           op: 'remove',
+          rtype: e.col.rtype,
           id: e.id,
           v,
           origin: env.origin,
@@ -6124,6 +6158,10 @@ export class MeshPeer implements PeerCore {
     //    the snapshot's docs).
     for (const d of parentsFirst(msg.docs)) {
       const col = this.collections.get(d.rtype);
+      if (!col)
+        console.error(
+          `[mesh] skipped ${d.rtype} '${d.id}' from ${senderId}: unknown-type: '${d.rtype}'`
+        );
       if (!col?.retainedChannel) continue;
       if (
         this.ownsAgainst(senderId, d) ||
@@ -6976,6 +7014,7 @@ export class MeshPeer implements PeerCore {
     if (doc)
       this.safeTaps(col, {
         op: 'upsert',
+        rtype: col.rtype,
         id,
         doc,
         v: col.replica.rootStamp(id),
@@ -7633,31 +7672,6 @@ function errMsg(e: unknown): string {
     return e.reason;
   }
   return e instanceof Error ? e.message : String(e);
-}
-
-/** `MeshPeerConfig.models` in either form, by type. A list holds model
- *  classes (and may name a type once); a record maps types to `ModelDecl`s. */
-function compileModels(
-  models: MeshPeerConfig['models']
-): Map<string, ModelDecl<any>> {
-  const out = new Map<string, ModelDecl<any>>();
-  if (!models) return out;
-  if (Array.isArray(models)) {
-    for (const cls of models) {
-      if (!isModelClass(cls))
-        throw new Error('models: every entry must be a class decorated with @model');
-      const { rtype, decl } = modelOf(cls);
-      if (out.has(rtype))
-        throw new Error(`models: type '${rtype}' is declared twice`);
-      out.set(rtype, decl);
-    }
-    return out;
-  }
-  for (const [rtype, decl] of Object.entries(
-    models as Record<string, ModelDecl<any>>
-  ))
-    out.set(rtype, decl);
-  return out;
 }
 
 /** A write refused for where it would put its document. Reported here until

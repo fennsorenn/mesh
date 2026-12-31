@@ -107,9 +107,12 @@ export interface LazyOptions {
 export class Lazy implements LazyApi {
   readonly active: boolean;
   private readonly complete = new Set<string>();
+  /** `rtype\0id`: of that type, there is none. */
   private readonly absent = new Set<string>();
   private readonly failed = new Set<string>();
   private readonly inflight = new Map<string, Promise<void>>();
+  /** How many loads of an id are under way. */
+  private readonly loading = new Map<string, number>();
   private readonly retains = new Map<string, number>();
   /** Lazy unit roots in memory, with when they were last used. */
   private readonly units = new Map<string, number>();
@@ -151,7 +154,7 @@ export class Lazy implements LazyApi {
 
   /** In memory, or known not to exist. */
   known(rtype: string, id: string): boolean {
-    return this.host.holds(rtype, id) || this.absent.has(id);
+    return this.host.holds(rtype, id) || this.absent.has(`${rtype}\0${id}`);
   }
 
   isComplete(id: string): boolean {
@@ -174,10 +177,7 @@ export class Lazy implements LazyApi {
   }
 
   isLoading(id: string): boolean {
-    return (
-      this.inflight.has(key(id, "node")) ||
-      this.inflight.has(key(id, "subtree"))
-    );
+    return this.loading.has(id);
   }
 
   markComplete(ids: Iterable<string>): void {
@@ -215,12 +215,16 @@ export class Lazy implements LazyApi {
       this.touch(ref.id);
       return Promise.resolve();
     }
-    const k = key(ref.id, scope);
+    const k = `${scope}\0${ref.rtype}\0${ref.id}`;
     let p = this.inflight.get(k);
     if (!p) {
-      p = this.run({ rtype: ref.rtype, id: ref.id, scope }).finally(() =>
-        this.inflight.delete(k),
-      );
+      this.loading.set(ref.id, (this.loading.get(ref.id) ?? 0) + 1);
+      p = this.run({ rtype: ref.rtype, id: ref.id, scope }).finally(() => {
+        this.inflight.delete(k);
+        const left = (this.loading.get(ref.id) ?? 1) - 1;
+        if (left > 0) this.loading.set(ref.id, left);
+        else this.loading.delete(ref.id);
+      });
       this.inflight.set(k, p);
     }
     return p;
@@ -239,7 +243,8 @@ export class Lazy implements LazyApi {
     }
     this.failed.delete(req.id);
     if (found === null || !this.host.holds(req.rtype, req.id)) {
-      if (!this.host.holds(req.rtype, req.id)) this.absent.add(req.id);
+      if (!this.host.holds(req.rtype, req.id)) 
+        this.absent.add(`${req.rtype}\0${req.id}`);
       return;
     }
     if (req.scope === "subtree")
@@ -363,9 +368,11 @@ export class Lazy implements LazyApi {
     // Children first, so no document is ever in memory without its parent.
     for (const id of [...ids].reverse()) {
       const t = this.host.rtypeOf(id);
-      if (t) this.host.unloadLocal(t, id);
+      if (t) {
+        this.host.unloadLocal(t, id);
+        this.absent.delete(`${t}\0${id}`);
+      }
       this.complete.delete(id);
-      this.absent.delete(id);
       this.units.delete(id);
     }
     // Its ancestors now have something below them left in storage only.
@@ -398,8 +405,4 @@ export class Lazy implements LazyApi {
       if (i >= 0) this.unloadObservers.splice(i, 1);
     };
   }
-}
-
-function key(id: string, scope: "node" | "subtree"): string {
-  return `${scope}\0${id}`;
 }

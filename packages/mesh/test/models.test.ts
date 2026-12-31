@@ -8,9 +8,11 @@
 import { describe, expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
-import type { ModelDecl } from '../src/collection.js';
+import type { ModelDecl, ValidateContext } from '../src/collection.js';
+import type { ModelClass } from '../src/model.js';
 import type { MeshTransport } from '../src/transport.js';
 import { home, homeParent, placed } from './grantShapes.js';
+import { declare } from './declare.js';
 
 interface Inst {
   id: string;
@@ -40,20 +42,27 @@ async function pair(opts?: {
   skewB?: number;
 }) {
   const lb = createLoopbackPair('A', 'B');
+  // What only A checks: a subclass of the shared model without `@model`.
+  const own = opts?.localValidate;
+  const [Shared] = declare(MODELS);
+  const OwnInst = class extends (Shared as new () => object) {
+    static validate(doc: unknown, ctx: ValidateContext<any>) {
+      return own!(Shared.validate!(doc as never, ctx));
+    }
+  } as unknown as ModelClass;
   const a = createMeshPeer({
     identity: { peerId: 'A' },
     transports: [lb.a],
-    models: MODELS,
+    models: [own ? OwnInst : Shared],
   });
   const b = createMeshPeer({
     identity: { peerId: 'B' },
     transports: [lb.b],
-    models: MODELS,
+    models: declare(MODELS),
     ...(opts?.skewB ? { now: () => Date.now() + opts.skewB! } : {}),
   });
   const ia = placed<Inst>(a, 'inst', {
     parent: homeParent('A'),
-    ...(opts?.localValidate ? { validate: opts.localValidate } : {}),
   });
   const ib = placed<Inst>(b, 'inst', {
     parent: homeParent('A'),
@@ -71,7 +80,7 @@ async function pair(opts?: {
 }
 
 describe('declared models', () => {
-  it('a declared validator applies on every peer that opens the model', async () => {
+  it('a declared validator applies on every peer that has the model', async () => {
     const t = await pair();
     try {
       // Local fail-fast on B, before anything is sent.
@@ -123,14 +132,18 @@ describe('one validator, every write shape', () => {
   });
 
   it('the deciding peer refuses a patch the author could not check, and the author rolls back', async () => {
-    // Only A knows the rule: B opens the type without the declared validator.
+    // Only A knows the rule: B declares the type without the validator.
     const lb = createLoopbackPair('A', 'B');
     const a = createMeshPeer({
       identity: { peerId: 'A' },
       transports: [lb.a],
-      models: MODELS,
+      models: declare(MODELS),
     });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const b = createMeshPeer({
+      identity: { peerId: 'B' },
+      transports: [lb.b],
+      models: declare({ inst: { clockFields: ['startEpoch'] } }),
+    });
     const ia = placed<Inst>(a, 'inst', {
       parent: homeParent('A'),
     });
@@ -272,7 +285,7 @@ describe('clock handshake', () => {
     const a = createMeshPeer({
       identity: { peerId: 'A' },
       transports: [delayPongs(lb.a, 40)],
-      models: MODELS,
+      models: declare(MODELS),
     });
     const ia = placed<Inst>(a, 'inst', {
       parent: homeParent('A'),
@@ -289,7 +302,7 @@ describe('clock handshake', () => {
     const b = createMeshPeer({
       identity: { peerId: 'B' },
       transports: [lb.b],
-      models: MODELS,
+      models: declare(MODELS),
       now: () => Date.now() + SKEW,
     });
     const ib = placed<Inst>(b, 'inst', {
@@ -313,7 +326,7 @@ describe('clock handshake', () => {
     const a = createMeshPeer({
       identity: { peerId: 'A' },
       transports: [delayPongs(lb.a, 60_000)],
-      models: MODELS,
+      models: declare(MODELS),
     });
     const ia = placed<Inst>(a, 'inst', {
       parent: homeParent('A'),
@@ -328,7 +341,7 @@ describe('clock handshake', () => {
     const b = createMeshPeer({
       identity: { peerId: 'B' },
       transports: [lb.b],
-      models: MODELS,
+      models: declare(MODELS),
       clockHandshakeTimeoutMs: 100,
     });
     const ib = placed<Inst>(b, 'inst', {

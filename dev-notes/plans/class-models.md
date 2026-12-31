@@ -5,6 +5,8 @@
 > airtight spec — the worker is interactive and may ask to refine it.
 > Since 0.4 (M1) `@parent` and the static `parent` are gone: `@model(rtype, { parents })`
 > lists allowed parent types (see [modules/mesh.md](../modules/mesh.md#placement)).
+> Since 0.4 (M2) a class is the only form (no `ModelDecl` records), and a subclass without its
+> own `@model` can't add fields (see [modules/mesh.md](../modules/mesh.md#model-classes)).
 > Order: this plan comes first; [lazy-types.md](lazy-types.md) builds on it, and
 > [store-adapters.md](store-adapters.md) on both.
 

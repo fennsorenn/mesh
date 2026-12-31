@@ -28,12 +28,14 @@ export {
   clockField,
   modelOf,
   isModelClass,
+  metadataOf,
 } from './model.js';
 export type {
   FieldKind,
   FieldDecl,
   ModelOptions,
   ModelClass,
+  ModelStatics,
   ModelFields,
   ModelRead,
 } from './model.js';
@@ -41,6 +43,7 @@ export { LazyRefusal } from './lazy.js';
 export type { LazyApi, MeshLoader, UnloadResult } from './lazy.js';
 export type {
   CollectionConfig,
+  DocPatch,
   ModelDecl,
   ReadDecl,
   LoadRequest,

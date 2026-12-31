@@ -17,7 +17,9 @@ import {
   GrantStore,
   grantOverlapsSubscription,
 } from '../src/grants.js';
-import { home, RUCD, placed } from './grantShapes.js';
+import { home, RUCD, placed, placedModels } from './grantShapes.js';
+
+const MODELS = placedModels({ node: {}, presence: {} });
 
 /** Tree: home A ⊃ root ⊃ kid; other sits elsewhere. */
 const parents: Record<string, string> = { root: 'A', kid: 'root' };
@@ -194,11 +196,13 @@ interface Node {
 function pair() {
   const lb = createLoopbackPair('A', 'B');
   const a = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'A' },
     transports: [lb.a],
     ackTimeoutMs: 60,
   });
   const b = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'B' },
     transports: [lb.b],
     ackTimeoutMs: 60,
@@ -392,13 +396,15 @@ describe('peer: delegateGrants', () => {
     const sx = createLoopbackPair('S', 'S#x');
     const sy = createLoopbackPair('S', 'S#y');
     const s = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S' },
       transports: [sx.a, sy.a],
       ...(delegateGrants === undefined ? {} : { delegateGrants }),
     });
-    createMeshPeer({ identity: { peerId: 'S#x' }, transports: [sx.b] });
+    createMeshPeer({ models: MODELS, identity: { peerId: 'S#x' }, transports: [sx.b] });
     const heard: DeliveredGrant[][] = [];
     const y = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S#y' },
       transports: [
         {
@@ -495,8 +501,8 @@ describe('peer: tombstone scoping', () => {
 
   it("a snapshot carries only the tombstones inside the subscriber's grants", async () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [lb.b] });
     type N = { id: string; parentId?: string | null };
     const na = placed<N>(a, 'node', { parent });
     placed<N>(b, 'node', { parent });
@@ -536,8 +542,8 @@ describe('peer: tombstone scoping', () => {
     // subscription to H: its snapshot is not complete there, so its
     // tombstones go out — only those inside B's grant.
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [lb.b] });
     type N = { id: string; parentId?: string | null };
     const atH = (n: N) =>
       n.parentId ? { rtype: 'node', id: n.parentId } : home('H');
@@ -571,8 +577,8 @@ describe('peer: tombstone scoping', () => {
 
   it('a tombstone without known ancestry reaches no rooted grant', async () => {
     const lb = createLoopbackPair('A', 'B');
-    const a = createMeshPeer({ identity: { peerId: 'A' }, transports: [lb.a] });
-    const b = createMeshPeer({ identity: { peerId: 'B' }, transports: [lb.b] });
+    const a = createMeshPeer({ models: MODELS, identity: { peerId: 'A' }, transports: [lb.a] });
+    const b = createMeshPeer({ models: MODELS, identity: { peerId: 'B' }, transports: [lb.b] });
     type N = { id: string; parentId?: string | null };
     const na = placed<N>(a, 'node', { parent });
     const nb = placed<N>(b, 'node', { parent });
@@ -610,11 +616,12 @@ describe("peer: a participant's home sits under its server's home", () => {
     // Like viewer_presence: each tab's document hangs off its own home.
     const pairs = ['S#t1', 'S#t2'].map((id) => createLoopbackPair('S', id));
     const s = createMeshPeer({
+      models: MODELS,
       identity: { peerId: 'S' },
       transports: pairs.map((p) => p.a),
     });
     const tabs = ['S#t1', 'S#t2'].map((id, i) =>
-      createMeshPeer({ identity: { peerId: id }, transports: [pairs[i].b] })
+      createMeshPeer({ models: MODELS, identity: { peerId: id }, transports: [pairs[i].b] })
     );
     type P = { id: string; tab: string };
     const parent = (d: P) => home(d.tab);

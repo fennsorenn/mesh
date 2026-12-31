@@ -14,6 +14,7 @@ import type { MeshLoader } from "../src/lazy.js";
 import type { MeshMessage } from "../src/wire.js";
 import type { MeshTransport } from "../src/transport.js";
 import { atHome, home, RUCD } from "./grantShapes.js";
+import { declare } from './declare.js';
 
 interface Row {
   rtype: string;
@@ -129,7 +130,8 @@ function rig(
   const db = database();
   const ref: { peer?: MeshPeer } = {};
   const { loader, calls } = dbLoader(db, ref);
-  const models = opts.models ?? MODELS;
+  const types = opts.models ?? MODELS;
+  const models = declare(types);
   const lb = createLoopbackPair("S", "S#t");
   const atTab: MeshMessage[] = [];
   const s = createMeshPeer({
@@ -146,7 +148,7 @@ function rig(
     transports: [recorded(lb.b, atTab)],
     models,
   });
-  for (const rtype of Object.keys(models)) {
+  for (const rtype of Object.keys(types)) {
     const col = s.collection(rtype);
     // Committed changes go back to the database (a loader's own puts don't).
     col.onCommitted((c) => {
@@ -164,7 +166,7 @@ function rig(
     });
     t.collection(rtype);
   }
-  s.grants.grant(atHome("S", "S#t", Object.keys(models), RUCD));
+  s.grants.grant(atHome("S", "S#t", Object.keys(types), RUCD));
   // Startup: the always-loaded type is hydrated by the app.
   s.collection("project").put(db.get("p1")!.doc as never, { v: V });
   const flush = async () => {
@@ -269,7 +271,7 @@ describe("writes wait for what they need", () => {
 });
 
 describe("checks never decide on partial data", () => {
-  const counted = (declare: boolean): Record<string, ModelDecl<any>> => ({
+  const counted = (declared: boolean): Record<string, ModelDecl<any>> => ({
     ...MODELS,
     project: {
       ...MODELS.project,
@@ -279,7 +281,7 @@ describe("checks never decide on partial data", () => {
         if (n > 3) throw new Error("too many notes");
         return doc;
       },
-      ...(declare
+      ...(declared
         ? {
             reads: (doc: { id: string }) => [
               { rtype: "project", id: doc.id, scope: "subtree" as const },
@@ -436,7 +438,7 @@ describe("unloading", () => {
 
 describe("a peer without a loader", () => {
   it("does not act on lazy", async () => {
-    const p = createMeshPeer({ identity: { peerId: "X" }, models: MODELS });
+    const p = createMeshPeer({ identity: { peerId: "X" }, models: declare(MODELS) });
     expect(p.lazy.active).toBe(false);
     expect(p.collection("scene").get("s1")).toBeUndefined();
     expect(p.collection("scene").isLoading("s1")).toBe(false);

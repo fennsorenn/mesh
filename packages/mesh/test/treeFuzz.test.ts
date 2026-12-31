@@ -11,6 +11,7 @@ import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { WriteHandle } from '../src/collection.js';
 import { atHome, home, RUCD } from './grantShapes.js';
+import { declare, colOf } from './declare.js';
 
 interface Doc {
   id: string;
@@ -41,8 +42,8 @@ function rng(seed: number) {
 function state(p: MeshPeer) {
   const out: Record<string, unknown> = {};
   for (const t of TYPES)
-    for (const d of p.collection<Doc>(t).all()) {
-      const at = p.collection<Doc>(t).replica.placeOf(d.id);
+    for (const d of colOf<Doc>(p, t).all()) {
+      const at = colOf<Doc>(p, t).replica.placeOf(d.id);
       out[d.id] = [t, d, at?.parent, at?.order, p.tree.parentOf(d.id)];
     }
   const order = Object.fromEntries(
@@ -64,7 +65,7 @@ async function run(seed: number) {
   const mk = (peerId: string, transports: LoopbackPair['a'][]) => {
     const p = createMeshPeer({
       identity: { peerId },
-      models: MODELS,
+      models: declare(MODELS),
       transports,
       ackTimeoutMs: 60_000,
       now: () => ms,
@@ -85,7 +86,7 @@ async function run(seed: number) {
   await flush();
   // Some seeds have a home that refuses now and then.
   if (seed % 3 === 0)
-    s.collection<Doc>('part').onCommitted((c) => {
+    colOf<Doc>(s, 'part').onCommitted((c) => {
       if (c.op !== 'upsert' && r(4) === 0) throw new Error('store says no');
     });
 
@@ -93,8 +94,7 @@ async function run(seed: number) {
   let n = 0;
   const pick = (p: MeshPeer, t?: string) => {
     const c = (t ? [t] : TYPES).flatMap((t) =>
-      p
-        .collection<Doc>(t)
+      colOf<Doc>(p, t)
         .all()
         .map((d) => ({ t, id: d.id }))
     );
@@ -116,9 +116,9 @@ async function run(seed: number) {
     if (k < 6 || !x) {
       const t = k === 0 ? 'status' : k < 3 ? 'part' : 'node';
       const id = `${t[0]}${n++}`;
-      return p.collection<Doc>(t).create({ id, v: 0 }, place(p));
+      return colOf<Doc>(p, t).create({ id, v: 0 }, place(p));
     }
-    const col = p.collection<Doc>(x.t);
+    const col = colOf<Doc>(p, x.t);
     if (k < 11) return col.move(x.id, place(p));
     if (k < 13) return col.remove(x.id);
     if (k < 16) return col.set(x.id, ['v', 'w', 'o.x'][r(3)], r(100));
@@ -133,7 +133,7 @@ async function run(seed: number) {
     for (const p of peers)
       for (const m of ['create', 'move', 'remove', 'set'] as const)
         for (const t of TYPES) {
-          const c = p.collection<Doc>(t) as unknown as Record<string, any>;
+          const c = colOf<Doc>(p, t) as unknown as Record<string, any>;
           const orig = c[m].bind(c);
           c[m] = (...a: unknown[]) => {
             const h = orig(...a);
@@ -148,7 +148,7 @@ async function run(seed: number) {
   const check = (when: string) => {
     if (!TRACE) return;
     for (const t of TYPES)
-      for (const d of s.collection<Doc>(t).all())
+      for (const d of colOf<Doc>(s, t).all())
         if (!s.tree.isDescendant(d.id, 'S')) {
           note(`!! ${d.id} loose at S after ${when}`);
           return;

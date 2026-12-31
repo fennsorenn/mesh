@@ -3,8 +3,7 @@
  * (TC39) decorators. The decorators only attach metadata; nothing registers
  * globally. A peer gets its models as an explicit list
  * (`createMeshPeer({ models: [Scene, Note] })`), and `modelOf` compiles a class
- * to the `ModelDecl` the rest of the mesh reads, so the record form keeps
- * working next to it.
+ * to the `ModelDecl` the rest of the mesh reads.
  *
  * ```ts
  * @model('scene', { lazy: true, parents: ['project'] })
@@ -16,8 +15,21 @@
  * }
  * ```
  *
+ * A class extending a model comes in two kinds:
+ *
+ * - with its own `@model('name')` it is another document type. The base
+ *   class's collection shows its documents too (see collection.ts).
+ * - without one it is a local refinement of the same type: what one peer adds
+ *   to a model all of them share (its own checks, its loader), listed in that
+ *   peer's `models` in place of the shared class. Other peers need not know,
+ *   so it can't declare anything they would have to.
+ *
  * Plan: dev-notes/plans/class-models.md.
  */
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+import type { ChannelProps } from './channels.js';
+import { HOME_RTYPE } from './home.js';
 import type {
   LoadRequest,
   ModelDecl,
@@ -33,6 +45,9 @@ import type {
 const SymbolWithMetadata = Symbol as { metadata?: symbol };
 SymbolWithMetadata.metadata ??= Symbol.for('Symbol.metadata');
 const METADATA: symbol = SymbolWithMetadata.metadata;
+
+/** The channels of a type that names none. */
+export const DEFAULT_CHANNELS: readonly string[] = ['committed', 'preview'];
 
 type Metadata = Record<PropertyKey, unknown>;
 
@@ -75,6 +90,9 @@ export interface ModelOptions {
   parents?: string[];
   /** Keep a sibling order (`ModelDecl.ordered`). */
   ordered?: boolean;
+  /** Only a base for other models: no document is created as this type
+   *  itself (`ModelDecl.abstract`). Not inherited. */
+  abstract?: boolean;
 }
 
 /** A document's data: the class's fields without its methods. What is
@@ -95,9 +113,13 @@ export type ModelRead<C extends ModelClass> = C extends { instances: true }
 /** A class decorated with `@model`, and the static members it may carry.
  *  The statics see the document's fields: checks run on stored data, never
  *  on instances. */
-export interface ModelClass<T extends object = any> {
-  new (...args: any[]): T;
-  prototype: T;
+export type ModelClass<T extends object = any> = (abstract new (
+  ...args: any[]
+) => T) &
+  ModelStatics<T>;
+
+/** The static members a model class may carry. */
+export interface ModelStatics<T extends object = any> {
   /** Reads return instances of the class (overrides the peer's
    *  `instances` setting; `true` also types reads as instances). */
   instances?: boolean;
@@ -117,6 +139,10 @@ export interface ModelClass<T extends object = any> {
 
 interface Meta {
   rtype?: string;
+  /** The class has its own `@model` (else: a local refinement). */
+  named: boolean;
+  /** The type of the model it extends. */
+  base?: string;
   options: ModelOptions;
   fields: FieldDecl[];
 }
@@ -130,7 +156,9 @@ function own(metadata: Metadata): Meta {
     const inherited = metadata[META] as Meta | undefined;
     metadata[META] = {
       rtype: inherited?.rtype,
-      options: { ...inherited?.options },
+      named: false,
+      base: inherited?.rtype,
+      options: { ...inherited?.options, abstract: undefined },
       fields: (inherited?.fields ?? []).map((f) => ({ ...f })),
     } satisfies Meta;
   }
@@ -138,8 +166,17 @@ function own(metadata: Metadata): Meta {
 }
 
 function metaOf(cls: Function): Meta | undefined {
-  const md = (cls as unknown as Record<symbol, Metadata | undefined>)[METADATA];
-  return md?.[META] as Meta | undefined;
+  return metadataOf(cls)?.[META] as Meta | undefined;
+}
+
+/** The decorator metadata of a class (`context.metadata` as its decorators
+ *  left it): where an app reads the annotations its own decorators put there,
+ *  under a key of its own. They sit beside the mesh's, are inherited like
+ *  them, and mean nothing to the mesh. */
+export function metadataOf(
+  cls: Function
+): Readonly<Record<PropertyKey, unknown>> | undefined {
+  return (cls as unknown as Record<symbol, Metadata | undefined>)[METADATA];
 }
 
 /** The field entry for `name`, created on first use. Field decorators of one
@@ -164,7 +201,12 @@ function fieldEntry(
 export function model(rtype: string, options: ModelOptions = {}) {
   return (_cls: Function, ctx: ClassDecoratorContext): void => {
     const meta = own(need(ctx.metadata));
+    if (rtype === meta.base)
+      throw new Error(
+        `${ctx.name ?? 'class'}: '${rtype}' is the type of the model it extends; leave out @model to add to that type on one peer, or name a new type`
+      );
     meta.rtype = rtype;
+    meta.named = true;
     meta.options = { ...meta.options, ...options };
   };
 }
@@ -189,11 +231,18 @@ export function isModelClass(x: unknown): x is ModelClass {
   return typeof x === 'function' && metaOf(x)?.rtype !== undefined;
 }
 
+/** The type of the model `value` is an instance of, if of one. */
+export function modelTypeOf(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const cls = Object.getPrototypeOf(value)?.constructor;
+  return typeof cls === 'function' ? metaOf(cls)?.rtype : undefined;
+}
+
 const compiled = new WeakMap<Function, { rtype: string; decl: ModelDecl<any> }>();
 
-/** The document type and `ModelDecl` a model class declares. A subclass (say
- *  a backend one adding `load`) compiles with its base's declaration plus its
- *  own statics. */
+/** The document type and `ModelDecl` a model class declares. A subclass
+ *  without its own `@model` (say a backend one adding checks or `load`)
+ *  compiles to its base's type and declaration, with its own statics. */
 export function modelOf<T extends object>(
   cls: ModelClass<T>
 ): { rtype: string; decl: ModelDecl<any> } {
@@ -202,12 +251,18 @@ export function modelOf<T extends object>(
   const meta = metaOf(cls);
   if (!meta?.rtype)
     throw new Error(`${cls.name || 'class'} is not decorated with @model`);
+  checkRefinement(cls);
   const fields = meta.fields.map((f) => ({
     ...f,
     kind: f.kind || (f.clock ? 'timestamp' : 'string'),
   }));
   type F = ModelFields<T>;
-  const decl: ModelDecl<any> = { fields, ctor: cls };
+  const decl: ModelDecl<any> = {
+    fields,
+    ctor: cls as unknown as ModelDecl<any>['ctor'],
+  };
+  if (meta.base !== undefined) decl.base = meta.base;
+  if (meta.options.abstract) decl.abstract = true;
   if (cls.validate)
     decl.validate = (doc: unknown, ctx: ValidateContext<F>) =>
       cls.validate!(doc as F, ctx);
@@ -225,4 +280,125 @@ export function modelOf<T extends object>(
   const out = { rtype: meta.rtype, decl };
   compiled.set(cls, out);
   return out;
+}
+
+/** A class without its own `@model` adds to a type on one peer only: what
+ *  every peer has to know can't change there. */
+function checkRefinement(cls: Function): void {
+  for (
+    let c: Function | null = cls;
+    typeof c === 'function' && metaOf(c);
+    c = Object.getPrototypeOf(c)
+  ) {
+    const md = metadataOf(c)!;
+    const mine = Object.prototype.hasOwnProperty.call(md, META)
+      ? (md[META] as Meta)
+      : undefined;
+    // Its metadata object is its base's when it has no decorators.
+    const inherited = metadataOf(Object.getPrototypeOf(c)) === md;
+    if (mine?.named && !inherited) return;
+    const what =
+      mine && !inherited
+        ? 'fields'
+        : Object.prototype.hasOwnProperty.call(c, 'mountOf')
+          ? 'mountOf'
+          : undefined;
+    if (what)
+      throw new Error(
+        `${c.name || 'class'} adds ${what} to the type '${metaOf(c)!.rtype}' it extends, which other peers wouldn't know: declare them on the shared class, or give it its own @model`
+      );
+  }
+}
+
+/** The nearest class `cls` extends that is a model of another type. */
+function baseOf(cls: Function): ModelClass | undefined {
+  const rtype = metaOf(cls)?.rtype;
+  let c = Object.getPrototypeOf(cls);
+  while (typeof c === 'function' && metaOf(c)?.rtype === rtype)
+    c = Object.getPrototypeOf(c);
+  return isModelClass(c) ? c : undefined;
+}
+
+/** Is one of two classes the other, or do both extend one model of this
+ *  type (a peer's refinement and the shared class)? */
+export function sameModel(a: Function, b: Function): boolean {
+  const root = (c: Function): Function => {
+    const rtype = metaOf(c)?.rtype;
+    let out = c;
+    for (
+      let up = Object.getPrototypeOf(c);
+      typeof up === 'function' && metaOf(up)?.rtype === rtype;
+      up = Object.getPrototypeOf(up)
+    )
+      out = up;
+    return out;
+  };
+  return root(a) === root(b);
+}
+
+/** Every type `models` declares, by name: the listed classes and the models
+ *  they extend, whether listed or not. */
+export function compileModels(
+  models: readonly ModelClass[] = []
+): Map<string, ModelDecl<any>> {
+  if (!Array.isArray(models))
+    throw new Error('models: a list of classes decorated with @model');
+  const out = new Map<string, ModelDecl<any>>();
+  for (const cls of models) {
+    if (!isModelClass(cls))
+      throw new Error('models: every entry must be a class decorated with @model');
+    const { rtype, decl } = modelOf(cls);
+    if (out.has(rtype))
+      throw new Error(`models: type '${rtype}' is declared twice`);
+    out.set(rtype, decl);
+  }
+  for (const cls of models)
+    for (let base = baseOf(cls); base; base = baseOf(base)) {
+      const { rtype, decl } = modelOf(base);
+      const had = out.get(rtype);
+      if (!had) out.set(rtype, decl);
+      else if (!sameModel(had.ctor!, base))
+        throw new Error(
+          `models: '${metaOf(cls)!.rtype}' extends another '${rtype}' than the one listed`
+        );
+    }
+  return out;
+}
+
+/** What two peers must agree on before they talk: a hash over all their
+ *  declarations that are data (types, what they extend, their fields,
+ *  allowed parents, channels and options; the channels' settings), and the
+ *  app's own version for what a hash can't see (what a value means, what a
+ *  check does). The order things are declared in doesn't count. */
+export function declarationHash(
+  models: ReadonlyMap<string, ModelDecl<any>>,
+  channels: Iterable<readonly [string, ChannelProps]>,
+  version: string
+): string {
+  const byName = <T extends readonly [string, ...unknown[]]>(l: T[]): T[] =>
+    l.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const types = [...models].map(
+    ([rtype, d]) =>
+      [
+        rtype,
+        d.base ?? null,
+        !!d.abstract,
+        [...new Set(d.parents ?? [HOME_RTYPE])].sort(),
+        [...new Set(d.channels ?? DEFAULT_CHANNELS)].sort(),
+        d.ordered ?? true,
+        !!d.lazy,
+        byName(
+          (d.fields ?? []).map((f) => [f.name, f.kind, !!f.clock] as const)
+        ),
+      ] as const
+  );
+  const chans = [...channels].map(
+    ([name, c]) =>
+      [name, c.transport, c.stamped, c.retained, c.ack ?? null] as const
+  );
+  return bytesToHex(
+    sha256(
+      utf8ToBytes(JSON.stringify([byName(types), byName(chans), version]))
+    )
+  );
 }

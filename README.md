@@ -10,7 +10,7 @@ and persist from `onCommitted`.
 
 | Package | What |
 |---|---|
-| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + the app's `modelsVersion`). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
+| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
 | `@fennsorenn/mesh-transports` | `./wsServer` (Node, `ws`), `./wsClient` (browser), `./webrtc` (tab↔tab, doubling redial backoff capped by `maxRedialMs`), `./browser` (`browserTransports`: both for a tab), `./pacing` (`BinaryPacer` for binary frames) |
 | `@fennsorenn/mesh-react` | React hooks (`useMeshDoc`, `useMeshField`, …) |
 | `@fennsorenn/mesh-svelte` | Svelte 5 rune bindings (`meshDoc(...).current`, `meshField`, …) |
@@ -18,17 +18,19 @@ and persist from `onCommitted`.
 ## Quick start
 
 ```ts
-import { createLoopbackPair, createMeshPeer, type ModelDecl } from '@fennsorenn/mesh';
+import { createLoopbackPair, createMeshPeer, field, model } from '@fennsorenn/mesh';
 
-// A type lists what it may sit under (default: only a home).
-const models: Record<string, ModelDecl<any>> = {
-  note: { parents: ['home', 'note'] },
-};
+// A type is a class. It lists what it may sit under (default: only a home).
+@model('note', { parents: ['home', 'note'] })
+class Note {
+  @field('uuid') id!: string;
+  @field('string') text!: string;
+}
+const models = [Note]; // every type there is, the same on every peer
 const link = createLoopbackPair('srv', 'srv#tab1'); // ws/webrtc transports in production
 const server = createMeshPeer({ identity: { peerId: 'srv' }, models, transports: [link.a] });
 const tab = createMeshPeer({ identity: { peerId: 'srv#tab1' }, models, transports: [link.b] });
 
-server.collection('note');
 server.grants.grant({
   grantee: 'srv', // a grant to the server covers its participants (srv#…)
   root: { rtype: 'home', id: 'srv' },
@@ -36,7 +38,7 @@ server.grants.grant({
   rights: { read: true, update: true, create: true, delete: true },
 });
 
-const notes = tab.collection<{ id: string; text: string }>('note');
+const notes = tab.collection(Note);
 await tab.subscribe({ types: ['note'] });
 // Under the server's home, so the server decides it. With no parent named, a
 // document goes under the writing peer's own home: here, the tab's.
@@ -77,30 +79,45 @@ peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDesce
 - A durable peer stores `change.place` from `onCommitted` and hands it back:
   `put(doc, { v, place })`.
 
-### Class models
+### Models
 
-The same type, declared as a class. The decorators only describe it; a peer gets
-its models as a list. `@field` kinds are storage hints for adapters. Reads are
-plain objects typed as the class's fields; `static instances = true` makes them
-instances of the class.
+The decorators only describe the class; a peer gets its models as a list, and
+all of them are open from the start. Peers talk only if they declare the same
+types with the same fields. `@field` kinds are storage hints for adapters. Reads
+are plain objects typed as the class's fields; `static instances = true` makes
+them instances of the class.
+
+A check or a loader is a static of the class. What only one peer adds goes in a
+subclass without its own `@model`, listed there in place of the shared class:
 
 ```ts
-import { field, model, type ModelFields } from '@fennsorenn/mesh';
+import type { ModelFields } from '@fennsorenn/mesh';
 
-@model('note', { parents: ['home', 'note'] })
-class Note {
-  @field('uuid') id!: string;
-  @field('string') text!: string;
-
+class StoredNote extends Note {
   static validate(d: ModelFields<Note>) {
     if (!d.text) throw new Error('a note needs text');
     return d;
   }
 }
 
-const server = createMeshPeer({ identity: { peerId: 'srv' }, models: [Note], transports: [link.a] });
-const notes = tab.collection(Note); // typed from the class
+const server = createMeshPeer({ identity: { peerId: 'srv' }, models: [StoredNote], transports: [link.a] });
 ```
+
+A subclass with its own `@model` is another type. The base's collection shows
+its documents too, and can write them:
+
+```ts
+@model('todo')
+class Todo extends Note {
+  @field('boolean') done?: boolean;
+}
+
+peer.collection(Todo).create({ id: 't1', text: 'write docs' }, { parent: home });
+peer.collection(Note).get('t1');
+peer.collection(Note).update('t1', { text: 'write the docs' }); // still a todo
+```
+
+With `@model('note', { abstract: true })` there would be no plain notes.
 
 See `packages/mesh/test/*.test.ts` for complete, runnable scenarios and
 [dev-notes/modules/mesh.md](dev-notes/modules/mesh.md) for the design.

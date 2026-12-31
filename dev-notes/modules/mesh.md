@@ -237,8 +237,8 @@ unretained traffic only.
 
 **`@fennsorenn/mesh-react`** — React hooks (`useSyncExternalStore`), all in
 `packages/mesh-react/src/index.ts`:
-- `MeshProvider` (`<MeshProvider peer>`), `useMesh()`, `useCollection(rtype)` —
-  provide the app's peer once, reach any collection by name.
+- `MeshProvider` (`<MeshProvider peer>`), `useMesh()`, `useCollection(Class)` —
+  provide the app's peer once, reach any collection by its class (or name).
 - `useMeshDoc(collection, id)` — one document (overlay-aware).
 - `useMeshSubtree(collection, rootId)`, `useMeshChildren(collection, parentId)`,
   `useMeshAll(collection)`.
@@ -407,16 +407,16 @@ belongs to (in vspark: a project).
   Parent: none — a home is a tree root.
 - **`validate`**: a home op is accepted only from the peer it names
   (`id === origin`) and with a known `kind`.
-- The `MeshPeer` constructor opens the collection itself (`collection()` uses
-  `HOME_MODEL` for `rtype === 'home'`) and puts the peer's own home, stamped
+- The `MeshPeer` constructor opens the collection itself (`HOME_MODEL`), like
+  every declared type, and puts the peer's own home, stamped
   with `clock.tick()`, before any transport starts. An app that declares
   `home` in its models gets a constructor error. Accessors: `peer.homeId`
   (= `peer.id`) and `peer.home()`.
 - **Lifetime and travel.** A server's home reaches no other peer while no grant
   names the `home` type (in vspark none does). A tab's home (short-lived) travels to its server:
   the tab grants its server read on its home tree itself (`issueHomeGrant`,
-  grant id `home:<tab id>`, types `home` plus every retained type the tab has
-  opened, issued again as it opens more), and the server caches that tree
+  grant id `home:<tab id>`, types `home` plus every retained type it
+  declares), and the server caches that tree
   while the tab is linked (see [Presence documents](#presence-documents)).
   `HOME_MODEL.validate` (`id === origin`) still holds on the cache, since a
   relayed op keeps its origin. The tab's home document reaches its server and
@@ -719,16 +719,24 @@ peer.status(): MeshStatus          // peers, incompatible, pendingAcks, subscrip
 
 ### Config
 
-Document types are declared once and handed to every peer:
-`createMeshPeer({ models, channels })`. A `ModelDecl`
-(`packages/mesh/src/collection.ts`) holds what every peer knows about a type:
-`parents`, `ordered`, `validate`, `channels`, `clockFields`, and `mountOf` (a mount
-document names the subtree of another home it mounts; see [Shares and
-mounts](#shares-and-mounts)). Declaring them in code shared by every peer means
-the peers can't disagree on allowed parents or a channel list.
-`peer.collection(rtype, local)` opens a declared type, and `local` adds what
-only this peer contributes. A local `validate` runs after the declared one, on
-its result.
+Document types are declared once, as classes, and handed to every peer:
+`createMeshPeer({ models: [Note, Scene], channels })` (see [Model
+classes](#model-classes)). All of them are open when the constructor returns, so
+nothing that arrives finds its type missing; there is no other way to open one.
+Channels too come only from the config. `modelOf` compiles a class to a `ModelDecl`
+(`packages/mesh/src/collection.ts`), which holds what a peer knows about a type:
+`parents`, `ordered`, `base`, `abstract`, `fields`, `validate`, `channels`,
+`clockFields`, and `mountOf` (a mount document names the subtree of another home
+it mounts; see [Shares and mounts](#shares-and-mounts)).
+
+- `peer.collection(Class)` is typed by the class; there is no type argument to
+  give at the call. `peer.collection('name')` is the same collection with
+  untyped documents. A type nobody declared throws.
+- What arrives for a type or channel that isn't declared here is an error of the
+  sender, as peers with different declarations don't talk (`refuseUnknown` in
+  `peer.ts`): it is logged, the whole set is refused (`unknown-type: 'x'`,
+  `unknown-channel: 'x'`), and a request is answered with the error. A snapshot
+  document of such a type is skipped and logged.
 
 `CollectionConfig` is a type alias of `ModelDecl`: its one peer-local field,
 `beforeTx`, went in phase 5 (see [Hooks and swallowing](#hooks-and-swallowing)).
@@ -845,14 +853,14 @@ controls that have no gesture.
 
 ## Channel mechanics
 
-A collection's channels come from its declaration (or the local config):
+A collection's channels come from its declaration:
 
 ```ts
-const mesh = createMeshPeer({ identity, models, transports });
-const nodes = mesh.collection<Node>('node', {
-  validate?: (doc: unknown, ctx: ValidateContext<Node>) => Node,  // runs after the declared one
-});
-// ModelDecl: { parents?, ordered?, validate?, channels? (default ['committed', 'preview']), clockFields?, mountOf? }
+@model('node', { channels: ['committed', 'preview'] }) // the default
+class Node { … }
+
+const mesh = createMeshPeer({ identity, models: [Node], transports });
+const nodes = mesh.collection(Node);
 ```
 
 Four channels are built in (`BUILTIN_CHANNELS` in
@@ -996,9 +1004,11 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
   `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
-  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields` and `restore`); `models` is `MeshPeerConfig.modelsVersion` (string or
-  number, compared as a string, default `'0'`). The app passes its own models
-  version, declared next to its models.
+  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields` and `restore`); `models` is
+  `declarationHash` (`model.ts`): sha256 over every declared type (name, base,
+  abstract, parents, channels, `ordered`, `lazy`, and each field's name, kind and
+  clock flag), the settings of every channel, and `modelsVersion`. The order of
+  declaration doesn't count, nor does a default spelled out.
 - **Link setup.** On a new link each side first sends its version message on
   the raw link. The link enters `links` — and clock sync, grant delivery,
   rosters, link state and interests start (`openLink`) — only once the other
@@ -1011,14 +1021,17 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   'models', theirs? }`). The entry goes when the link drops; a reconnect runs
   the check again. An app can watch `incompatible` for its own server and ask
   the user to reload (vspark does).
-- **Bumping the models version.** Bump it whenever a change to the
-  declarations (a type, a parent, a channel, a document shape another peer
-  relies on) would be misread by a peer on the previous version. A hash of the
-  declarations was not used because it couldn't cover parent functions (design
-  point 3); with `parents` plain data that reason is gone, and 0.4 M2 plans the
-  hash. Bump `MESH_PROTOCOL` (`wire.ts`) for a change in the mesh itself
-  (a wire message, a built-in type such as `home`, how ops are indexed or
-  routed), not for an app type.
+- **What the hash can't see** is code: `validate`, `mountOf`, `reads`, `load`,
+  and what a value means. For a change there that an older peer would
+  misread, the app sets or changes `MeshPeerConfig.modelsVersion` (optional,
+  string or number), which is part of the hash. What differs between peers on
+  purpose (one peer's own checks, `instances`) is not in it.
+- **Equality is strict (decided**, user, 2026-12-31): a peer with one more field
+  doesn't talk to one without it. Treating added fields as compatible (the older
+  peer keeps and passes on what it doesn't know) is a later option, for M8.
+- Bump `MESH_PROTOCOL` (`wire.ts`) for a change in the mesh itself (a wire
+  message, a built-in type such as `home`, how ops are indexed or routed), not
+  for an app type.
 
 ### Direct links (tabs)
 
@@ -1809,7 +1822,7 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   calls `batch` as before. A tx's guarded writes have one home,
   which decides the set whole and gives every op the same verdict.
 - **No capability gate.** Every linked peer is sent `tx` messages; a link is
-  only used once both sides run the same protocol and models version (see
+  only used once both sides run the same protocol and declarations (see
   [Compatibility check](#compatibility-check-version-message)).
 - **What a set is** (`OpenSet` in `peer.ts`). A set is what one `batch` issues
   (also an undo or a redo), one incoming `tx`, or a single
@@ -2194,6 +2207,13 @@ s2 below n0; n3 below n1 (B). A#a removes n1, B#u moves s2 below n3, A moves s2 
 B#t in one batch: n23 below n14, s24 after n14; A removes n14; B#t creates s24 again: B and its tabs lack s24.
 ```
 
+**Known gap** (seed 94016 with 15 steps and `TWO_FUZZ_DROPS=ab`; 1 of 480 seeds
+run with link drops): B's tab creates a document without an ack below a node
+while A's removal of that node is on its way, and the link between A and B drops.
+After the reconnect B holds the document below a node that is gone. The same seed
+passes without the drop, and fails the same on the code before M2. Cause not
+investigated.
+
 **Known gap:** a document created below a parent that a subscriber isn't shown
 (its type isn't granted) reaches it with the next snapshot, not at once, unless
 that parent is the root of its grant.
@@ -2203,13 +2223,12 @@ that parent is the root of its grant.
 ### Document collection
 
 ```ts
-const models = {
-  node: {
-    parents: ['home', 'node'],
-    channels: ['committed', 'preview'],
-  },
-};
-const nodes = mesh.collection<Node>('node'); // declared once in `models`
+@model('node', { parents: ['home', 'node'] })
+class Node {
+  @field('uuid') id!: string;
+  @field('string') name!: string;
+}
+const nodes = mesh.collection(Node); // Node is listed in `models`
 
 nodes.create({ id, name }, { parent: { rtype: 'home', id: 'srv' } });
 nodes.move(id, { after: otherId });
@@ -2233,34 +2252,30 @@ the changes.
 
 **Failures that don't announce themselves:**
 
-- An rtype registered on only ONE peer: the receiving side drops the op and
-  sends no ack, so the write reverts after the ack timeout with nothing logged.
-  The models version exists to catch this between versions (see
-  [Compatibility check](#compatibility-check-version-message)).
-- A collection a client opens but never subscribes to stays empty: the panel
+- A type a client never subscribes to stays empty: the panel
   renders nothing, not an error.
 - A tab's create that names no parent goes under the tab's own home: it works,
   and is gone when the tab disconnects. Leave `home` out of `parents` for a
   type that must sit under something else, so such a create is refused.
 
-**Bump the models version** when adding a type, or changing allowed parents, a channel
-or document shape another peer relies on.
+A type declared on only one peer does announce itself: the peers don't talk (see
+[Compatibility check](#compatibility-check-version-message)). Change `modelsVersion`
+when a value's meaning or a check changes in a way another peer relies on.
 
 **Gate it** with a test asserting the collection exists after init, a
 committed write reaches storage, and the containment parent is what you
 intended. Those three catch every wiring break above; behaviour tests do not.
 
-### Two forms: a record or a class
+### Model classes
 
-A type is declared either as a `ModelDecl` record
-(`models: { note: { parents, validate, … } }`) or as a class with standard
-decorators (`src/model.ts`; plan: [class-models.md](../plans/class-models.md)),
-passed as a list (`models: [Note, Scene]`). The decorators only attach
-metadata (`Symbol.metadata`, shimmed by `model.ts` where the runtime lacks it);
-`modelOf(cls)` compiles a class to the same `ModelDecl`, so both forms behave
-the same and can't be mixed in one `models` value (a list or a record).
+A type is a class with standard decorators (`src/model.ts`; original plan:
+[class-models.md](../plans/class-models.md)). **Decided** (user, 2026-12-31):
+classes only, the `ModelDecl` record form is gone from `models`. The decorators only
+attach metadata (`Symbol.metadata`, shimmed by `model.ts` where the runtime lacks
+it); `modelOf(cls)` compiles a class to the `ModelDecl` the mesh works with. Tests:
+`model.test.ts`, `models.test.ts`.
 
-- `@model(rtype, { lazy?, channels?, parents?, ordered? })` on the class; `@field(kind)` on each
+- `@model(rtype, { lazy?, channels?, parents?, ordered?, abstract? })` on the class; `@field(kind)` on each
   stored field, with a storage hint (`'string' | 'number' | 'boolean' |
   'uuid' | 'json' | 'timestamp'`) kept in `ModelDecl.fields` for storage
   adapters; `@clockField()` for `clockFields`.
@@ -2268,11 +2283,18 @@ the same and can't be mixed in one `models` value (a list or a record).
   `ModelDecl` entries. They receive the document's fields
   (`ModelFields<T>`), never instances. `reads`, `load` and `lazy` drive lazy
   loading (below).
-- A subclass inherits the declaration and adds statics or fields without
-  changing its base: shared code declares `Scene`, a backend lists
-  `SceneStore extends Scene` with `load`. `peer.collection(Scene)` opens the
-  peer's declared model of that type (the subclass); a class nobody declared
-  is its own model.
+- **One peer's additions (decided**, user, 2026-12-31). A subclass *without* its
+  own `@model` is the same type, refined on the peer that lists it in place of
+  the shared class: shared code declares `Scene`, a backend lists `SceneStore
+  extends Scene` with a `validate`. It isn't in the declaration hash. A
+  `validate` replaces the inherited one; call `super.validate(doc, ctx)` to keep
+  it. `load`, `reads` and `instances` may be added the same way (*inferred*).
+  Fields and `mountOf` may not (it throws), since other peers have to know
+  them. `peer.collection(Scene)` gives that type's collection, whichever of the
+  two is listed.
+- **An app's own annotations.** An app's decorator can put its metadata under a
+  key of its own (a symbol) in `context.metadata`; `metadataOf(cls)` reads it back,
+  inherited ones included. The mesh ignores it and it isn't in the hash.
 - **Instances (optional).** With `static instances = true` on the class, or
   the peer's `instances: true`, reads (`get`, `all`, `children`, `subtree`,
   observer payloads) return instances of the class, made from the replica's
@@ -2283,6 +2305,30 @@ the same and can't be mixed in one `models` value (a list or a record).
   the static flag (TypeScript sees it); otherwise they are typed as the
   fields, which instances also have. **Decided** (user, 2026-12-25):
   configurable, vspark keeps plain objects for now.
+
+### Models that extend each other
+
+A subclass *with* its own `@model('name')` is another type (0.4 decision 8).
+Tests: `inheritance.test.ts`.
+
+- It inherits fields, options and statics. `abstract` is not inherited.
+- A document's type is the class it was created as, for good. It has one
+  entry, in the replica of its own type. The collection of a base
+  (`Collection.members`) reads its own documents and those of every type below
+  it: `get`, `all`, `children`, `subtree`, `observe`, `onCommitted`, `load`.
+  `change.rtype` tells which type a document is.
+- A write through any of these collections goes to the document's own type:
+  one op, one undo step, checked by that type's `validate`. `create` makes a
+  document of the collection's own type; given an instance of a model class, of
+  that class's type, which has to extend the collection's.
+- **Abstract (decided**, user, 2026-12-31): `@model('name', { abstract: true })`
+  has no documents of its own; every peer refuses one (`abstract: …`). Without
+  it a base can have its own.
+- A base that isn't listed in `models` is declared along with what extends it.
+- Type names elsewhere are exact (*inferred*): `parents`, grants and
+  subscriptions that name a base don't cover the types that extend it.
+- A base's `onCommitted` also gets the subclasses' documents, so a store that
+  taps every collection must tap one or the other, or check `change.rtype`.
 
 ### Three constraints on the doc shape
 

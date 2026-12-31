@@ -11,6 +11,7 @@ import { deepEqual } from '../src/paths.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import { SHARE_RTYPE } from '../src/share.js';
 import { atHome, home, RUCD } from './grantShapes.js';
+import { declare, colOf } from './declare.js';
 
 interface Doc {
   id: string;
@@ -90,7 +91,7 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
   const mk = (peerId: string, ...transports: LoopbackPair['a'][]) => {
     const p = createMeshPeer({
       identity: { peerId },
-      models: MODELS,
+      models: declare(MODELS),
       transports,
       ackTimeoutMs: ackMs ?? 60_000,
       now: () => ms,
@@ -113,9 +114,9 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
   const R = { rtype: 'node', id: 'R' };
   A.grants.grant(atHome('A', 'A', TYPES, RUCD));
   B.grants.grant(atHome('B', 'B', [...TYPES, SHARE_RTYPE], RUCD));
-  A.collection<Doc>('node').create({ id: 'R' }, { parent: home('A') });
+  colOf<Doc>(A, 'node').create({ id: 'R' }, { parent: home('A') });
   if (outside)
-    A.collection<Doc>('node').create({ id: 'X' }, { parent: home('A') });
+    colOf<Doc>(A, 'node').create({ id: 'X' }, { parent: home('A') });
   const shared = TYPES.filter((t) => !hidden || t !== 'part');
   A.grants.grant({ grantee: 'B', root: R, types: shared, rights: RUCD });
   await flushAll();
@@ -128,7 +129,7 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
 
   const writes: { edit: Edit; outcome?: string }[] = [];
   const holds = (p: MeshPeer, id: string) =>
-    TYPES.some((t) => p.collection<Doc>(t).get(id));
+    TYPES.some((t) => colOf<Doc>(p, t).get(id));
   const run = (e: Edit): void => {
     const p = peers[e.p];
     const [what, at] = e.a as [any, any];
@@ -166,9 +167,9 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
   const view = (p: MeshPeer, root: string, types: string[]) => {
     const docs: Record<string, unknown> = {};
     for (const t of types)
-      for (const d of p.collection<Doc>(t).all()) {
+      for (const d of colOf<Doc>(p, t).all()) {
         if (d.id !== root && !p.tree.isDescendant(d.id, root)) continue;
-        const at = p.collection<Doc>(t).replica.placeOf(d.id);
+        const at = colOf<Doc>(p, t).replica.placeOf(d.id);
         docs[d.id] = { t, d, under: at?.parent?.id, order: at?.order };
       }
     const order = Object.fromEntries(
@@ -204,7 +205,7 @@ export async function twoServers({ ackMs, outside, hidden }: WorldOptions = {}) 
       return `${n} below ${root}:\n${JSON.stringify(got)}\nnot\n${JSON.stringify(want)}`;
     };
     const loose = (Object.keys(peers) as PeerName[]).flatMap((n) =>
-      TYPES.flatMap((t) => peers[n].collection<Doc>(t).all())
+      TYPES.flatMap((t) => colOf<Doc>(peers[n], t).all())
         .filter(({ id }) => {
           const { tree } = peers[n];
           return !tree.isDescendant(id, 'A') && !tree.isDescendant(id, 'B');
@@ -273,7 +274,7 @@ export async function playRandom(
   let n = 0;
   const pick = (p: MeshPeer, types = TYPES) => {
     const all = types
-      .flatMap((t) => p.collection<Doc>(t).all().map((d) => ({ t, id: d.id })))
+      .flatMap((t) => colOf<Doc>(p, t).all().map((d) => ({ t, id: d.id })))
       .filter((d) => types !== TYPES || !['R', 'X'].includes(d.id))
       .filter((d) => opts.outside || p.tree.isDescendant(d.id, 'R') || d.id === 'R');
     return all.length ? all[r(all.length)] : undefined;

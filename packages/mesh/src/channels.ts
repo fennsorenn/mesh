@@ -61,6 +61,11 @@ export class ChannelRegistry {
     this.map.set(name, props);
   }
 
+  /** Every channel defined, with its settings. */
+  all(): IterableIterator<[string, ChannelProps]> {
+    return this.map.entries();
+  }
+
   get(name: string): ChannelProps | undefined {
     return this.map.get(name);
   }

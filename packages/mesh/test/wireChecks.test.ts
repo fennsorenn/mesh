@@ -5,6 +5,7 @@ import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import { MESH_PROTOCOL } from '../src/wire.js';
 import { atNode, home, RUCD } from './grantShapes.js';
+import { colOf, declare, hashOf } from './declare.js';
 
 const MODELS = {
   folder: { parents: ['home', 'folder'] },
@@ -23,7 +24,7 @@ async function setup() {
   const l = createLoopbackPair('S', 'E');
   const s = createMeshPeer({
     identity: { peerId: 'S' },
-    models: MODELS,
+    models: declare(MODELS),
     transports: [l.a],
   });
   const got: any[] = [];
@@ -31,7 +32,7 @@ async function setup() {
   l.b.start({
     peerConnected: (_id: string, link: any) => {
       send = (m) => link.send(m);
-      send({ t: 'version', protocol: MESH_PROTOCOL, models: '0' });
+      send({ t: 'version', protocol: MESH_PROTOCOL, models: hashOf(declare(MODELS)) });
     },
     peerDisconnected: () => {},
     message: (_from: string, m: any) => {
@@ -47,8 +48,8 @@ async function setup() {
       onSignal: () => () => {},
     },
   } as any);
-  const folders = s.collection<any>('folder');
-  const notes = s.collection<any>('note');
+  const folders = colOf<any>(s, 'folder');
+  const notes = colOf<any>(s, 'note');
   folders.create({ id: 'R' });
   folders.create({ id: 'P' });
   notes.create({ id: 'priv', x: 'original' }, at('P'));
@@ -156,7 +157,7 @@ describe('the rights of a set', () => {
 
   it('a used id is told only to who may create there', async () => {
     const x = await setup();
-    x.s.collection<any>('secret').create({ id: 'hidden' }, at('P'));
+    colOf<any>(x.s, 'secret').create({ id: 'hidden' }, at('P'));
     await x.grant(CREATE);
     const make = (id: string, where: string, ack: string) =>
       x.op({ id, data: { id }, at: at(where), ack });
@@ -289,7 +290,7 @@ describe('who speaks for what', () => {
     x.s.addTransport(lt.a);
     const t = createMeshPeer({
       identity: { peerId: 'S#t' },
-      models: MODELS,
+      models: declare(MODELS),
       transports: [lt.b],
     });
     const types = ['note', 'folder'];

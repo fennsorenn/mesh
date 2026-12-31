@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import { home } from './grantShapes.js';
+import { colOf, declare } from './declare.js';
 
 interface Doc {
   id: string;
@@ -28,22 +29,22 @@ describe('unstored documents in a subtree', () => {
     const models = MODELS;
     const a = createMeshPeer({
       identity: { peerId: 'A' },
-      models,
+      models: declare(models),
       transports: [],
     });
     const b = createMeshPeer({
       identity: { peerId: 'B' },
-      models,
+      models: declare(models),
       transports: [],
     });
     const lb = createLoopbackPair('A', 'B');
     a.addTransport(lb.a);
     b.addTransport(lb.b);
-    a.collection<Doc>('node').create({ id: 'root' });
-    const aCmd = a.collection<Doc>('cmd');
+    colOf<Doc>(a, 'node').create({ id: 'root' });
+    const aCmd = colOf<Doc>(a, 'cmd');
     const seen: string[] = [];
-    b.collection<Doc>('node');
-    b.collection<Doc>('cmd').observe('**', (c) => seen.push(c.id));
+    colOf<Doc>(b, 'node');
+    colOf<Doc>(b, 'cmd').observe('**', (c) => seen.push(c.id));
     a.grants.grant({
       grantee: 'B',
       root: { rtype: 'node', id: 'root' },
@@ -70,19 +71,19 @@ describe('unstored documents in a subtree', () => {
   });
 
   it('refuses one whose id another type’s document uses, here and off the wire', async () => {
-    const models = FRAMES;
+    const models = declare(FRAMES);
     const a = createMeshPeer({ identity: { peerId: 'A' }, models });
     const b = createMeshPeer({ identity: { peerId: 'B' }, models });
     const lb = createLoopbackPair('A', 'B');
     a.addTransport(lb.a);
     b.addTransport(lb.b);
-    const nodes = a.collection<Doc>('node');
+    const nodes = colOf<Doc>(a, 'node');
     nodes.create({ id: 'root' });
     nodes.create({ id: 'child' }, { parent: node('root') });
     nodes.create({ id: 'other' });
-    b.collection<Doc>('node');
+    colOf<Doc>(b, 'node');
     const seen: string[] = [];
-    b.collection<Doc>('frame').observe('**', (c) => seen.push(c.id));
+    colOf<Doc>(b, 'frame').observe('**', (c) => seen.push(c.id));
     a.grants.grant({
       grantee: 'B',
       root: home('A'),
@@ -94,7 +95,7 @@ describe('unstored documents in a subtree', () => {
     await sub;
     expect(b.tree.parentOf('child')?.id).toBe('root');
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const frames = a.collection<Doc>('frame');
+    const frames = colOf<Doc>(a, 'frame');
     const own = frames.create(
       { id: 'child' },
       { channel: 'preview', parent: node('other') }
@@ -104,7 +105,7 @@ describe('unstored documents in a subtree', () => {
       reason: expect.stringMatching(/^id-in-use: frame 'child'.* a node/),
     });
     // B holds a node A doesn't: A may send the frame, B drops it.
-    b.collection<Doc>('node').create({ id: 'bs' });
+    colOf<Doc>(b, 'node').create({ id: 'bs' });
     frames.create({ id: 'bs' }, { channel: 'preview', parent: node('other') });
     frames.create({ id: 'f1' }, { channel: 'preview', parent: node('other') });
     for (let i = 0; i < 5; i++) await lb.flush();
@@ -121,27 +122,27 @@ describe('unstored documents in a subtree', () => {
     const models = MODELS;
     const a = createMeshPeer({
       identity: { peerId: 'A' },
-      models,
+      models: declare(models),
       transports: [],
     });
-    a.collection<Doc>('node').create({ id: 'root' });
-    const aCmd = a.collection<Doc>('cmd');
+    colOf<Doc>(a, 'node').create({ id: 'root' });
+    const aCmd = colOf<Doc>(a, 'cmd');
     const seen: Record<string, string[]> = {};
     const flushes: (() => Promise<void>)[] = [];
     const subs: Promise<unknown>[] = [];
     for (const id of ['B', 'C']) {
       const peer = createMeshPeer({
         identity: { peerId: id },
-        models,
+        models: declare(models),
         transports: [],
       });
       const lb = createLoopbackPair('A', id);
       a.addTransport(lb.a);
       peer.addTransport(lb.b);
       flushes.push(lb.flush);
-      peer.collection<Doc>('node');
+      colOf<Doc>(peer, 'node');
       seen[id] = [];
-      peer.collection<Doc>('cmd').observe('**', (c) => seen[id].push(c.id));
+      colOf<Doc>(peer, 'cmd').observe('**', (c) => seen[id].push(c.id));
       a.grants.grant({
         grantee: id,
         root: { rtype: 'node', id: 'root' },
@@ -170,17 +171,17 @@ describe('unstored documents in a subtree', () => {
   });
 
   it("a control write under a home-rooted grant reaches the server's tab", async () => {
-    const models = MODELS;
+    const models = declare(MODELS);
     const s = createMeshPeer({ identity: { peerId: 'S' }, models });
     const t = createMeshPeer({ identity: { peerId: 'S#t' }, models });
     const lb = createLoopbackPair('S', 'S#t');
     s.addTransport(lb.a);
     t.addTransport(lb.b);
-    s.collection<Doc>('node').create({ id: 'n1' });
-    const sCmd = s.collection<Doc>('cmd');
-    t.collection<Doc>('node');
+    colOf<Doc>(s, 'node').create({ id: 'n1' });
+    const sCmd = colOf<Doc>(s, 'cmd');
+    colOf<Doc>(t, 'node');
     const seen: string[] = [];
-    t.collection<Doc>('cmd').observe('**', (c) => seen.push(c.id));
+    colOf<Doc>(t, 'cmd').observe('**', (c) => seen.push(c.id));
     // The server's tabs (grantee: the server) may read commands at home.
     s.grants.grant({
       grantee: 'S',

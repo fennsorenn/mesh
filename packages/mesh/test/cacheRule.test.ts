@@ -28,7 +28,7 @@ import type { ModelDecl } from '../src/collection.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { MeshTransport } from '../src/transport.js';
 import type { MeshMessage, SubOkMsg } from '../src/wire.js';
-import { home, placed, RUCD } from './grantShapes.js';
+import { home, placed, placedModels, RUCD } from './grantShapes.js';
 import {
   linked,
   settle,
@@ -37,6 +37,7 @@ import {
   writes,
   type Doc as CDoc,
 } from './collabShape.js';
+import { colOf } from './declare.js';
 
 interface Doc {
   id: string;
@@ -123,7 +124,7 @@ async function topology(opts: Opts = {}) {
       },
     });
   const cfg = {
-    models: MODELS,
+    models: placedModels(MODELS),
     clockHandshakeTimeoutMs: 50,
     ackTimeoutMs: 10_000,
   };
@@ -187,7 +188,7 @@ async function topology(opts: Opts = {}) {
   }
   const removes: AppliedChange<Doc>[] = [];
   for (const rtype of TYPES)
-    b.collection<Doc>(rtype).observe('**', (ch) => {
+    colOf<Doc>(b, rtype).observe('**', (ch) => {
       if (ch.op === 'remove') removes.push(ch);
     });
 
@@ -205,8 +206,8 @@ async function topology(opts: Opts = {}) {
     ab1,
     /** B's subscriptions to `note` and `live` everywhere. */
     subs,
-    note: (p: MeshPeer) => p.collection<Doc>('note'),
-    live: (p: MeshPeer) => p.collection<Doc>('live'),
+    note: (p: MeshPeer) => colOf<Doc>(p, 'note'),
+    live: (p: MeshPeer) => colOf<Doc>(p, 'live'),
     async restartA(
       hydrate: (a: MeshPeer) => void = () => {},
       now?: () => number
@@ -324,7 +325,7 @@ describe('a complete snapshot (from the home)', () => {
       expect(x.live(x.a).get('~B:target')).toBeUndefined();
 
       await x.restartA((a) =>
-        a.collection<Doc>('note').create({ id: 'target', x: 1 })
+        colOf<Doc>(a, 'note').create({ id: 'target', x: 1 })
       );
       for (const p of [x.b, x.t])
         expect(x.live(p).get('~B:target')).toMatchObject({
@@ -347,8 +348,8 @@ describe('a complete snapshot (from the home)', () => {
       x.note(x.b).observe('**', (ch) => changes.push(ch));
       const behind = () => Date.now() - 60_000;
       await x.restartA((a) => {
-        a.collection<Doc>('note').create({ id: 'n1', x: 5 });
-        a.collection<Doc>('live').create({ id: 'r1', x: 5 });
+        colOf<Doc>(a, 'note').create({ id: 'n1', x: 5 });
+        colOf<Doc>(a, 'live').create({ id: 'r1', x: 5 });
       }, behind);
       for (const p of [x.b, x.t]) {
         expect(x.note(p).get('n1')).toMatchObject({ x: 5 });
@@ -376,7 +377,7 @@ describe('a complete snapshot (from the home)', () => {
       x.note(x.b).putTombstone('gone', { t: 1e15, c: 0, n: 'B' }, ['A']);
       x.note(x.b).putTombstone('own', { t: 1e15, c: 0, n: 'B' }, ['B']);
       await x.restartA((a) =>
-        a.collection<Doc>('note').create({ id: 'gone', x: 1 })
+        colOf<Doc>(a, 'note').create({ id: 'gone', x: 1 })
       );
       expect(x.note(x.b).replica.isTombstoned('own')).toBe(true);
       // The home's copy, older than the tombstone was, is what stands.
@@ -613,7 +614,7 @@ describe('a direct link (tab to tab) vouches only for the sending tab’s home',
     const s1a = link('S1', 'S1#a');
     const s2b = link('S2', 'S2#b');
     const ab = link('S1#a', 'S2#b');
-    const cfg = { models: MODELS, clockHandshakeTimeoutMs: 50 };
+    const cfg = { models: placedModels(MODELS), clockHandshakeTimeoutMs: 50 };
     const s1 = createMeshPeer({
       identity: { peerId: 'S1' },
       transports: [s1s2.a, s1a.a],
@@ -662,13 +663,13 @@ describe('a direct link (tab to tab) vouches only for the sending tab’s home',
         types: ['note'],
         rights: RUCD,
       });
-      s1.collection<Doc>('note').create({ id: 'd1', home: 'S1' });
+      colOf<Doc>(s1, 'note').create({ id: 'd1', home: 'S1' });
       await flush();
       await s2.subscribe({ types: ['note'] });
       await a.subscribe({ types: ['note'] });
       await b.subscribe({ types: ['note'] });
       await flush();
-      const bn = b.collection<Doc>('note');
+      const bn = colOf<Doc>(b, 'note');
       expect(bn.get('d1')).toBeDefined();
       // B holds a doc of S1's home that S1#a lacks, and one of S1#a's home.
       const stamp = { t: 1, c: 0, n: 'S1' };

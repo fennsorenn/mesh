@@ -12,6 +12,7 @@ import type { AppliedChange } from '../src/replica.js';
 import { keyAfter, keyBefore, keyBetween } from '../src/fracIndex.js';
 import { linked } from './collabShape.js';
 import { atHome, home, RUCD } from './grantShapes.js';
+import { colOf, declare, pretending } from './declare.js';
 
 interface Doc {
   id: string;
@@ -34,11 +35,11 @@ const ids = (refs: { id: string }[]) => refs.map((r) => r.id);
 function open(peerId: string, transports = [] as LoopbackPair['a'][]) {
   const peer = createMeshPeer({
     identity: { peerId },
-    models: MODELS,
+    models: declare(MODELS),
     transports,
     ackTimeoutMs: 500,
   });
-  const col = (t: string) => peer.collection<Doc>(t);
+  const col = (t: string) => colOf<Doc>(peer, t);
   return {
     peer,
     scenes: col('scene'),
@@ -125,7 +126,7 @@ describe('the parent is the mesh’s', () => {
     const seen: unknown[] = [];
     const p = createMeshPeer({
       identity: { peerId: 'S' },
-      models: {
+      models: declare({
         node: { parents: ['home', 'node'] },
         part: {
           parents: ['node'],
@@ -134,10 +135,10 @@ describe('the parent is the mesh’s', () => {
             return d as Doc;
           },
         },
-      },
+      }),
     });
-    p.collection<Doc>('node').create({ id: 'n1' });
-    p.collection<Doc>('part').create({ id: 'p1' }, node('n1'));
+    colOf<Doc>(p, 'node').create({ id: 'n1' });
+    colOf<Doc>(p, 'part').create({ id: 'p1' }, node('n1'));
     expect(seen).toEqual([{ rtype: 'node', id: 'n1' }, home('S')]);
   });
 
@@ -150,8 +151,7 @@ describe('the parent is the mesh’s', () => {
     one.nodes.create({ id: 'n1' }, { before: 'n2' });
     const two = open('S');
     for (const r of rows)
-      two.peer
-        .collection<Doc>(r.id === 's1' ? 'scene' : 'node')
+      colOf<Doc>(two.peer, r.id === 's1' ? 'scene' : 'node')
         .put(r.doc!, { v: r.v!, place: r.place });
     expect(ids(two.peer.tree.children('s1'))).toEqual(['n1', 'n2']);
     expect(two.nodes.replica.placeOf('n1')).toEqual(
@@ -180,16 +180,17 @@ describe('refusals', () => {
   it('the home refuses it too, from a tab that thinks otherwise', async () => {
     const link = createLoopbackPair('S', 'S#t');
     const s = open('S', [link.a]);
+    const other = declare({ ...MODELS, part: { parents: ['scene'] } });
     const t = createMeshPeer({
       identity: { peerId: 'S#t' },
-      models: { ...MODELS, part: { parents: ['scene'] } },
-      transports: [link.b],
+      models: other,
+      transports: [pretending(link.b, other, declare(MODELS))],
     });
     s.peer.grants.grant(atHome('S', 'S', TYPES, RUCD));
     s.scenes.create({ id: 's1' });
     t.collection('scene');
     await t.subscribe({ types: ['scene'] });
-    const h = t.collection<Doc>('part').create({ id: 'x' }, scene('s1'));
+    const h = colOf<Doc>(t, 'part').create({ id: 'x' }, scene('s1'));
     expect(await h.ack).toMatchObject({
       status: 'rejected',
       reason: expect.stringMatching(/^parent-not-allowed/),
@@ -423,7 +424,7 @@ describe('move', () => {
     const seen: unknown[] = [];
     const p = createMeshPeer({
       identity: { peerId: 'S' },
-      models: {
+      models: declare({
         node: {
           parents: ['home', 'node'],
           validate: (d, ctx) => {
@@ -432,9 +433,9 @@ describe('move', () => {
             return { ...(d as Doc), under: ctx.parent!.id } as Doc;
           },
         },
-      },
+      }),
     });
-    const n = p.collection<Doc>('node');
+    const n = colOf<Doc>(p, 'node');
     for (const id of ['a', 'locked', 'x']) n.create({ id });
     expect(await n.move('x', node('locked')).ack).toMatchObject({
       reason: 'locked',
@@ -772,14 +773,14 @@ describe('remove takes the subtree', () => {
     const link = createLoopbackPair('S', 'S#t');
     const s = createMeshPeer({
       identity: { peerId: 'S' },
-      models: MODELS,
+      models: declare(MODELS),
       transports: [link.a],
       undo: { keepRemoved: 1 },
     });
     const t = open('S#t', [link.b]);
     for (const r of TYPES) s.collection(r);
     s.grants.grant(atHome('S', 'S', TYPES, RUCD));
-    for (const id of ['s1', 's2']) s.collection<Doc>('scene').create({ id });
+    for (const id of ['s1', 's2']) colOf<Doc>(s, 'scene').create({ id });
     await t.peer.subscribe({ types: TYPES });
     await t.scenes.remove('s1').ack;
     await t.scenes.remove('s2').ack;
@@ -798,12 +799,12 @@ describe('remove takes the subtree', () => {
     try {
       const names = (p: MeshPeer) =>
         ['space', 'inner', 'leaf'].filter((id) =>
-          p.collection<Doc>('doc').get(id)
+          colOf<Doc>(p, 'doc').get(id)
         );
-      const docs = x.t.collection<Doc>('doc');
+      const docs = colOf<Doc>(x.t, 'doc');
       // Refused at first.
       let no = true;
-      x.a.collection<Doc>('doc').onCommitted((c) => {
+      colOf<Doc>(x.a, 'doc').onCommitted((c) => {
         if (no && c.op === 'remove') throw new Error('no');
       });
       let h = docs.remove('inner');
@@ -1038,31 +1039,30 @@ describe('a server’s write another home refuses', () => {
       const sees = () => [x.s, x.t].map((p) => p.tree.parentOf('leaf')?.id);
       await x.flush();
       expect(sees()).toEqual(['inner', 'inner']);
-      x.a.collection<Doc>('doc').onCommitted((c) => {
+      colOf<Doc>(x.a, 'doc').onCommitted((c) => {
         if (c.origin === 'S') throw new Error('no');
       });
-      const m = x.s.collection<Doc>('doc').move('leaf', { parent: { rtype: 'doc', id: 'space' } });
+      const m = colOf<Doc>(x.s, 'doc').move('leaf', { parent: { rtype: 'doc', id: 'space' } });
       await x.flush();
       expect((await m.ack).status).toBe('rejected');
       await x.flush();
       expect(sees()).toEqual(['inner', 'inner']);
-      const h = x.s.collection<Doc>('doc').set('leaf', 'name', 'refused');
+      const h = colOf<Doc>(x.s, 'doc').set('leaf', 'name', 'refused');
       await x.flush();
       expect((await h.ack).status).toBe('rejected');
       await x.flush();
-      expect(x.s.collection<Doc>('doc').get('leaf')?.name).toBe('leaf');
-      expect(x.t.collection<Doc>('doc').get('leaf')?.name).toBe('leaf');
+      expect(colOf<Doc>(x.s, 'doc').get('leaf')?.name).toBe('leaf');
+      expect(colOf<Doc>(x.t, 'doc').get('leaf')?.name).toBe('leaf');
       // A refused create and a refused removal, too.
-      const c = x.s
-        .collection<Doc>('doc')
+      const c = colOf<Doc>(x.s, 'doc')
         .create({ id: 'new' }, { parent: { rtype: 'doc', id: 'space' } });
-      const r = x.s.collection<Doc>('doc').remove('leaf');
+      const r = colOf<Doc>(x.s, 'doc').remove('leaf');
       await x.flush();
       expect((await c.ack).status).toBe('rejected');
       expect((await r.ack).status).toBe('rejected');
       await x.flush();
-      expect(x.t.collection<Doc>('doc').get('new')).toBeUndefined();
-      expect(x.t.collection<Doc>('doc').get('leaf')?.name).toBe('leaf');
+      expect(colOf<Doc>(x.t, 'doc').get('new')).toBeUndefined();
+      expect(colOf<Doc>(x.t, 'doc').get('leaf')?.name).toBe('leaf');
       expect(sees()).toEqual(['inner', 'inner']);
     } finally {
       x.close();

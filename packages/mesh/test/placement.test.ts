@@ -10,6 +10,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import { SHARE_RTYPE } from '../src/share.js';
 import type { Rights } from '../src/sync.js';
 import { atHome, home, RUCD } from './grantShapes.js';
+import { colOf, declare } from './declare.js';
 
 interface Doc {
   id: string;
@@ -40,7 +41,7 @@ async function setup(links: [string, string][], rights: Rights = RUCD) {
       n,
       createMeshPeer({
         identity: { peerId: n },
-        models: MODELS,
+        models: declare(MODELS),
         ackTimeoutMs: 500,
         transports: links.flatMap(([a, b], i) =>
           a === n ? [pairs[i].a] : b === n ? [pairs[i].b] : []
@@ -50,7 +51,7 @@ async function setup(links: [string, string][], rights: Rights = RUCD) {
   ) as Record<string, MeshPeer>;
   for (const p of Object.values(peers))
     for (const t of Object.keys(MODELS)) p.collection(t);
-  const col = (n: string, t: string) => peers[n].collection<Doc>(t);
+  const col = (n: string, t: string) => colOf<Doc>(peers[n], t);
   const flush = async (n = 10) => {
     for (let i = 0; i < n; i++) for (const l of pairs) await l.flush();
   };
@@ -244,7 +245,7 @@ describe('a create below a parent the home never saw', () => {
     expect((await h.ack).status).toBe('rejected');
     for (const p of Object.values(x.peers))
       for (const [type, id] of [['node', 'up'], ['node', 'low'], ['status', 'st']])
-        expect(p.collection<Doc>(type).get(id)).toBeUndefined();
+        expect(colOf<Doc>(p, type).get(id)).toBeUndefined();
     expect(x.order()).toBe('p0 n1 p1 n2 p2');
   });
 
@@ -319,8 +320,10 @@ it('a document is an object', async () => {
     });
     expect(nodes.get('n1')).toEqual({ id: 'n1' });
   }
-  const p = createMeshPeer({ identity: { peerId: 'P' } });
-  const col = p.collection<Doc>('doc', { validate: () => 5 as never });
+  const p = createMeshPeer({ identity: { peerId: 'P' },
+    models: declare({ doc: { validate: () => 5 as never } }),
+  });
+  const col = colOf<Doc>(p, 'doc');
   expect(
     await col.create({ id: 'd' }, { parent: home('P') }).ack
   ).toMatchObject({ status: 'rejected' });

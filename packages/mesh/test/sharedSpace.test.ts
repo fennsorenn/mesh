@@ -15,7 +15,9 @@ import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import type { AppliedChange } from '../src/replica.js';
 import { SHARE_RTYPE } from '../src/share.js';
-import { atHome, atNode, home, RUCD, placed } from './grantShapes.js';
+import { atHome, atNode, home, RUCD, placed, placedModels } from './grantShapes.js';
+
+const MODELS = placedModels({ doc: {} });
 
 interface Doc {
   id: string;
@@ -46,21 +48,24 @@ async function space() {
   const s1s2 = link('S1', 'S2');
   const s2b = link('S2', 'S2#b');
   const s1 = createMeshPeer({
+    models: placedModels({ doc: { validate: s1Rule } }),
     identity: { peerId: 'S1' },
     transports: [s1s2.a],
     ackTimeoutMs: 500,
   });
   const s2 = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S2' },
     transports: [s1s2.b, s2b.a],
     ackTimeoutMs: 500,
   });
   const b = createMeshPeer({
+    models: MODELS,
     identity: { peerId: 'S2#b' },
     transports: [s2b.b],
     ackTimeoutMs: 500,
   });
-  const s1Docs = placed<Doc>(s1, 'doc', { parent, validate: s1Rule });
+  const s1Docs = placed<Doc>(s1, 'doc', { parent });
   const s2Docs = placed<Doc>(s2, 'doc', { parent });
   const bDocs = placed<Doc>(b, 'doc', { parent });
   const s1Saved: string[] = [];
