@@ -66,20 +66,11 @@ the gesture's starting value is skipped, one commit = one undo step,
 `{ value, oninput, onblur }` for spreading; `parse` converts the input string.
 
 A preview stays, on every peer, until a commit or `cancel()` ends it. A commit
-that changes nothing cancels it too. A control that can go away mid-edit calls
-`cancel` itself, since the binding has no lifecycle of its own (mesh-react's hook
-does it on unmount):
-
-```svelte
-<script lang="ts">
-  import { onDestroy } from 'svelte';
-  const title = meshField(notes, id, 'title', '');
-  onDestroy(title.cancel);
-</script>
-```
-
-With the field in a `$derived`, cancel the old one when `id` changes as well: an
-`$effect` that reads it and returns its `cancel` covers both.
+that changes nothing cancels it too. A field created in a component (or an
+effect, or an `$effect.root`) cancels itself when that goes away, as mesh-react's
+hook does on unmount; one in a `$derived` also when the derived makes a new one
+(another `id`). The constructor registers an `$effect` for it. Created anywhere
+else there is nothing to register with: call `cancel` yourself.
 
 `commit` takes an optional value — don't pass it directly as an event handler
 (`onblur={title.commit}` would commit the event object); wrap it.

@@ -66,6 +66,7 @@ import {
   fieldWrites,
   flattenToLeaves,
   getPath,
+  hasPath,
   setPath,
   type FieldWrite,
   pathAtOrAbove,
@@ -75,6 +76,7 @@ import {
   withoutWrite,
   type AppliedChange,
   type ApplyMeta,
+  type Creator,
   type DocState,
   type LayerValue,
   type LayerWrite,
@@ -99,6 +101,7 @@ import type {
   SubOkMsg,
   SubscribeMsg,
   SubscriptionRequest,
+  UnsaveRequest,
 } from './wire.js';
 import { MESH_PROTOCOL } from './wire.js';
 import { Lazy, LazyRefusal, type LazyApi, type MeshLoader } from './lazy.js';
@@ -220,6 +223,8 @@ export interface UndoEntry {
   /** A removal's stamp: which one a restore undoes (an id can be used, and
    *  removed, again). */
   removal?: HLC;
+  /** A save of a document that wasn't: what it was before. */
+  unsaved?: { base: string; by: string; doc: unknown };
 }
 
 /** A place with the siblings around it: a position that holds when the home
@@ -1786,7 +1791,8 @@ export class MeshPeer implements PeerCore {
 
   /** created → remove; removed/modified → restore the prior committed doc. */
   private applyInverse(col: AnyCollection, e: UndoEntry): void {
-    if (e.op === 'created') col.remove(e.id);
+    if (e.op === 'created' && e.unsaved) this.undoSave(col, e, e.unsaved);
+    else if (e.op === 'created') col.remove(e.id);
     else if (e.op === 'removed')
       this.localWrite(col, {
         op: 'restore',
@@ -1799,13 +1805,54 @@ export class MeshPeer implements PeerCore {
     else this.putBack(col, e.id, e.after, e.before, e.to, e.from);
   }
 
+  /** A saved document goes back to what it was before (see unsave). */
+  private undoSave(
+    col: AnyCollection,
+    e: UndoEntry,
+    { base, by, doc }: NonNullable<UndoEntry['unsaved']>
+  ): void {
+    if (this.channels.get(base)!.local) {
+      // Only this peer had it.
+      const place = col.replica.placeOf(e.id);
+      col.remove(e.id);
+      this.localWrite(col, {
+        op: 'upsert',
+        id: e.id,
+        data: doc,
+        channel: base,
+        place,
+      });
+      return;
+    }
+    const data: UnsaveRequest = { base, by, writes: fieldWrites(e.after, doc) };
+    this.localWrite(col, {
+      op: 'unsave',
+      id: e.id,
+      channel: col.order.main!,
+      data,
+    });
+  }
+
   /** created/modified → re-apply the new doc; removed → remove again. */
   private applyForward(col: AnyCollection, e: UndoEntry): void {
     if (e.op === 'removed') {
       e.docs = this.removedDocs(col, e.id);
       col.remove(e.id);
       e.removal = col.replica.captureState(e.id).tomb?.v;
-    } else if (e.op === 'created')
+    } else if (e.op === 'created') {
+      const now = e.unsaved && col.replica.raw(e.id);
+      if (e.unsaved && now) {
+        // Saved again as it is by now, with what the save changed.
+        let data: unknown = now;
+        for (const w of fieldWrites(e.unsaved.doc, e.after))
+          data = w.gone ? deletePath(data, w.path) : setPath(data, w.path, w.value);
+        e.unsaved = {
+          base: col.baseOf(e.id),
+          by: col.replica.creatorOf(e.id)?.by ?? e.unsaved.by,
+          doc: now,
+        };
+        e.after = data;
+      }
       this.localWrite(col, {
         op: 'upsert',
         id: e.id,
@@ -1813,7 +1860,7 @@ export class MeshPeer implements PeerCore {
         channel: col.order.main!,
         place: e.to && this.placeAt(e.id, e.to),
       });
-    else this.putBack(col, e.id, e.before, e.after, e.from, e.to);
+    } else this.putBack(col, e.id, e.before, e.after, e.from, e.to);
   }
 
   /** Turn what the replayed write changed back (or forward again): only the
@@ -1878,7 +1925,9 @@ export class MeshPeer implements PeerCore {
       const e = entries[last ? entries.length - 1 : 0];
       const left = last ? e.after : e.before;
       const col = this.collections.get(e.rtype)!;
-      const now = col.replica.raw(e.id);
+      // Before its save, a document counts as not there.
+      const unsaved = !last && !!e.unsaved && !col.isSaved(e.id);
+      const now = unsaved ? undefined : col.replica.raw(e.id);
       if (left === undefined || now === undefined) {
         if (left !== now) return false;
         continue;
@@ -2812,6 +2861,164 @@ export class MeshPeer implements PeerCore {
         },
       }),
     };
+  }
+
+  /** An `unsave` this peer issues (undo of a save). Its home says what
+   *  becomes of the document; until then it stays as it is. */
+  private writeUnsave(
+    col: AnyCollection,
+    w: LocalWrite,
+    set: OpenSet,
+    decider: string,
+    reject: (reason: string) => WriteHandle
+  ): WriteHandle {
+    const v = this.clock.tick();
+    if (decider === 'self') {
+      const why = this.unsave(col, w.id, w.data as UnsaveRequest, v, this.id);
+      if (why !== undefined) return reject(why);
+      const outcome: WriteOutcome = { status: 'acked' };
+      return {
+        ack: new Promise((resolve) => set.settles.push({ resolve, outcome })),
+      };
+    }
+    const hop = this.hopToward(decider);
+    if (!hop) return reject('authority-offline');
+    if (!this.grantorOfWrite(decider, col.rtype, w.id)) return reject('denied');
+    const opId = uuid();
+    const env = this.envelope(col, w, v, opId);
+    set.envs.add(env);
+    this.towardDecider.set(env, hop);
+    this.deliver(env, new Set([hop]));
+    const pre = col.replica.captureState(w.id);
+    set.entries.push({ col, id: w.id, pre, channel: w.channel, opId });
+    return {
+      ack: this.awaitAck(opId, {
+        col,
+        id: w.id,
+        hop,
+        stamp: v,
+        pre,
+        yielded: true,
+        write: {
+          op: 'unsave',
+          data: w.data,
+          meta: { origin: this.id, channel: w.channel },
+        },
+      }),
+    };
+  }
+
+  /** This peer, the home, undoes a save as part of the open set. Returns why
+   *  not. `via`: who asked, for `origin`. */
+  private unsave(
+    col: AnyCollection,
+    id: string,
+    req: UnsaveRequest,
+    v: HLC,
+    origin: string,
+    via?: string
+  ): string | undefined {
+    if (!col.isSaved(id)) return `not-saved: ${col.rtype} '${id}'`;
+    const main = col.baseOf(id);
+    const former = col.replica.formerOf(id);
+    const { base, by } = former
+      ? { base: former.base, by: former.creator.by }
+      : req;
+    const props = this.channels.get(base);
+    if (!props || props.local || !col.order.above(base, main)) return 'malformed';
+    const ends = props.endsWithWriter;
+    const direct = this.links.has(by);
+    if (ends && !former && by !== this.id && by !== origin && !direct) {
+      // Its creator is gone, and it would have gone along.
+      this.takeBelow(col, id, v);
+      this.localWrite(col, {
+        op: 'remove',
+        id,
+        channel: main,
+        undo: false,
+        partOf: { v },
+      });
+      return this.currentSet?.failed;
+    }
+    if (ends && this.below(id).some((d) => d.col.isSaved(d.id)))
+      return `parent-ends: '${id}' would go with its creator, and saved documents lie below it`;
+    let writes = req.writes;
+    const pre = col.replica.captureState(id);
+    try {
+      const checked =
+        props.validated && writes.length
+          ? this.checkWrite(col, 'fields', id, undefined, writes, origin, {
+              doc: pre.doc,
+              parent: pre.place?.parent,
+              decides: true,
+              store: this.replicaView,
+              afterCommit: (fn) => this.currentSet?.after.push(fn),
+            })
+          : undefined;
+      if (checked?.corrected) writes = fieldWrites(pre.doc, checked.data);
+      this.currentSet?.entries.push({ col, id, pre, channel: main });
+      this.unstored(col, id, main, origin);
+    } catch (e) {
+      return errMsg(e);
+    }
+    const at = this.now();
+    const change = col.replica.unsave(
+      id,
+      former ?? {
+        base,
+        creator: {
+          by,
+          via:
+            by === this.id ? undefined : by === origin ? via : direct ? by : via,
+          at,
+        },
+      },
+      writes,
+      v,
+      { origin, channel: base }
+    );
+    if (change) this.notifyLater(() => col.notify(change));
+    this.startBeat();
+    this.afterCommit(() => {
+      // Who asked has it with the answer: again, it would undo what came since.
+      for (const p of this.holders(col, id))
+        if (p !== via) this.sendState(col, id, p);
+    });
+    return undefined;
+  }
+
+  /** `id` isn't saved any more, but still here: a durable peer deletes what
+   *  it stored. */
+  private unstored(
+    col: AnyCollection,
+    id: string,
+    channel: string,
+    origin: string
+  ): void {
+    col.runTaps({
+      op: 'remove',
+      rtype: col.rtype,
+      id,
+      origin,
+      channel,
+      dropped: true,
+    });
+  }
+
+  /** The same, told by its home, or because its save was refused. */
+  private noteUnsaved(
+    col: AnyCollection,
+    id: string,
+    was: string | undefined,
+    origin: string
+  ): void {
+    if (!col.order.persisted(was) || !col.replica.has(id) || col.isSaved(id))
+      return;
+    try {
+      this.unstored(col, id, was!, origin);
+    } catch (e) {
+      console.error('[mesh] tap failed:', e);
+    }
   }
 
   /** Register a write awaiting its decider's verdict. */
@@ -4388,7 +4595,7 @@ export class MeshPeer implements PeerCore {
     if (guarded && !this.currentSet && this.lazyState.active) {
       const wait = this.lazyWait(
         col,
-        w.op,
+        w.op === 'unsave' ? 'remove' : w.op,
         w.id,
         w.path,
         w.data,
@@ -4491,13 +4698,15 @@ export class MeshPeer implements PeerCore {
     }
     if (w.op === 'restore')
       return this.writeRestore(col, w, set!, decider, reject, unplace);
+    if (w.op === 'unsave')
+      return this.writeUnsave(col, w, set!, decider, reject);
 
     // Validate local writes too (fail fast; corrections apply locally). A
     // corrected write becomes a whole-document upsert of the corrected doc.
     const after: (() => void)[] = [];
     let data = w.data;
     let corrected = false;
-    if (w.op !== 'remove' && ch.transport !== 'lossy') {
+    if (w.op !== 'remove' && ch.validated) {
       try {
         const checked = this.checkWrite(
           col,
@@ -4587,6 +4796,13 @@ export class MeshPeer implements PeerCore {
     // Saving a document creates it, as far as undo goes.
     const before =
       loggable && !promotes ? col.replica.raw(w.id) : undefined;
+    const wasUnsaved = promotes
+      ? {
+          base,
+          by: col.replica.creatorOf(w.id)?.by ?? this.id,
+          doc: col.replica.raw(w.id),
+        }
+      : undefined;
     const from = loggable && !promotes
       ? (removedFrom ?? this.spotOf(col.rtype, w.id))
       : undefined;
@@ -4614,6 +4830,7 @@ export class MeshPeer implements PeerCore {
           { doc: col.replica.raw(w.id), spot: this.spotOf(col.rtype, w.id) }
         )
       : undefined;
+    if (undoEntry && wasUnsaved) undoEntry.unsaved = wasUnsaved;
     if (undoEntry && takes) Object.assign(undoEntry, { docs, removal: v });
     // Bound now, not at push time: with a remote decider the entry is logged
     // on ack, by which point the batch has long since closed.
@@ -5283,7 +5500,7 @@ export class MeshPeer implements PeerCore {
         if (!col || env.origin === this.id) return [];
         const w = this.lazyWait(
           col,
-          env.op,
+          env.op === 'unsave' ? 'remove' : env.op,
           env.id,
           env.path,
           env.data,
@@ -5541,6 +5758,26 @@ export class MeshPeer implements PeerCore {
             : idInUse(env.rtype, env.id, clash)
         );
       if (!this.admitOp(senderId, env, col, exists, places)) return refuse('denied');
+      if (env.op === 'unsave') {
+        if (!it.guarded || !isUnsave(env.data)) return refuse('malformed');
+        if (!exists && it.decider === 'self')
+          return refuse(`not-found: ${env.rtype} '${env.id}'`);
+        const data: UnsaveRequest = {
+          ...env.data,
+          writes: col.cfg.clockFields
+            ? (this.localizeClocks(
+                col,
+                undefined,
+                env.data.writes,
+                senderId
+              ) as FieldWrite[])
+            : env.data.writes,
+        };
+        bases.set(env.id, data.base);
+        it.env = { ...env, data };
+        it.data = data;
+        continue;
+      }
       const base = exists
         ? (bases.get(env.id) ?? col.replica.baseOf(env.id))
         : undefined;
@@ -5609,7 +5846,7 @@ export class MeshPeer implements PeerCore {
         it.data = data;
         continue;
       }
-      if (env.op !== 'remove' && it.ch.transport !== 'lossy') {
+      if (env.op !== 'remove' && it.ch.validated) {
         try {
           const checked = this.checkWrite(
             col,
@@ -5735,6 +5972,19 @@ export class MeshPeer implements PeerCore {
             if (set.failed !== undefined) throw new SetRefused(set.failed);
             continue;
           }
+          if (env.op === 'unsave') {
+            const why = this.unsave(
+              col,
+              env.id,
+              data as UnsaveRequest,
+              env.v!,
+              env.origin,
+              senderId
+            );
+            if (why !== undefined) this.failSet(set, why);
+            if (set.failed !== undefined) throw new SetRefused(set.failed);
+            continue;
+          }
           if (env.op === 'remove' && it.decider === 'self') {
             const at = col.replica.rootStamp(env.id);
             // Not when the document was written again since.
@@ -5821,6 +6071,9 @@ export class MeshPeer implements PeerCore {
           at: corrected ? col.replica.placeOf(env.id) : undefined,
           rtype: env.rtype,
           id: env.id,
+          ...(env.op === 'unsave' && col.replica.has(env.id)
+            ? { status: 'corrected' as const, ...this.standing(col, env.id) }
+            : {}),
         });
       if (!change) {
         if (it.provisional) this.indexRemove(env.id);
@@ -5898,7 +6151,7 @@ export class MeshPeer implements PeerCore {
         paths: new Map(Object.entries(env.state)),
         place: env.at,
         tomb: undefined,
-        ...this.baseFrom(senderId, env.ch, env.by ?? env.origin),
+        ...this.baseFrom(col, env.id, senderId, env.ch, env.by ?? env.origin),
       });
       this.owedDrops.delete(`${env.rtype}\0${env.id}`);
       // An unanswered removal of ours still hides it.
@@ -6019,6 +6272,7 @@ export class MeshPeer implements PeerCore {
     this.towardDecider.set(env, hop);
     if (
       env.op === 'restore' ||
+      env.op === 'unsave' ||
       ((env.op === 'move' || env.op === 'upsert') &&
         this.placeWins(col, env) &&
         !this.standsHere(col, env.id, env.at!))
@@ -6124,6 +6378,7 @@ export class MeshPeer implements PeerCore {
     const grants = this.grantsFor(env.origin);
     const can = (need: Right, channel?: string): boolean =>
       this.allows(grants, env.rtype, env.id, need, channel);
+    if (env.op === 'unsave') return can('delete');
     // What isn't saved, its creator may take away again.
     if (env.op === 'remove')
       return (
@@ -6388,7 +6643,7 @@ export class MeshPeer implements PeerCore {
       // A snapshot is its source's state, not a write this peer decides
       // (inferred: `decides` is false for snapshot documents).
       const after: (() => void)[] = [];
-      if (this.channels.get(d.ch)!.transport !== 'lossy')
+      if (this.channels.get(d.ch)!.validated)
         try {
           data = col.validateDoc(data, senderId, col.replica.raw(d.id), {
             parent: at.parent,
@@ -6412,7 +6667,7 @@ export class MeshPeer implements PeerCore {
           paths: new Map(Object.entries(d.paths ?? {})),
           place: at,
           tomb: undefined,
-          ...this.baseFrom(senderId, d.ch, d.by),
+          ...this.baseFrom(col, d.id, senderId, d.ch, d.by),
         });
         this.takeLayers(senderId, col, d, entry, inside(col, d.id));
         this.restate(col, d.id, had, senderId);
@@ -7041,6 +7296,9 @@ export class MeshPeer implements PeerCore {
     } else if (msg.status === 'corrected') {
       this.converge(from, col, id, msg);
       this.restate(col, id, undefined, to);
+      // Others' writes to it may wait here, as below.
+      if (fwd.write.op === 'unsave')
+        msg = { ...msg, ...this.standing(col, id) };
     } else {
       const tell = this.takeBack(fwd, msg.at, to);
       this.converge(from, col, id, msg);
@@ -7158,16 +7416,17 @@ export class MeshPeer implements PeerCore {
     { value, v, paths, at, ch, by }: AckMsg
   ): void {
     if (value === undefined || !v) return;
-    this.takeState(from, col, id, {
+    const state: DocState<Record<string, unknown>> = {
       doc: value as Record<string, unknown>,
       root: v,
       paths: new Map(Object.entries(paths ?? {})),
       place: at ?? col.replica.placeOf(id),
       tomb: undefined,
       ...(ch !== undefined && col.order.has(ch)
-        ? this.baseFrom(from, ch, by)
+        ? this.baseFrom(col, id, from, ch, by)
         : {}),
-    });
+    };
+    this.takeState(from, col, id, state, true);
   }
 
   /** Document `id` is `state` at its home (or at the server it reached us
@@ -7178,7 +7437,10 @@ export class MeshPeer implements PeerCore {
     from: string,
     col: AnyCollection,
     id: string,
-    state: DocState<Record<string, unknown>>
+    state: DocState<Record<string, unknown>>,
+    /** It answers one write: those that need no answer, on a document that
+     *  isn't saved, aren't refused by it and stay. */
+    answers = false
   ): void {
     for (const v of [state.root, state.place?.v, ...state.paths.values()])
       if (v) this.clock.observe(v);
@@ -7197,6 +7459,14 @@ export class MeshPeer implements PeerCore {
           on.push({ e, w, stamp: e.stamp });
     on.sort((a, b) => compareHLC(a.stamp, b.stamp));
     col.replica.restoreState(id, state, meta);
+    if (
+      answers &&
+      state.doc &&
+      was.base === state.base &&
+      !col.order.persisted(was.base)
+    )
+      for (const [path, v] of was.paths)
+        col.replica.fields(id, fieldAt(was.doc, path), v, meta);
     for (const { e, w, stamp } of on) {
       e.pre = col.replica.captureState(id);
       e.unplace = e.pre.doc === undefined;
@@ -7226,6 +7496,7 @@ export class MeshPeer implements PeerCore {
       was.place?.order === now.place?.order
     )
       return;
+    this.noteUnsaved(col, id, was.base, from);
     this.safeTaps(col, change);
     this.notifyLater(() => col.notify(change, preChain));
     moved?.(change);
@@ -7236,7 +7507,8 @@ export class MeshPeer implements PeerCore {
     p: Pick<Waiting, 'col' | 'id' | 'stamp' | 'write'>
   ): boolean {
     const { op, path, data, meta, place } = p.write;
-    if (op === 'restore') return false; // the home sent the documents
+    // The home sent the documents.
+    if (op === 'restore' || op === 'unsave') return false;
     if (op === 'move') this.yieldMoves(p.id, place?.parent);
     const change = p.col.applyOp(op, p.id, path, data, p.stamp, meta, place);
     if (change) this.safeTaps(p.col, change);
@@ -7311,11 +7583,13 @@ export class MeshPeer implements PeerCore {
     if (pre.doc !== undefined) this.yieldMoves(id, pre.place?.parent);
     const preChain = col.ancestorChain(id);
     const moved = pre.place && this.beginMove(col.rtype, id, pre.place);
+    const was = col.replica.baseOf(id);
     const restored = col.replica.restoreState(id, pre, {
       origin: this.id,
       channel: col.baseOf(id),
     });
     this.replaceRestored(col, id, p.unplace, p.preTomb);
+    this.noteUnsaved(col, id, was, this.id);
     col.notify(restored, preChain);
     moved?.(restored);
     if (!col.replica.has(id)) this.yieldMovesInto(id);
@@ -7376,8 +7650,59 @@ export class MeshPeer implements PeerCore {
       !this.grantorOfWrite(decider, col.rtype, id, channel)
     )
       return done({ status: 'rejected', reason: 'denied' });
+    try {
+      writes = this.checkLayer(col, id, channel, writes, this.id);
+    } catch (e) {
+      return done({ status: 'rejected', reason: errMsg(e) });
+    }
     this.putLayer(col, id, channel, writes);
     return done({ status: 'unguarded' });
+  }
+
+  /** Check a write to a layer: what the document would be with it, without the
+   *  layers above. Returns what to write, corrected if need be; throws to
+   *  refuse. Nothing is committed by it, so its `afterCommit` is never
+   *  called. */
+  private checkLayer(
+    col: AnyCollection,
+    id: string,
+    channel: string,
+    writes: LayerWrite[],
+    origin: string
+  ): LayerWrite[] {
+    if (!col.cfg.validate || !this.channels.get(channel)!.validated)
+      return writes;
+    const sets = writes.filter((w) => !w.gone);
+    if (!sets.length) return writes;
+    const prev = col.replica.upTo(id, channel);
+    let next: unknown = prev;
+    for (const w of sets) next = setPath(next, w.path, w.value);
+    if (!isObject(next))
+      throw new Error(`malformed: ${col.rtype} '${id}' is to be an object`);
+    const checked = col.validateDoc(next, origin, prev, {
+      parent: col.replica.placeOf(id)?.parent,
+      decides: false,
+      store: this.replicaView,
+      afterCommit: () => {},
+    });
+    if (!isObject(checked))
+      throw new Error(
+        `malformed: the check of ${col.rtype} '${id}' returned no object`
+      );
+    if (deepEqual(checked, next)) return writes;
+    const v = writes.some((w) => w.v) ? newest(writes) : undefined;
+    const covered = (path: string): boolean =>
+      sets.some((w) => pathAtOrAbove(w.path, path));
+    return [
+      ...writes.map((w) =>
+        w.gone || !hasPath(checked, w.path)
+          ? { path: w.path, gone: true as const, v: w.v }
+          : { ...w, value: getPath(checked, w.path) }
+      ),
+      ...fieldWrites(next, checked)
+        .filter((w) => !covered(w.path))
+        .map((w) => ({ ...w, v })),
+    ];
   }
 
   /** Write values of this peer's own to a layer, and send them. */
@@ -7463,6 +7788,13 @@ export class MeshPeer implements PeerCore {
       writes = this.localizeClocks(col, undefined, writes, senderId) as LayerWrite[];
     for (const v of [env.v!, ...writes.map((w) => w.v)])
       if (v) this.clock.observe(v);
+    try {
+      writes = this.checkLayer(col, env.id, env.ch, writes, env.origin);
+    } catch {
+      if (cameFrom(senderId, env) && !this.isLossy(env))
+        this.answerLayer(senderId, env, col);
+      return;
+    }
     env = { ...env, data: writes };
     this.layerVia.set(env, senderId);
     const change = this.applyLayerEnv(col, env);
@@ -7495,7 +7827,7 @@ export class MeshPeer implements PeerCore {
   }
 
   /** A write to a held document on a lossy channel arrived: the newest
-   *  counts, and nothing is checked or answered. */
+   *  counts, and nothing is answered. */
   private handleFrame(
     senderId: string,
     env: OpEnvelope,
@@ -7510,6 +7842,34 @@ export class MeshPeer implements PeerCore {
         data: this.localizeClocks(col, env.path, env.data, senderId),
       };
     this.clock.observe(env.v!);
+    if (this.channels.get(env.ch)!.validated)
+      try {
+        const checked = this.checkWrite(
+          col,
+          env.op,
+          env.id,
+          env.path,
+          env.data,
+          env.origin,
+          {
+            doc: col.replica.raw(env.id),
+            parent: col.replica.placeOf(env.id)?.parent,
+            decides: false,
+            store: this.replicaView,
+            afterCommit: () => {},
+          }
+        );
+        if (checked?.corrected)
+          env = {
+            ...env,
+            op: 'upsert',
+            path: undefined,
+            data: checked.data,
+            at: env.at ?? col.replica.placeOf(env.id),
+          };
+      } catch {
+        return;
+      }
     const change = col.applyOp(env.op, env.id, env.path, env.data, env.v, {
       origin: env.origin,
       channel: env.ch,
@@ -7701,13 +8061,18 @@ export class MeshPeer implements PeerCore {
     for (const [ch, sent] of Object.entries(got)) {
       const props = this.channels.get(ch);
       if (!props || props.local || !col.order.has(ch) || !sent.length) continue;
-      const writes = this.localizeClocks(
+      let writes = this.localizeClocks(
         col,
         undefined,
         sent,
         senderId
       ) as LayerWrite[];
       if (writes.some((w) => !w.v)) continue;
+      try {
+        writes = this.checkLayer(col, d.id, ch, writes, senderId);
+      } catch {
+        continue; // as a document that fails its check
+      }
       const v = newest(writes);
       const meta = { origin: senderId, via: senderId };
       if (!col.applyLayer(d.id, ch, writes, v, meta)) continue;
@@ -7749,6 +8114,17 @@ export class MeshPeer implements PeerCore {
     );
   }
 
+  /** The creator of a document that goes with it, or, once saved, went with
+   *  it before. */
+  private creatorThere(col: AnyCollection, id: string): Creator | undefined {
+    const r = col.replica;
+    const former = r.formerOf(id);
+    const base = former?.base ?? r.baseOf(id);
+    if (base === undefined || !this.channels.get(base)?.endsWithWriter)
+      return undefined;
+    return former?.creator ?? r.creatorOf(id);
+  }
+
   /** The link to `peer` dropped. */
   private writersGone(peer: string): void {
     // What came straight from another participant still reaches us through
@@ -7768,10 +8144,8 @@ export class MeshPeer implements PeerCore {
         return false;
       };
       for (const id of col.replica.ids()) {
-        const c = col.replica.creatorOf(id);
-        if (c?.via !== peer) continue;
-        if (!this.channels.get(col.baseOf(id))!.endsWithWriter) continue;
-        if (lost(id, c.by)) docs.push({ rtype, id, by: c.by });
+        const c = this.creatorThere(col, id);
+        if (c?.via === peer && lost(id, c.by)) docs.push({ rtype, id, by: c.by });
       }
       for (const id of col.replica.layered())
         for (const [ch, l] of col.replica.layersOf(id)) {
@@ -7798,13 +8172,8 @@ export class MeshPeer implements PeerCore {
       via !== undefined && (via === from || from === this.upstream);
     const docs = msg.docs.filter((d) => {
       const col = this.collections.get(d?.rtype);
-      const c = col?.replica.creatorOf(d.id);
-      return (
-        !!c &&
-        c.by === d.by &&
-        said(c.via) &&
-        !!this.channels.get(col!.baseOf(d.id))?.endsWithWriter
-      );
+      const c = col && this.creatorThere(col, d.id);
+      return !!c && c.by === d.by && said(c.via);
     });
     const layers = msg.layers.flatMap((l) => {
       const r = this.collections.get(l?.rtype)?.replica;
@@ -7862,6 +8231,12 @@ export class MeshPeer implements PeerCore {
     }
     // The subscribers hear of the documents like of any we stop holding.
     for (const d of docs) tell(hop(d.rtype, d.id))?.docs.push(d);
+    docs = docs.filter((d) => {
+      const col = this.collections.get(d.rtype)!;
+      if (!col.isSaved(d.id)) return true;
+      col.replica.forgetFormer(d.id);
+      return false;
+    });
     for (const [to, msg] of out) this.transmit(to, msg);
     if (docs.length)
       this.forgetDocs(docs, {
@@ -8011,13 +8386,17 @@ export class MeshPeer implements PeerCore {
 
   /** What a document that arrives from `from` is based on, as state. */
   private baseFrom(
+    col: AnyCollection,
+    id: string,
     from: string,
     ch: string,
-    by?: string
+    by = from
   ): Pick<DocState<Record<string, unknown>>, 'base' | 'creator'> {
-    return this.channels.get(ch)?.persisted
-      ? { base: ch }
-      : { base: ch, creator: { by: by ?? from, via: from, at: this.now() } };
+    if (this.channels.get(ch)?.persisted) return { base: ch };
+    // Its save was undone: it is its creator's again, wherever that is.
+    const had = col.replica.formerOf(id)?.creator ?? col.replica.creatorOf(id);
+    const via = by === this.id ? undefined : had?.by === by ? had.via : from;
+    return { base: ch, creator: { by, via, at: this.now() } };
   }
 
   /** The document as it stands here, for an answer. */
@@ -8768,6 +9147,16 @@ function removalKey(id: string, v: unknown): string {
 /** Is `x` (off the wire) the data of a `fields` op? */
 function isFieldWrites(x: unknown): x is FieldWrite[] {
   return Array.isArray(x) && x.every((w) => w && typeof w.path === 'string');
+}
+
+function isUnsave(x: unknown): x is UnsaveRequest {
+  const r = x as UnsaveRequest | null | undefined;
+  return (
+    !!r &&
+    typeof r.base === 'string' &&
+    typeof r.by === 'string' &&
+    isFieldWrites(r.writes)
+  );
 }
 
 /** Is `x` (off the wire) a well-formed place? */

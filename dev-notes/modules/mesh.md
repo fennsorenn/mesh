@@ -829,7 +829,8 @@ it for free, collaboration-safe by construction.
     the document. What others wrote beside them stays. A field the action added
     is removed again: the write carries a `gone` marker, and the replica keeps
     the removed key's stamp so an older write doesn't bring it back.
-  - *created* (saving counts as that): `remove`. *removed*: `restore`, see [Moving and removing
+  - *created*: `remove`; if it was a save, `unsave` (see [The base
+    channel](#the-base-channel)). *removed*: `restore`, see [Moving and removing
     subtrees](#moving-and-removing-subtrees).
   - Positions are kept as a `Spot`: the place plus the neighbouring siblings.
     If a rebalance gave the siblings other keys, the document goes back next to
@@ -940,6 +941,9 @@ A type that lists none has `['committed', 'preview']`.
 - **`timeoutMs`**: a backstop for a writer that hangs while its link is up. A
   value or document nobody renewed for this long goes. The writer renews what it
   still holds after a third of it, which also makes up for a lost last value.
+- **`validated`** (default true): the model's `validate` checks its values, see
+  [Validation](#validation-one-check-on-the-composed-document). Turn it off for a
+  stream that can't afford it. A persisted channel can't.
 - **`priority`** (default 0): a higher one lies on top, before the order in the
   list; equal ones keep that order.
 - **`message`**: not a layer. It can't be overridden; use `type: 'control'`.
@@ -967,9 +971,22 @@ changes `id`.
   was written there after the save lies on top. `create` of the same id, or a
   field write on the persisted channel, saves the whole document too. It needs
   `create` besides `update`, is refused `parent-ends` below a document that goes
-  with its creator, and undoing it removes the document. The home refuses a
+  with its creator. The home refuses a
   field write to the saved version of a document it doesn't have saved:
   `not-saved`.
+- **Undoing a save** makes the document unsaved again: based on the channel it
+  had before, its creator's again, and the fields the save changed put back.
+  What was written to it since on other channels, and unsaved documents below
+  it, stay. If that channel ends with the writer and the creator is gone (its
+  link dropped since, and it isn't the one undoing), the document is removed
+  instead. Every peer keeps what a saved document was (`Replica.formerOf`)
+  until the creator's link drops. The undo is an `unsave` request
+  (`UnsaveRequest`) to the home, not shown before the answer. The home needs
+  `delete` for it, like for undoing a create, and refuses it (`parent-ends`)
+  while saved documents lie below. A durable peer gets a `dropped` removal in
+  `onCommitted`: delete the row, store no tombstone. Redo saves the document as
+  it is by then, with what the save had changed. **Decided** (supervising
+  session, 2026-12-31).
 - **A preview of a new document** (`create(doc, { channel: 'preview' })`) ends
   as the saved one (`create` or `save`) or with `cancelPreview(id)`.
 - **Removing** takes the whole document, whatever its base. `remove` with a
@@ -1004,9 +1021,10 @@ see [Placement](#placement)). Without the flag, values and documents stay.
 ### How layers travel
 
 - **Not decided.** Whoever may write the channel does (see [Grants](#grants));
-  the home has no say and `validate` doesn't run. The writer's own peer refuses
-  a write no grant allows (`denied`). A reliable one refused further on is
-  answered with what stands there.
+  the home has no say. The writer's own peer refuses a write no grant allows
+  (`denied`) or `validate` throws on, and every peer it reaches checks it again:
+  what fails is dropped there. A reliable one is answered with what stands
+  there.
 - **Wire.** `op: 'layer'` with a list of `LayerWrite` (`{ path, value }` or `{
   path, gone }`, optionally each with its own stamp). A snapshot document
   carries its base (`ch`), its creator if it isn't saved (`by`) and its
@@ -1143,7 +1161,7 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
   `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
   `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
-  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `layer`
+  `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `unsave`, `layer`
   and `gone`); `models` is
   `declarationHash` (`model.ts`): sha256 over every declared type (name, base,
   abstract, parents, channels, `unit`, `ordered`, `lazy`, and each field's name,
@@ -1524,8 +1542,11 @@ upsert, a merge-patch, a single-path `set`, an undo's field writes or a move
 the documents a restore brings back are, at the home. The peer composes the patch onto
 its current copy first (`MeshPeer.composeCandidate`), so a check can't be
 bypassed by editing one field. It runs on every peer, for local writes (fail
-fast), incoming ops and snapshot documents. Layers aren't checked, nor are
-documents based on a lossy channel. The
+fast), incoming ops and snapshot documents. A write to a layer is checked too:
+as the document with its layers up to that one, with `decides: false` and an
+`afterCommit` that never runs, since nothing is committed. A correction there
+becomes values of the layer. A channel with `validated: false` is not checked
+(**decided**, supervising session, 2026-12-31). The
 context (`ValidateContext`: `origin`, `prev`, `parent`, `decides`, `store`,
 `afterCommit`) is described under [Validate in a
 set](#validate-in-a-set-store-decides-aftercommit).
@@ -2321,7 +2342,8 @@ seed with a tab that subscribes to a part of A's home, in every fourth with
 parts that B and its tabs can't see. Each seed runs twice: without layers, and
 with documents that have layers and any base channel. `TWO_FUZZ_LAYERS=1` runs
 only the layered ones, `0` none of them, unset both. A failure prints its
-script: cut it down and add it to `passedOn.test.ts`.
+script: cut it down and add it to `passedOn.test.ts`, or, if it stays open, to
+`divergences.test.ts`.
 
 ```
 TWO_FUZZ_SEEDS=500 TWO_FUZZ_STEPS=15 pnpm exec vitest run twoServersFuzz
@@ -2351,8 +2373,10 @@ s2 below n0; n3 below n1 (B). A#a removes n1, B#u moves s2 below n3, A moves s2 
 B#t in one batch: n23 below n14, s24 after n14; A removes n14; B#t creates s24 again: B and its tabs lack s24.
 ```
 
-With layers, about 1 run in 125 at 15 to 60 steps ends with one peer missing or
-keeping one layer value or non-saved document until the next write or snapshot.
+With layers, about 1 run in 160 at 15 to 60 steps ends with one peer missing or
+keeping one layer value or non-saved document until the next write or snapshot,
+and with links that drop about 1 in 8. `divergences.test.ts` holds the known
+ones as scripts that are expected to fail, for 0.4 M11 (repair on reconnect).
 
 **Known gap** (seed 94016 with 15 steps and `TWO_FUZZ_DROPS=ab`; 1 of 480 seeds
 run with link drops): B's tab creates a document without an ack below a node

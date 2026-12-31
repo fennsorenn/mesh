@@ -155,6 +155,13 @@ export interface Creator {
   at: number;
 }
 
+/** What a saved document was before it was saved: undoing the save makes it
+ *  that again. */
+export interface Unsaved {
+  base: string;
+  creator: Creator;
+}
+
 /** Captured pre-write LWW state of one doc (see {@link Replica.captureState}). */
 export interface DocState<T> {
   doc: T | undefined;
@@ -167,6 +174,7 @@ export interface DocState<T> {
   /** The channel the document is based on, if known. */
   base?: string;
   creator?: Creator;
+  former?: Unsaved;
   /** Its values on other channels. Put back only with the document itself: on
    *  one that is held, they are left as they are. */
   layers?: ReadonlyMap<string, ReadonlyMap<string, LayerValue>>;
@@ -194,6 +202,7 @@ export function withoutWrite<T extends object>(
     next.paths = new Map(pre.paths);
     next.base = pre.base;
     next.creator = pre.creator;
+    next.former = pre.former;
   }
   const put = (doc: T, src: T, path: string): T => {
     if (hasPath(src, path)) return setPath(doc, path, getPath(src, path));
@@ -257,6 +266,8 @@ export class Replica<T extends object> {
   private readonly bases = new Map<string, string>();
   /** id → its creator, for a document that isn't persisted. */
   private readonly creators = new Map<string, Creator>();
+  /** id → what it was before it was saved, while its creator is there. */
+  private readonly formers = new Map<string, Unsaved>();
   /** id → channel → path → value. */
   private readonly layers = new Map<
     string,
@@ -275,17 +286,23 @@ export class Replica<T extends object> {
   get(id: string): T | undefined {
     const hit = this.composed.get(id);
     if (hit) return hit;
+    const out = this.upTo(id);
+    if (out !== undefined) this.composed.set(id, out);
+    return out;
+  }
+
+  /** The document with its layers up to `channel` (default: all). */
+  upTo(id: string, channel?: string): T | undefined {
     const base = this.docs.get(id);
-    if (base === undefined) return undefined;
-    let out: T = base;
     const layers = this.layers.get(id);
+    if (base === undefined || !layers) return base;
+    let out: T = base;
     const on = this.bases.get(id)!;
-    if (layers)
-      for (const ch of this.order.names) {
-        const l = layers.get(ch);
-        if (l) out = overlay(out, l, this.order.above(ch, on) ? undefined : base);
-      }
-    this.composed.set(id, out);
+    for (const ch of this.order.names) {
+      if (channel !== undefined && this.order.above(ch, channel)) break;
+      const l = layers.get(ch);
+      if (l) out = overlay(out, l, this.order.above(ch, on) ? undefined : base);
+    }
     return out;
   }
 
@@ -307,6 +324,16 @@ export class Replica<T extends object> {
 
   creatorOf(id: string): Creator | undefined {
     return this.creators.get(id);
+  }
+
+  /** What `id` was before it was saved, if its creator is still there. */
+  formerOf(id: string): Unsaved | undefined {
+    return this.formers.get(id);
+  }
+
+  /** Its creator is gone: it can't be that again. */
+  forgetFormer(id: string): void {
+    this.formers.delete(id);
   }
 
   /** What each channel has at `path` ('' = the document), topmost first. */
@@ -443,12 +470,18 @@ export class Replica<T extends object> {
     this.tombs.delete(id);
     const same = this.bases.get(id) === meta.channel;
     const had = same ? this.creators.get(id) : undefined;
+    this.noteBase(id, meta.channel);
     const by = meta.by ?? meta.origin;
     this.bases.set(id, meta.channel);
     if (this.order.persisted(meta.channel)) this.creators.delete(id);
     // Whoever replaces it later is not its creator.
     else if (had && !meta.by && had.by !== by) had.at = this.now();
-    else this.creators.set(id, { by, via: meta.via, at: this.now() });
+    else
+      this.creators.set(id, {
+        by,
+        via: by === this.self ? undefined : meta.via,
+        at: this.now(),
+      });
     this.clearLayers(id, '', v);
     if (place) this.applyPlace(id, place, v);
     this.replayParked(id);
@@ -460,6 +493,14 @@ export class Replica<T extends object> {
       place: this.places.get(id),
       ...this.about(meta),
     };
+  }
+
+  /** `id` is about to be based on `channel`: what it was, if that saves it. */
+  private noteBase(id: string, channel: string): void {
+    if (!this.order.persisted(channel)) return void this.formers.delete(id);
+    const base = this.bases.get(id);
+    const creator = this.creators.get(id);
+    if (base !== undefined && creator) this.formers.set(id, { base, creator });
   }
 
   /** The document, based on another channel, was written whole on a lower
@@ -657,6 +698,7 @@ export class Replica<T extends object> {
     this.places.delete(id);
     this.bases.delete(id);
     this.creators.delete(id);
+    this.formers.delete(id);
     this.layers.delete(id);
     this.parked.delete(id);
     this.removals.delete(id);
@@ -710,6 +752,7 @@ export class Replica<T extends object> {
     this.places.delete(id);
     this.bases.delete(id);
     this.creators.delete(id);
+    this.formers.delete(id);
     this.layers.delete(id);
     this.parked.delete(id);
     this.removals.delete(id);
@@ -932,8 +975,8 @@ export class Replica<T extends object> {
 
   /** What came from `was` comes from `via` now. */
   revia(id: string, was: string, via: string | undefined, by: string): void {
-    const c = this.creators.get(id);
-    if (c?.via === was && c.by === by) c.via = via;
+    for (const c of [this.creators.get(id), this.formers.get(id)?.creator])
+      if (c?.via === was && c.by === by) c.via = via;
     for (const l of this.layers.get(id)?.values() ?? [])
       for (const e of l.values())
         if (e.via === was && e.v.n === by) {
@@ -966,6 +1009,31 @@ export class Replica<T extends object> {
     this.composed.delete(id);
   }
 
+  /** The save of `id` is undone: it is based on `was.base` again, with
+   *  `writes` (what the save changed) put back unless written since. What it
+   *  got on that channel since is the document's again. */
+  unsave(
+    id: string,
+    was: Unsaved,
+    writes: readonly FieldWrite[],
+    v: HLC,
+    meta: ApplyMeta
+  ): AppliedChange<T> | null {
+    if (!this.isPersisted(id)) return null;
+    for (const w of writes) this.applyLeaf(id, w.path, w.value, v, w.gone);
+    const s = this.captureState(id);
+    return this.restoreState(
+      id,
+      {
+        ...s,
+        base: was.base,
+        creator: { ...was.creator, at: this.now() },
+        former: undefined,
+      },
+      meta
+    );
+  }
+
   // --- reverts (bypass LWW; local rollback of optimistic writes) ----------------
 
   /** Snapshot one doc's full LWW state before a guarded write, so a nack /
@@ -982,6 +1050,7 @@ export class Replica<T extends object> {
       removal: this.removals.get(id),
       base: this.bases.get(id),
       creator: this.creators.get(id),
+      former: this.formers.get(id),
       layers: copyLayers(this.layers.get(id)),
     };
   }
@@ -1016,6 +1085,7 @@ export class Replica<T extends object> {
       this.pathStamps.delete(id);
       this.bases.delete(id);
       this.creators.delete(id);
+      this.formers.delete(id);
       this.layers.delete(id);
     } else {
       this.docs.set(id, s.doc);
@@ -1028,6 +1098,8 @@ export class Replica<T extends object> {
       const base = s.base ?? this.bases.get(id) ?? meta.channel;
       if (!had && !s.removal) this.removals.delete(id);
       this.wasRemoved(id, s.removal);
+      this.noteBase(id, base);
+      if (s.former && this.order.persisted(base)) this.formers.set(id, s.former);
       this.bases.set(id, base);
       if (s.creator && !this.order.persisted(base))
         this.creators.set(id, s.creator);

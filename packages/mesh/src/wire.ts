@@ -4,6 +4,7 @@
  * ./sync.ts.
  */
 import type { Place } from './containment.js';
+import type { FieldWrite } from './paths.js';
 import type { LayerWrite } from './replica.js';
 import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
@@ -14,7 +15,8 @@ export type DocOp =
   | 'layer'
   | 'move'
   | 'remove'
-  | 'restore';
+  | 'restore'
+  | 'unsave';
 
 /** One write. `op:'patch'` with a `path` sets that path; without a path it is
  *  a merge-patch (`data` is a partial flattened to leaves on apply, all leaves
@@ -27,7 +29,9 @@ export type DocOp =
  *  home sends each subscriber a remove for every document it was served.
  *  `op:'restore'` asks the home to bring back the subtree a remove of `id`
  *  took (`data`: that remove's stamp, `at`: where it sat); it answers with
- *  upserts. Without `v` it is a message: a command, delivered and not kept. */
+ *  upserts. `op:'unsave'` asks it to undo the save of `id` (`data`: an
+ *  UnsaveRequest); it answers with the document's state, or its removal.
+ *  Without `v` it is a message: a command, delivered and not kept. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;
@@ -70,6 +74,15 @@ export interface OpEnvelope {
   re?: string;
   /** Reply only: why the request could not be answered (e.g. 'unreachable'). */
   err?: string;
+}
+
+/** Undo a save: the document goes back to the channel it was based on while
+ *  `by`, who created it, is still there, and is removed otherwise. */
+export interface UnsaveRequest {
+  base: string;
+  by: string;
+  /** Puts back what the save changed. */
+  writes: FieldWrite[];
 }
 
 /** Subscription interest + optional channel selection: which layers (and
@@ -322,7 +335,8 @@ export interface DropMsg {
 /** The link to who wrote these dropped, so what lives only as long as its
  *  writer goes (`ChannelProps.endsWithWriter`): documents, with everything
  *  below them, and values in layers. Sent by a peer that passed them on, to
- *  whoever it passed them to; accepted only for what came from it. */
+ *  whoever it passed them to; accepted only for what came from it. A document
+ *  that was saved stays, but can't go back to what it was before. */
 export interface GoneMsg {
   t: 'gone';
   /** `by`: who created it. */

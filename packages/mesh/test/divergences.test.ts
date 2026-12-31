@@ -1,0 +1,154 @@
+/**
+ * Known divergences: scripts after which two peers disagree until the next
+ * write or full snapshot, cut down from random runs (twoServersFuzz.test.ts;
+ * the number is the seed). `it.fails`: a test here breaks when its script starts
+ * to agree. Then it is a plain test from there on. Phase M11 (repair on
+ * reconnect) is to turn all of them.
+ *
+ * With links that drop, the outcome depends on real time, so those are listed
+ * by seed: TWO_FUZZ_STEPS=60 TWO_FUZZ_DROPS=ab,bt,aa, from 3000 on, 100 seeds.
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { play, type Step, type WorldOptions } from './twoServers.js';
+
+beforeAll(() => void vi.spyOn(console, 'error').mockImplementation(() => {}));
+afterAll(() => void vi.restoreAllMocks());
+
+const KNOWN: [seed: number, name: string, opts: WorldOptions, steps: Step[]][] = [
+  [
+    10146,
+    'a runtime value set in a batch whose move is refused',
+    {"layers": true, "outside": true},
+    [
+      {"p":"B#u","m":"create","t":"part","a":[{"id":"p0","v":0},{"parent":{"rtype":"node","id":"R"}}]},
+      {"p":"A","m":"batch","edits":[{"p":"A","m":"create","t":"node","a":[{"id":"n1","v":0},{"parent":{"rtype":"node","id":"R"}}]},{"p":"A","m":"create","t":"node","a":[{"id":"n2","v":0},{"parent":{"rtype":"node","id":"X"},"channel":"runtime"}]}]},
+      {"m":"flush","l":"ab"},
+      {"p":"A","m":"move","t":"node","a":["n1",{"after":"n2"}]},
+      {"m":"tick"},
+      {"p":"A#a","m":"batch","edits":[{"p":"A#a","m":"move","t":"node","a":["n1",{"after":"p0"}]},{"p":"A#a","m":"set","t":"node","a":["n1","o.x",25,{"channel":"runtime"}]}]},
+    ],
+  ],
+  [
+    10338,
+    'a move without an ack below a document that is being removed, moved back out by the home’s side',
+    {"layers": true, "outside": true},
+    [
+      {"p":"B#u","m":"create","t":"node","a":[{"id":"n0","v":0},{"parent":{"rtype":"node","id":"R"},"channel":"preview"}]},
+      {"p":"B#t","m":"create","t":"node","a":[{"id":"n1","v":0},{"parent":{"rtype":"node","id":"R"}}]},
+      {"m":"flush","l":"bt"},
+      {"p":"B","m":"remove","t":"node","a":["n1"]},
+      {"p":"B#u","m":"move","t":"node","a":["n0",{"parent":{"rtype":"node","id":"n1"}}]},
+      {"p":"B","m":"batch","edits":[{"p":"B","m":"move","t":"node","a":["n0",{"parent":{"rtype":"node","id":"R"}}]}]},
+    ],
+  ],
+  [
+    10527,
+    'a preview on a document that leaves the grant and comes back',
+    {"layers": true, "outside": true},
+    [
+      {"p":"B#u","m":"create","t":"node","a":[{"id":"n0","v":0},{"parent":{"rtype":"node","id":"R"}}]},
+      {"p":"A","m":"batch","edits":[{"p":"A","m":"create","t":"node","a":[{"id":"n1","v":0},{"parent":{"rtype":"node","id":"X"}}]}]},
+      {"m":"flush","l":"all"},
+      {"p":"A#a","m":"set","t":"node","a":["n0","v",91,{"channel":"preview"}]},
+      {"p":"A","m":"move","t":"node","a":["n0",{"parent":{"rtype":"node","id":"n1"}}]},
+      {"p":"A","m":"undo"},
+    ],
+  ],
+  [
+    20008,
+    'a preview by the home crosses a refused batch that moved its document',
+    {"layers": true},
+    [
+      {"p":"B","m":"batch","edits":[{"p":"B","m":"create","t":"node","a":[{"id":"n1","v":0},{"parent":{"rtype":"node","id":"R"},"at":"start"}]},{"p":"B","m":"create","t":"node","a":[{"id":"n2","v":0},{"parent":{"rtype":"node","id":"R"}}]}]},
+      {"p":"B#t","m":"create","t":"node","a":[{"id":"n3","v":0},{"parent":{"rtype":"node","id":"R"},"channel":"preview"}]},
+      {"m":"flush","l":"ab"},
+      {"p":"B","m":"set","t":"node","a":["n3","v",65,{"channel":"runtime"}]},
+      {"m":"tick"},
+      {"p":"A","m":"set","t":"node","a":["n3","o.x",50,{"channel":"preview"}]},
+      {"p":"A","m":"remove","t":"node","a":["n2"]},
+      {"p":"B","m":"batch","edits":[{"p":"B","m":"move","t":"node","a":["n3",{"parent":{"rtype":"node","id":"n1"}}]},{"p":"B","m":"move","t":"node","a":["n1",{"parent":{"rtype":"node","id":"n2"},"at":"start"}]}]},
+    ],
+  ],
+  [
+    20039,
+    'a value set between two creates of a document, the first of them refused',
+    {"layers": true},
+    [
+      {"p":"B#u","m":"create","t":"part","a":[{"id":"p0","v":0},{"parent":{"rtype":"node","id":"R"},"at":"start"}]},
+      {"p":"A#a","m":"create","t":"node","a":[{"id":"n1","v":0},{"parent":{"rtype":"node","id":"R"}}]},
+      {"m":"flush","l":"aa"},
+      {"p":"B#t","m":"batch","edits":[{"p":"B#t","m":"create","t":"node","a":[{"id":"n3","v":0},{"after":"n1"}]},{"p":"B#t","m":"save","t":"node","a":["n1"]}]},
+      {"m":"tick"},
+      {"p":"A#a","m":"batch","edits":[{"p":"A#a","m":"remove","t":"node","a":["n1"]}]},
+      {"p":"B#t","m":"set","t":"node","a":["n3","v",63,{"channel":"runtime"}]},
+      {"p":"B#t","m":"create","t":"node","a":[{"id":"n3","v":2}]},
+    ],
+  ],
+  [
+    20145,
+    'a document created without an ack below one that a refused removal hides',
+    {"layers": true, "outside": true, "hidden": true},
+    [
+      {"p":"B","m":"create","t":"node","a":[{"id":"n3","v":0},{"parent":{"rtype":"node","id":"R"}}]},
+      {"m":"flush","l":"all"},
+      {"p":"A","m":"create","t":"node","a":[{"id":"n4","v":0},{"after":"n3"}]},
+      {"p":"B#t","m":"batch","edits":[{"p":"B#t","m":"set","t":"node","a":["n3","o.x",67]}]},
+      {"m":"flush","l":"bt"},
+      {"p":"B#u","m":"create","t":"part","a":[{"id":"p6","v":0},{"parent":{"rtype":"node","id":"n4"},"channel":"preview"}]},
+      {"m":"tick"},
+      {"p":"B#t","m":"remove","t":"node","a":["n4"]},
+      {"p":"B#u","m":"save","t":"node","a":["n4"]},
+    ],
+  ],
+  [
+    20309,
+    'a value on an unsaved document crosses a refused batch that wrote it too',
+    {"layers": true, "hidden": true},
+    [
+      {"p":"B#t","m":"batch","edits":[{"p":"B#t","m":"create","t":"status","a":[{"id":"s0","v":0},{"parent":{"rtype":"node","id":"R"},"channel":"runtime"}]}]},
+      {"p":"A#a","m":"batch","edits":[{"p":"A#a","m":"create","t":"node","a":[{"id":"n2","v":0},{"parent":{"rtype":"node","id":"R"}}]}]},
+      {"m":"flush","l":"all"},
+      {"p":"B","m":"batch","edits":[{"p":"B","m":"set","t":"node","a":["n2","v",12]},{"p":"B","m":"set","t":"status","a":["s0","o.x",23]},{"p":"B","m":"create","t":"part","a":[{"id":"p11","v":0},{"parent":{"rtype":"node","id":"n2"},"channel":"runtime"}]}]},
+      {"m":"flush","l":"bu"},
+      {"p":"B#t","m":"set","t":"status","a":["s0","o.x",54]},
+    ],
+  ],
+  [
+    20449,
+    'a preview set in a refused batch, on an unsaved document it also wrote',
+    {"layers": true, "hidden": true},
+    [
+      {"p":"A#a","m":"create","t":"node","a":[{"id":"n0","v":0},{"parent":{"rtype":"node","id":"R"}}]},
+      {"p":"B#u","m":"create","t":"node","a":[{"id":"n1","v":0},{"parent":{"rtype":"node","id":"R"},"channel":"runtime"}]},
+      {"m":"flush","l":"all"},
+      {"p":"A","m":"batch","edits":[{"p":"A","m":"remove","t":"node","a":["n0"]}]},
+      {"p":"A#a","m":"batch","edits":[{"p":"A#a","m":"set","t":"node","a":["n1","o.x",33,{"channel":"preview"}]},{"p":"A#a","m":"create","t":"node","a":[{"id":"n2","v":0},{"parent":{"rtype":"node","id":"n0"},"at":"start"}]},{"p":"A#a","m":"set","t":"node","a":["n1","v",28]}]},
+    ],
+  ],
+  [
+    30117,
+    'a preview and a runtime value cross the save of their document',
+    {"layers": true, "outside": true, "hidden": true},
+    [
+      {"p":"A#a","m":"batch","edits":[{"p":"A#a","m":"create","t":"node","a":[{"id":"n1","v":0},{"parent":{"rtype":"node","id":"R"},"channel":"runtime"}]}]},
+      {"p":"A#a","m":"create","t":"node","a":[{"id":"n14","v":0},{"after":"n1","channel":"runtime"}]},
+      {"m":"flush","l":"all"},
+      {"p":"B#t","m":"create","t":"node","a":[{"id":"n14","v":0}]},
+      {"m":"tick"},
+      {"p":"B","m":"set","t":"node","a":["n14","w",48,{"channel":"preview"}]},
+      {"p":"B","m":"batch","edits":[{"p":"B","m":"set","t":"node","a":["n14","w",35,{"channel":"runtime"}]}]},
+    ],
+  ],
+];
+
+describe('known divergences (for M11)', () => {
+  it.fails.each(KNOWN)('%i: %s', async (_seed, _name, opts, steps) => {
+    expect((await play(steps, opts)).difference).toBeUndefined();
+  });
+
+  it.todo(
+    'with dropped links, layers: 3019 3025 3032 3064 3067 3093, 13% of 3000–3399'
+  );
+  it.todo('with dropped links, no layers: 3030 3040 3049 3053 3055 3060 3083');
+  it.todo('seed 94016, 15 steps, drops ab: a document below a node that is gone');
+});
