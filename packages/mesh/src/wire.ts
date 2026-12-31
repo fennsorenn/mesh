@@ -59,8 +59,9 @@ export interface OpEnvelope {
   ch: string;
   /** opId — present when the writer wants the authority's ack. */
   ack?: string;
-  /** Its writer's signature (signing.ts): over all writes with an `ack` it sent
-   *  together, on each of them; a move or removal without one has its own. Whoever passes one on leaves it as it came. */
+  /** Its writer's signature (signing.ts), on the way to the document's home:
+   *  over all writes with an `ack` it sent together, on each of them; one
+   *  without has its own. Whoever passes one on leaves it as it came. */
   sig?: string;
   /** With `sig`: what to add to its clock fields (`ModelDecl.clockFields`) to
    *  have them on the sender's clock, since they still are on the writer's. */
@@ -125,6 +126,10 @@ export interface SnapshotDoc {
   by?: string;
   /** Its values on other channels. */
   layers?: Record<string, LayerWrite[]>;
+  /** Kept free, and not looked at: a signature of the document's home over it,
+   *  with its algorithm's name like every other (`ed25519:…`). It is what a
+   *  document needs to be taken from anybody else than its home. */
+  sig?: string;
 }
 
 export interface SnapshotTombstone {
@@ -397,8 +402,9 @@ export interface MailMsg {
 
 export type MailBody =
   /** A message for the mailbox. `waitMs`: a request, whose sender waits that
-   *  long. `sig`: its sender's signature (signing.ts), which the home checks; one
-   *  that may get lost (`noAck`) has none. */
+   *  long. `sig`: its sender's signature (signing.ts), which the home checks,
+   *  unless the mailbox's channel isn't signed. `noAck`: it may get lost, and
+   *  only a refusal is said. */
   | {
       k: 'send';
       type: string;

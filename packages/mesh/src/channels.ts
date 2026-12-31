@@ -42,6 +42,11 @@ export interface ChannelProps {
    *  and a layer of it as the document it makes. Turn it off for a stream that
    *  can't afford it. */
   validated: boolean;
+  /** Its writes are signed by who made them, and the home of the document takes
+   *  no others. Turn it off for a stream that can't afford it (a check takes a
+   *  browser about 0.3 ms): its values are then only as trustworthy as the
+   *  servers they come through. */
+  signed: boolean;
   /** Where the layer lies, before the order in the model's list: a higher one
    *  lies on top. Default 0. */
   priority: number;
@@ -55,6 +60,7 @@ const COMMITTED: ChannelProps = {
   endsWithWriter: false,
   timeoutMs: null,
   validated: true,
+  signed: true,
   priority: 0,
 };
 
@@ -117,10 +123,11 @@ export function defineChannel(
       props.clearedByBase ||
       props.endsWithWriter ||
       !props.validated ||
+      !props.signed ||
       props.timeoutMs !== null)
   )
     bad(
-      'what is persisted is sent reliably, checked, and stays until it is removed'
+      'what is persisted is sent reliably, checked, signed, and stays until it is removed'
     );
   if (props.timeoutMs !== null && !(props.timeoutMs > 0))
     bad('timeoutMs is a number of milliseconds, or null');

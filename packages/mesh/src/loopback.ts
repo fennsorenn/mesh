@@ -11,7 +11,7 @@ import type {
   PeerLink,
   TransportHandlers,
 } from './transport.js';
-import type { MeshMessage } from './wire.js';
+import { encode, type MeshMessage } from './wire.js';
 
 export interface LoopbackPair {
   a: MeshTransport;
@@ -57,8 +57,10 @@ export function createLoopbackPair(
   ): PeerLink => ({
     send: (msg: MeshMessage) => {
       if (!connected) return;
+      // A real link delivers a copy, of what can be sent; so does this one.
+      const text = encode(msg);
       post(() => {
-        if (connected) handlers()?.message(fromId, msg);
+        if (connected) handlers()?.message(fromId, JSON.parse(text));
       });
     },
     sendBinary: (frame: Uint8Array) => {

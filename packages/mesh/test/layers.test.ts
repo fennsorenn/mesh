@@ -1281,7 +1281,7 @@ describe('layers: rights by channel (decision 15)', () => {
       onMessage(from: string, m: unknown): void;
     };
     const signed = (op: object) => {
-      if ('ack' in op) w.a.peer['signer'].signWrites([op as OpEnvelope]);
+      w.a.peer['signer'].signWrites([op as OpEnvelope]);
       return op;
     };
     const say = (m: object) =>

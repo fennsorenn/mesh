@@ -8,7 +8,7 @@
  * it.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defineChannel } from '../src/channels.js';
+import { defineChannel, type ChannelRef } from '../src/channels.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import type { Mail, MailStore, StoredMail } from '../src/mailbox.js';
 import { clockField, field, model, type ModelClass } from '../src/model.js';
@@ -19,6 +19,7 @@ import type { MailMsg, MeshMessage } from '../src/wire.js';
 import { MemoryMailStore } from './mailStore.js';
 
 const quick = defineChannel('quick', { type: 'preview' });
+const unsigned = defineChannel('open', { type: 'preview', signed: false });
 
 @model('room', { parents: ['home', 'room'] })
 class Room {
@@ -27,7 +28,7 @@ class Room {
 @model('cmd', {
   message: true,
   parents: ['home', 'room'],
-  channels: ['runtime', 'committed', quick],
+  channels: ['runtime', 'committed', quick, unsigned],
 })
 class Cmd {
   @field('string') id!: string;
@@ -513,6 +514,53 @@ describe('how long a message is kept', () => {
     await w.settle();
     expect(w.sent.filter((x) => x.msg.t === 'mail').map((x) => x.lossy)).toEqual([true]);
     expect(at.got).toEqual([1]);
+  });
+});
+
+describe('who sent a message is proven, unless its channel says otherwise', () => {
+  /** What a's message with n: 1 becomes on its way. */
+  const sentAs = async (
+    channel: ChannelRef,
+    change: object,
+    holds = true
+  ) => {
+    const { w, s, a } = await star({ channel }, new MemoryMailStore());
+    const at = collect(s);
+    if (holds) await a.subscribe({ types: ['mailbox'] });
+    await w.settle();
+    let signed: boolean | undefined;
+    w.drop = (m) => {
+      if (m.body.k === 'send') {
+        signed = m.body.sig !== undefined;
+        Object.assign(m.body, change);
+      }
+      return false;
+    };
+    void send(a, 1);
+    await w.settle();
+    return { got: at.got, signed };
+  };
+  const other = { data: { id: 'm1', n: 9 } };
+
+  it.each<[string, ChannelRef]>([
+    ['saved', 'committed'],
+    ['runtime', 'runtime'],
+    ['lossy', quick],
+  ])('%s', async (_, channel) => {
+    for (const holds of [true, false]) {
+      expect(await sentAs(channel, {}, holds)).toEqual({ got: [1], signed: true });
+      expect((await sentAs(channel, other, holds)).got).toEqual([]);
+      // Nor by saying that it may get lost.
+      for (const noAck of [true, undefined])
+        expect((await sentAs(channel, { sig: undefined, noAck }, holds)).got).toEqual([]);
+    }
+  });
+
+  it('on a channel that isn’t signed, it is taken at its word', async () => {
+    expect(await sentAs(unsigned, {})).toEqual({ got: [1], signed: false });
+    expect(await sentAs(unsigned, other)).toEqual({ got: [9], signed: false });
+    // Not holding the mailbox, the sender can't know that it needn't sign.
+    expect(await sentAs(unsigned, {}, false)).toEqual({ got: [1], signed: true });
   });
 });
 

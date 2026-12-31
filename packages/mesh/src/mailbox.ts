@@ -522,7 +522,7 @@ export class Mailboxes {
         ...(lossy ? { noAck: true } : {}),
       },
     };
-    if (!lossy && to !== this.net.id) this.net.sign(msg);
+    if (to !== this.net.id && (!doc || this.isSigned(doc))) this.net.sign(msg);
     if (!this.pass(msg)) return no('unreachable');
     if (lossy) return { id, ack: Promise.resolve({ status: 'unguarded' }) };
     const key = keyOf(to, box, id);
@@ -930,6 +930,10 @@ export class Mailboxes {
     return this.net.channel(doc.channel)?.persisted ? this.net.store : undefined;
   }
 
+  private isSigned(doc: MailboxDoc): boolean {
+    return this.net.channel(doc.channel)?.signed !== false;
+  }
+
   private isLossy(doc: MailboxDoc): boolean {
     return this.net.channel(doc.channel)?.transport === 'lossy';
   }
@@ -975,7 +979,9 @@ export class Mailboxes {
     if (doc.type !== body.type)
       return `wrong-type: mailbox '${id}' is for '${doc.type}'`;
     const why =
-      from === this.net.id || body.noAck ? undefined : this.net.unproven(msg);
+      from === this.net.id || !this.isSigned(doc)
+        ? undefined
+        : this.net.unproven(msg);
     if (why) return why;
     // Sent again as nobody said it had come.
     const had = box.queue.find((m) => m.id === body.id);

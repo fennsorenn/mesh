@@ -4601,6 +4601,59 @@ export class MeshPeer implements PeerCore {
       : this.homeKey(ref.rtype, ref.id) === this.id;
   }
 
+  /** Does `sender` speak for `home`: what it says of the documents there counts
+   *  as said by it? The home itself does, the server of a tab's home, and our
+   *  own server. Nobody else: to take a home's documents from a peer that only
+   *  passes them on, each would have to be signed by the home. */
+  private speaksFor(sender: string, home: string): boolean {
+    return (
+      sender === home ||
+      sender === participantServer(home) ||
+      sender === this.upstream
+    );
+  }
+
+  /** May `sender` send us `env`, by whose documents it is about: the ones of a
+   *  home it speaks for, its own writes if it is a participant of ours (we
+   *  pass them on), and its own values that nobody saves (over a direct link). (Those to our own home are to be proven anyway.) */
+  private maySay(
+    sender: string,
+    {
+      rtype,
+      id,
+      origin,
+      state,
+      ch,
+    }: Pick<OpEnvelope, 'rtype' | 'id' | 'origin' | 'state'> & { ch?: string },
+    parent?: NodeRef | null
+  ): boolean {
+    if (
+      origin === sender &&
+      !state &&
+      (this.isOwnParticipant(sender) || !this.channels.get(ch!)?.persisted)
+    )
+      return true;
+    const home =
+      this.homeKey(rtype, id) ??
+      (parent?.rtype === HOME_RTYPE
+        ? parent.id
+        : parent
+          ? this.homeKey(parent.rtype, parent.id)
+          : undefined);
+    return (
+      home === undefined || home === this.id || this.speaksFor(sender, home)
+    );
+  }
+
+  /** Is it shown who wrote `env`, a write that nobody answers? */
+  private isProven(sender: string, env: OpEnvelope): boolean {
+    if (this.routes.isSibling(sender)) return true;
+    const mine = this.homeKey(env.rtype, env.id) === this.id;
+    if (mine ? !this.channels.get(env.ch)!.signed : this.maySay(sender, env))
+      return true;
+    return this.unproven([env]) === undefined;
+  }
+
   /** Is `sender` a source for document (rtype, id): the issuer of a read
    *  grant we hold on it, or one of that issuer's own participants? A source
    *  sends only documents we may read; for our own nobody is one. */
@@ -5552,6 +5605,10 @@ export class MeshPeer implements PeerCore {
       if (set.some((op) => op.origin !== origin)) return 'bad-signature';
       const last = Math.max(...set.map((op) => op.v!.t));
       const keys = this.keyRing.of(origin, last);
+      // For what isn't saved, a server may sign for its tabs (sendAgain): it
+      // is who says which keys they have.
+      if (set.every((op) => !this.channels.get(op.ch)?.persisted))
+        keys.push(...this.keyRing.of(participantServer(origin), last));
       if (!keys.length) return `unknown-key: '${origin}'`;
       if (!this.signer.verifyWrites(set, keys)) return 'bad-signature';
     }
@@ -6979,13 +7036,23 @@ export class MeshPeer implements PeerCore {
       if (why !== undefined) return refuse(why);
     }
 
-    // What is saved in our home changes by signed writes only. One without an
-    // ack: its writer moved or removed what wasn't saved where it was.
+    // Another home's documents: from who speaks for it.
+    const foreign = items.filter(
+      (it) => !this.maySay(senderId, it.env, it.env.at?.parent)
+    );
+    if (foreign.length) {
+      const why = foreign.some((it) => it.env.state)
+        ? 'denied'
+        : this.unproven(foreign.map((it) => it.arrived));
+      if (why !== undefined) return refuse(why);
+    }
+
+    // Our home changes by signed writes only.
     for (const it of items) {
       if (
         it.guarded ||
         it.decider !== 'self' ||
-        !this.channels.get(it.env.ch)!.persisted ||
+        !this.channels.get(it.arrived.ch)!.signed ||
         this.homeKey(it.env.rtype, it.env.id) !== this.id
       )
         continue;
@@ -7678,14 +7745,17 @@ export class MeshPeer implements PeerCore {
           this.isSourceFor(senderId, env.rtype, env.id, parent)))
     )
       return true;
-    // It counts by the rights of who wrote it. A write we decide with an ack
-    // was signed by them (unproven). Any other is taken at its word until
-    // those are signed too (0.4 M8), except what claims to be from one of our
-    // own participants and came from elsewhere.
+    // It counts by the rights of who wrote it. A write to our home was signed
+    // by them (unproven), unless its channel isn't signed: then it is taken at
+    // its word, except what claims to be from one of our own participants and
+    // came from elsewhere.
     if (
       senderId !== env.origin &&
       this.isOwnParticipant(env.origin) &&
-      !(env.ack && this.deciderFor(col, env.id) === 'self')
+      !(env.ack
+        ? this.deciderFor(col, env.id) === 'self'
+        : this.channels.get(env.ch)?.signed &&
+          this.homeKey(env.rtype, env.id) === this.id)
     )
       return false;
     // Grants: only its own participants issue for a home, and by what they hold
@@ -8020,6 +8090,7 @@ export class MeshPeer implements PeerCore {
       )
         continue;
       if (isPlace(d.at)) this.yieldId(senderId, d.rtype, d.id, d.at.parent);
+      if (!this.maySay(senderId, { ...d, origin: '' }, d.at?.parent)) continue;
       const why = isPlace(d.at)
         ? this.placeRefusal(col, d.id, d.at)
         : 'no-place';
@@ -8159,7 +8230,8 @@ export class MeshPeer implements PeerCore {
       // need not record (recording would re-export the foreign tombstone).
       if (
         !col.replica.has(t.id) ||
-        !this.selects(entry.sub, t.rtype, t.id)
+        !this.selects(entry.sub, t.rtype, t.id) ||
+        !this.maySay(senderId, { ...t, origin: '' })
       )
         continue;
       const preRecipients = this.recipients(col, t.id);
@@ -8535,7 +8607,7 @@ export class MeshPeer implements PeerCore {
       if (!d || typeof d.rtype !== 'string' || typeof d.id !== 'string')
         continue;
       const col = this.collections.get(d.rtype);
-      if (!col?.stores) continue;
+      if (!col?.stores || !this.maySay(from, { ...d, origin: '' })) continue;
       if (msg.refused) {
         if (!this.pendingKeys().has(`${d.rtype}\0${d.id}`))
           out.push(...this.restBelow(d.id));
@@ -9191,6 +9263,12 @@ export class MeshPeer implements PeerCore {
     col: AnyCollection
   ): void {
     if (!isFieldWrites(env.data) || this.isLocal(col, env.id)) return;
+    const arrived = env;
+    if (!this.isProven(senderId, env)) {
+      if (cameFrom(senderId, env) && !this.isLossy(env) && col.replica.has(env.id))
+        this.answerLayer(senderId, env, col);
+      return;
+    }
     if (!col.replica.has(env.id)) {
       // Gone, or hidden by a removal that waits for its answer: the values
       // wait with it.
@@ -9202,6 +9280,7 @@ export class MeshPeer implements PeerCore {
       const hop = this.hopToward(this.deciderFor(col, env.id), senderId);
       if (hop && cameFrom(senderId, env)) {
         this.towardDecider.set(env, hop);
+        if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
         this.deliver(env, new Set([hop]));
       }
       return;
@@ -9213,7 +9292,13 @@ export class MeshPeer implements PeerCore {
     }
     let writes = env.data as LayerWrite[];
     if (col.cfg.clockFields)
-      writes = this.localizeClocks(col, undefined, writes, senderId) as LayerWrite[];
+      writes = this.localizeClocks(
+        col,
+        undefined,
+        writes,
+        senderId,
+        env.skew
+      ) as LayerWrite[];
     for (const v of [env.v!, ...writes.map((w) => w.v)])
       if (v) this.clock.observe(v);
     try {
@@ -9224,6 +9309,7 @@ export class MeshPeer implements PeerCore {
       return;
     }
     env = { ...env, data: writes };
+    if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
     this.layerVia.set(env, senderId);
     const change = this.applyLayerEnv(col, env);
     if (!change) return;
@@ -9263,11 +9349,19 @@ export class MeshPeer implements PeerCore {
   ): void {
     if (env.op === 'fields' && !isFieldWrites(env.data)) return;
     if (env.op === 'upsert' && !env.path && !isObject(env.data)) return;
-    if (this.isLocal(col, env.id) || !this.admitOp(senderId, env, col)) return;
+    if (this.isLocal(col, env.id) || !this.isProven(senderId, env)) return;
+    if (!this.admitOp(senderId, env, col)) return;
+    const arrived = env;
     if (col.cfg.clockFields)
       env = {
         ...env,
-        data: this.localizeClocks(col, env.path, env.data, senderId),
+        data: this.localizeClocks(
+          col,
+          env.path,
+          env.data,
+          senderId,
+          env.skew
+        ),
       };
     this.clock.observe(env.v!);
     if (this.channels.get(env.ch)!.validated)
@@ -9306,6 +9400,7 @@ export class MeshPeer implements PeerCore {
     });
     if (!change) return;
     this.startBeat();
+    if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
     this.relay(col, env, senderId, undefined, this.deciderFor(col, env.id));
   }
 
@@ -9680,7 +9775,10 @@ export class MeshPeer implements PeerCore {
   private sendAgain(peer: string): void {
     if (this.routes.isSibling(peer)) return;
     const to = new Set([peer]);
+    const ours = (who: string) => who === this.id || this.isOwnParticipant(who);
     const send = (env: OpEnvelope): void => {
+      if (!ours(env.origin)) return;
+      this.again.add(env);
       this.firm.add(env);
       this.towardDecider.set(env, peer);
       this.deliver(env, to);
@@ -9995,7 +10093,14 @@ export class MeshPeer implements PeerCore {
     // A write whose home is elsewhere goes on toward it.
     if (env.v && decider !== undefined) {
       const hop = this.hopToward(decider, senderId);
-      if (hop) {
+      // Its writer didn't sign it for us to pass on: its home takes it from
+      // the writer only (and says so, if it was asked).
+      const signed =
+        env.origin === this.id ||
+        !!env.ack ||
+        !this.channels.get(env.ch)?.signed ||
+        !!this.asSent.get(env)?.sig;
+      if (hop && signed) {
         targets.add(hop);
         this.towardDecider.set(env, hop);
       }
@@ -10015,6 +10120,8 @@ export class MeshPeer implements PeerCore {
 
   private deliver(env: OpEnvelope, targets: Set<string>): void {
     const lossy = this.isLossy(env);
+    // Before it goes to anyone: what was sent is not to change (encode).
+    if (!(this.txOut && env.v)) for (const t of targets) this.signMine([env], t);
     for (const t of targets) {
       if (t === this.id) continue;
       if (this.isDirect(env)) this.noteSiblingTraffic(t);
@@ -10023,28 +10130,39 @@ export class MeshPeer implements PeerCore {
         const list = this.txOut.get(t);
         if (list) list.push(env);
         else this.txOut.set(t, [env]);
-      } else {
-        this.signMine([env], t);
-        this.transmit(t, env, lossy);
-      }
+      } else this.transmit(t, env, lossy);
     }
   }
 
+  /** `op` for those who only read it. One for all of them, so it is turned into
+   *  text once (encode). */
+  private unsigned(op: OpEnvelope): OpEnvelope {
+    let out = this.forReaders.get(op);
+    if (!out) {
+      out = { ...op, ack: undefined, sig: undefined, skew: undefined };
+      this.forReaders.set(op, out);
+    }
+    return out;
+  }
+  private readonly forReaders = new WeakMap<OpEnvelope, OpEnvelope>();
+
+  /** What we send again for one of our participants (sendAgain): put together
+   *  from several of its writes, so we sign it. */
+  private readonly again = new WeakSet<OpEnvelope>();
+
   /** Sign those of `ops` that are writes of ours `peer` takes to their home:
-   *  the ones that want an ack as one, for they count as one. A move or removal
-   *  that wants none (of what isn't saved here) may meet a saved document
-   *  there; each is signed alone, since each may be passed on alone. */
+   *  the ones that want an ack as one, for they count as one. Each other one
+   *  alone, since each may be passed on alone. */
   private signMine(ops: readonly OpEnvelope[], peer: string): void {
     const mine = ops.filter(
       (op) =>
-        op.origin === this.id &&
+        (op.origin === this.id || this.again.has(op)) &&
         op.sig === undefined &&
-        this.towardDecider.get(op) === peer
+        this.towardDecider.get(op) === peer &&
+        (op.ack !== undefined || this.channels.get(op.ch)?.signed)
     );
     this.signer.signWrites(mine.filter((op) => op.ack !== undefined));
-    for (const op of mine)
-      if (!op.ack && op.v && (op.op === 'move' || op.op === 'remove'))
-        this.signer.signWrites([op]);
+    for (const op of mine) if (!op.ack && op.v) this.signer.signWrites([op]);
   }
 
   // --- egress ---------------------------------------------------------------------------------
@@ -10079,8 +10197,7 @@ export class MeshPeer implements PeerCore {
         if (this.towardDecider.get(msg) === peerId)
           return this.asSent.get(msg) ?? msg;
         // Only the decider is asked for a verdict, and checks who asks.
-        if (msg.ack || msg.sig)
-          msg = { ...msg, ack: undefined, sig: undefined, skew: undefined };
+        if (msg.ack || msg.sig) msg = this.unsigned(msg);
         {
           const layer = msg.op === 'layer' ? msg.ch : undefined;
           return this.grantorOfWrite(peerId, msg.rtype, msg.id, layer) ||
