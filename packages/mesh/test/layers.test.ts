@@ -456,6 +456,21 @@ describe('layers: undoing a save (decision 50)', () => {
     }
   );
 
+  it.each(['a', 'b'] as const)(
+    'one that was a preview is removed (saved by %s)',
+    async (who) => {
+      const w = await savedBy(who, 'preview');
+      w[who].peer.undo();
+      await w.flush();
+      expect(held(w.all, 'v')).toEqual([false, false, false, false]);
+      expect(w.stored).toEqual(['upsert', 'remove']);
+      w[who].peer.redo();
+      await w.flush();
+      expect(bases(w)).toEqual(Array(4).fill('committed'));
+      for (const p of w.all) expect(p.nodes.get('v')).toEqual({ id: 'v', x: 2, y: 1 });
+    }
+  );
+
   it('what was put on it since stays, and so do unsaved documents below', async () => {
     const w = await savedBy('b');
     w.b.nodes.set('v', 'z', 7, { channel: 'preview' });

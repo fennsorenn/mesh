@@ -980,7 +980,9 @@ changes `id`.
   it, stay. If that channel ends with the writer and the creator is gone (its
   link dropped since, and it isn't the one undoing), the document is removed
   instead. Every peer keeps what a saved document was (`Replica.formerOf`)
-  until the creator's link drops. The undo is an `unsave` request
+  until the creator's link drops. A document that was a preview
+  (`clearedByBase`) isn't shown again: undoing its save removes it. The undo is
+  an `unsave` request
   (`UnsaveRequest`) to the home, not shown before the answer. The home needs
   `delete` for it, like for undoing a create, and refuses it (`parent-ends`)
   while saved documents lie below. A durable peer gets a `dropped` removal in

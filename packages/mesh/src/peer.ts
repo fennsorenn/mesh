@@ -4796,7 +4796,9 @@ export class MeshPeer implements PeerCore {
     // Saving a document creates it, as far as undo goes.
     const before =
       loggable && !promotes ? col.replica.raw(w.id) : undefined;
-    const wasUnsaved = promotes
+    // Undone, it is unsaved again; one that was only shown until a commit took
+    // its place (a preview) goes, like any created document.
+    const wasUnsaved = promotes && !this.channels.get(base!)?.clearedByBase
       ? {
           base,
           by: col.replica.creatorOf(w.id)?.by ?? this.id,
