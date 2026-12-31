@@ -194,6 +194,23 @@ export class ContainmentIndex {
     return { prev: list[p]?.id, next: list[q]?.id };
   }
 
+  /** The children of `parentId` (without `except`) on either side of order key
+   *  `order`, at it or beyond. */
+  around(
+    parentId: string,
+    order: string,
+    except: string
+  ): { prev?: string; next?: string } {
+    const list = this.children.get(parentId) ?? [];
+    // (No id sorts before ''.)
+    const i = lowerBound(list, { order, id: '' });
+    let p = i - 1;
+    let q = i;
+    if (list[p]?.id === except) p--;
+    if (list[q]?.id === except) q++;
+    return { prev: list[p]?.id, next: list[q]?.id };
+  }
+
   /** `id` + all descendants, across types, in BFS order. */
   subtree(id: string): string[] {
     if (!this.nodes.has(id)) return [];
@@ -207,6 +224,15 @@ export class ContainmentIndex {
           out.push(c.id);
         }
     return out;
+  }
+
+  /** `id` and what it sits in, up to where that isn't known any more. */
+  *chain(id: string): Generator<string> {
+    const seen = new Set<string>();
+    for (let cur: string | null = id; cur && !seen.has(cur); cur = this.walkUp(cur)) {
+      seen.add(cur);
+      yield cur;
+    }
   }
 
   /** The next id up a coverage walk from `id`: its parent, or for an unheld

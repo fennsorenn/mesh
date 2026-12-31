@@ -71,6 +71,18 @@ export interface AppliedChange<T> {
   /** The document after the change, with its layers; undefined after remove. */
   doc?: T;
   v?: HLC;
+  /** Taps only, on every change that leaves the document: all of its stamps,
+   *  the root's and those of fields written since, as `Collection.put` takes
+   *  them. (`v` is the stamp of this change alone.) */
+  stamps?: { v: HLC; paths?: Record<string, HLC> };
+  /** Taps only: the share a `cached` document is held under (its id), if
+   *  under one. One of a participant's home (a tab's) is under none. */
+  share?: string;
+  /** remove only, taps only, on the peer that decided it: the removal this
+   *  is part of, by the document that was removed and its stamp. Everything
+   *  below goes in the same one, before its root. What `MeshLoader.removed`
+   *  is asked for. */
+  removal?: { id: string; v: HLC };
   /** Where the document sits after the change (its parent, order key and
    *  their own stamp), on every change that leaves a committed document. A
    *  durable peer stores it and gives it back to `put`. */
@@ -100,9 +112,10 @@ export interface AppliedChange<T> {
    *  complete snapshot for its scope, or a drop). A durable peer deletes
    *  the stored tombstone. No `doc`, no `v`. */
   tombstoneCleared?: boolean;
-  /** remove only: the document belongs to another peer's home (its tree
-   *  ends at a home that is not this peer's), so this peer held a cached
-   *  copy. The in-memory tombstone keeps LWW right against ops still in
+  /** The document belongs to another peer's home (its tree ends at a home
+   *  that is not this peer's, or at none it knows), so this peer holds (held)
+   *  a cached copy. On a change that leaves the document, only taps see it. A
+   *  removal's in-memory tombstone keeps LWW right against ops still in
    *  flight, but it is not lasting: a durable peer stores no tombstone for
    *  it. */
   cached?: boolean;

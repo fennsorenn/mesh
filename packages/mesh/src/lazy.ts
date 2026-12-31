@@ -25,9 +25,12 @@
 import type {
   LoadRequest,
   ModelDecl,
+  RemovedDoc,
   ReadDecl,
   StoreView,
 } from "./collection.js";
+import type { Position } from "./containment.js";
+import type { HLC } from "./sync.js";
 
 /** A loader for every type whose model has no `load` of its own (or whose
  *  `load` returned `undefined`). */
@@ -35,6 +38,32 @@ export interface MeshLoader {
   load(
     req: LoadRequest,
   ): Promise<null | undefined | void> | null | undefined | void;
+  /** Bring the documents of `types` below `root` in, each with the path up to
+   *  `root`, and nothing else: for a subscription that names types. Without
+   *  it, everything below `root` is loaded. */
+  loadTypes?(root: NodeRef, types: readonly string[]): Promise<void> | void;
+  /** The stored children of `parent` next to `at` (`except` left out): the
+   *  one `at` names and the nearest on the side the place is open to; for
+   *  `'start'` and `'end'` the first and the last. None that has no order
+   *  key. Without it, a place below a parent that isn't complete here is
+   *  worked out from the siblings in memory. */
+  siblings?(
+    parent: NodeRef,
+    at: Position,
+    except: string,
+  ): Promise<StoredSibling[]> | StoredSibling[];
+  /** The saved documents that removal `v` of `ref` took, `ref` first and
+   *  parents before their children, if they are still kept: asked for when an
+   *  undo wants them and this peer hasn't them (all) in memory. */
+  removed?(
+    ref: NodeRef,
+    v: HLC,
+  ): Promise<RemovedDoc[] | undefined> | RemovedDoc[] | undefined;
+}
+
+export interface StoredSibling {
+  id: string;
+  order: string;
 }
 
 export interface NodeRef {
@@ -68,6 +97,9 @@ export interface LazyApi {
   markComplete(ids: Iterable<string>): void;
   isComplete(id: string): boolean;
   isLoading(id: string): boolean;
+  /** Is loading on here, and `rtype` loaded on demand: lazy, or possibly
+   *  below a lazy type? The rest is to be in memory from the start. */
+  affected(rtype: string): boolean;
   /** Fires after an unload with the unit and the ids dropped. */
   onUnload(cb: (ref: NodeRef, ids: string[]) => void): () => void;
 }
@@ -107,6 +139,9 @@ export interface LazyOptions {
 export class Lazy implements LazyApi {
   readonly active: boolean;
   private readonly complete = new Set<string>();
+  /** By document, the types of which all below it are in memory, where not
+   *  everything is. */
+  private readonly completeFor = new Map<string, Set<string>>();
   /** Roots of the units that are in memory whole. */
   private readonly whole = new Set<string>();
   /** `rtype\0id`: of that type, there is none. */
@@ -125,9 +160,11 @@ export class Lazy implements LazyApi {
   constructor(
     private readonly host: LazyHost,
     private readonly opts: LazyOptions,
-    hasModelLoad: boolean,
+    /** Of the models: has one a `load`, is one lazy? */
+    has: { load: boolean; lazy: boolean },
   ) {
-    this.active = !!opts.loader || hasModelLoad;
+    // With no lazy type, everything is in memory.
+    this.active = has.lazy && (!!opts.loader || has.load);
     if (this.active && opts.unloadIdleMs !== undefined) {
       const every = Math.max(10, Math.floor(opts.unloadIdleMs / 2));
       this.sweepTimer = setInterval(() => this.sweep(), every);
@@ -172,6 +209,14 @@ export class Lazy implements LazyApi {
     return this.complete.has(id);
   }
 
+  /** Is every document of `types` below `id` in memory? */
+  isCompleteFor(id: string, types: readonly string[]): boolean {
+    const some = this.completeFor.get(id);
+    return (
+      this.complete.has(id) || (!!some && types.every((t) => some.has(t)))
+    );
+  }
+
   /** `id` now sits somewhere else: what was complete above it no longer is,
    *  unless everything below `id` is in memory. */
   moved(id: string): void {
@@ -187,6 +232,7 @@ export class Lazy implements LazyApi {
     ) {
       seen.add(cur);
       this.complete.delete(cur);
+      this.completeFor.delete(cur);
     }
   }
 
@@ -233,11 +279,44 @@ export class Lazy implements LazyApi {
   }
 
   private load(ref: NodeRef, scope: "node" | "subtree"): Promise<void> {
-    const k = `${scope}\0${ref.rtype}\0${ref.id}`;
+    return this.once(ref, scope, () =>
+      this.run({ rtype: ref.rtype, id: ref.id, scope }),
+    );
+  }
+
+  /** Bring every document of `types` below `ref` in. */
+  async ensureTypes(ref: NodeRef, types: readonly string[]): Promise<void> {
+    const { loader } = this.opts;
+    if (!loader?.loadTypes || this.host.modelOf(ref.rtype)?.load)
+      return this.ensure(ref, "subtree");
+    await this.ensure(ref, "node");
+    if (!this.active || this.isCompleteFor(ref.id, types)) return;
+    const all = [...types].sort();
+    await this.once(ref, `types ${JSON.stringify(all)}`, async () => {
+      await loader.loadTypes!({ rtype: ref.rtype, id: ref.id }, all);
+      if (this.host.rtypeOf(ref.id) === undefined) return;
+      this.completeFor.set(
+        ref.id,
+        new Set([...(this.completeFor.get(ref.id) ?? []), ...all]),
+      );
+      const now = this.host.now();
+      for (const id of this.host.subtree(ref.id)) {
+        const u = this.unitOf(id);
+        if (u !== undefined && !this.units.has(u)) this.units.set(u, now);
+      }
+    });
+  }
+
+  private once(
+    ref: NodeRef,
+    what: string,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    const k = `${what}\0${ref.rtype}\0${ref.id}`;
     let p = this.inflight.get(k);
     if (!p) {
       this.loading.set(ref.id, (this.loading.get(ref.id) ?? 0) + 1);
-      p = this.run({ rtype: ref.rtype, id: ref.id, scope }).finally(() => {
+      p = run().finally(() => {
         this.inflight.delete(k);
         const left = (this.loading.get(ref.id) ?? 1) - 1;
         if (left > 0) this.loading.set(ref.id, left);
@@ -417,11 +496,15 @@ export class Lazy implements LazyApi {
         this.absent.delete(`${t}\0${id}`);
       }
       this.complete.delete(id);
+      this.completeFor.delete(id);
       this.whole.delete(id);
       this.units.delete(id);
     }
     // Its ancestors now have something below them left in storage only.
-    for (const a of ancestors) this.complete.delete(a);
+    for (const a of ancestors) {
+      this.complete.delete(a);
+      this.completeFor.delete(a);
+    }
     const unitRef = { rtype: this.host.rtypeOf(root) ?? ref.rtype, id: root };
     for (const cb of [...this.unloadObservers]) cb(unitRef, ids);
     return { unloaded: true, ids };

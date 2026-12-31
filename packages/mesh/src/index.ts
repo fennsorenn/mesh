@@ -65,13 +65,19 @@ export type {
   ModelRead,
 } from './model.js';
 export { LazyRefusal } from './lazy.js';
-export type { LazyApi, MeshLoader, UnloadResult } from './lazy.js';
+export type {
+  LazyApi,
+  MeshLoader,
+  StoredSibling,
+  UnloadResult,
+} from './lazy.js';
 export type {
   CollectionConfig,
   DocPatch,
   ModelDecl,
   ReadDecl,
   LoadRequest,
+  RemovedDoc,
   PlaceOpts,
   ReadsContext,
   Selector,
