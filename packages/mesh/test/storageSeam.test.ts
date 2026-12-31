@@ -51,8 +51,8 @@ const told = (p: MeshPeer, rtype: string) => {
   colOf(p, rtype).onCommitted((c) => void out.push(c as Change));
   return out;
 };
-const link = (a: MeshPeer, b: MeshPeer) => {
-  const pair = createLoopbackPair(a.id, b.id);
+const link = (a: MeshPeer, b: MeshPeer, delayMs = 0) => {
+  const pair = createLoopbackPair(a.id, b.id, { delayMs });
   a.addTransport(pair.a);
   b.addTransport(pair.b);
   return pair;
@@ -95,12 +95,35 @@ describe('taps', () => {
     expect(root.op).toBe('remove');
     for (const c of below) expect(c.removal).toEqual({ id: 'p1', v: root.v });
   });
+
+  it('hear of a document again once it is known whose it is', () => {
+    const p = peer('S', {}, EAGER);
+    const V = { t: 1, c: 0, n: 'S' };
+    // Put before what it is in.
+    colOf(p, 'scene').put({ id: 's1', name: 'a' } as never, {
+      v: V,
+      place: { parent: { rtype: 'project', id: 'p1' }, order: 'V' },
+    });
+    const seen = told(p, 'scene');
+    colOf(p, 'project').put({ id: 'p1' } as never, {
+      v: V,
+      place: { parent: home('S'), order: 'V' },
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      op: 'upsert',
+      id: 's1',
+      doc: { name: 'a' },
+    });
+    expect(seen[0].stamps!.v).toEqual(V);
+    expect(seen[0].cached).toBeFalsy();
+  });
 });
 
 describe('what another home shares', () => {
   const SHARE = shareIdFor('H', 'hp');
-  const shared = async () => {
-    const h = peer('H', {}, EAGER);
+  const shared = async (cfg: Partial<MeshPeerConfig> = {}, delayMs = 0) => {
+    const h = peer('H', cfg, EAGER);
     const s = peer('S', {}, EAGER);
     colOf(h, 'project').create({ id: 'hp', name: 'P' });
     h.grants.grant({
@@ -111,7 +134,7 @@ describe('what another home shares', () => {
       rights: RUCD,
     });
     const seen = told(s, 'scene');
-    const net = link(s, h);
+    const net = link(s, h, delayMs);
     await settle(net);
     expect(s.mountsOf(SHARE)).toEqual([]);
     colOf(s, 'mount').create({ id: 'm', to: 'H', root: 'hp' });
@@ -156,10 +179,55 @@ describe('what another home shares', () => {
       types: ['project', 'scene', 'note'],
       rights: { read: true },
     });
+    colOf(h, 'scene').update('s1', { n: 1 });
     const no = colOf(s, 'scene').update('s1', { name: 'b' });
     await settle(net);
     expect((await no.ack).status).toBe('rejected');
-    expect(seen.at(-1)!.doc).toMatchObject({ name: 'a' });
+    // (Told in between, with what H changed.)
+    expect(seen.some((c) => c.doc?.name === 'b' && c.doc.n === 1)).toBe(true);
+    expect(seen.at(-1)!.doc).toEqual({ id: 's1', name: 'a', n: 1 });
+  });
+
+  it('nothing is left of what is refused there, though it was told', async () => {
+    let refuse = false;
+    const { s, seen, net } = await shared(
+      {
+        commitSet: (apply) => {
+          apply();
+          if (refuse) throw new Error('no');
+        },
+      },
+      30
+    );
+    const all = ['project', 'scene', 'note', 'share'];
+    s.grants.grant({
+      id: 'tabs',
+      grantee: 'S',
+      root: home('S'),
+      types: all,
+      rights: RUCD,
+    });
+    const t = peer('S#t', {}, EAGER);
+    const tab = link(s, t);
+    await settle(net, tab);
+    await t.subscribe({ types: all, root: { rtype: 'project', id: 'hp' } });
+    refuse = true;
+    const w = colOf(s, 'scene').create(
+      { id: 's9', name: 'a' },
+      at('project', 'hp')
+    );
+    // Its tab has it before its home does, and changes it.
+    await tab.flush();
+    expect(colOf(t, 'scene').get('s9')).toBeDefined();
+    const w2 = colOf(t, 'scene').update('s9', { name: 'b' });
+    await tab.flush();
+    await settle(net, tab);
+    expect((await w.ack).status).toBe('rejected');
+    expect((await w2.ack).status).toBe('rejected');
+    expect(colOf(s, 'scene').get('s9')).toBeUndefined();
+    // (Told with what its tab changed.)
+    expect(seen.some((c) => c.id === 's9' && c.doc?.name === 'b')).toBe(true);
+    expect(seen.at(-1)).toMatchObject({ op: 'remove', id: 's9', cached: true });
   });
 });
 
@@ -273,6 +341,20 @@ describe('a loader', () => {
     expect(colOf(s, 'scene').get('s2')).toEqual({ id: 's2', name: 'x' });
     // Behind the one it was told of.
     expect(colOf(s, 'scene').replica.placeOf('s2')!.order > 'V').toBe(true);
+  });
+
+  it('what waits as the peer is closed is not decided any more', async () => {
+    let answer!: () => void;
+    const slow = new Promise<void>((r) => void (answer = r));
+    const { s, rows } = stored({ siblings: () => slow.then(() => []) });
+    const make = colOf(s, 'scene').create({ id: 's2' }, at('project', 'p1'));
+    const change = colOf(s, 'scene').update('s2', { name: 'x' });
+    await settle();
+    s.close();
+    answer();
+    for (const w of [make, change])
+      expect(await w.ack).toEqual({ status: 'rejected', reason: 'closed' });
+    expect([...rows.keys()]).toEqual(['s1']);
   });
 
   it('makes nothing wait where no type is lazy', async () => {

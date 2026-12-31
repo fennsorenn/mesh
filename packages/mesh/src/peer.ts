@@ -6361,8 +6361,8 @@ export class MeshPeer implements PeerCore {
       if (first.length && !w.queued)
         return this.waits(
           w.id,
-          Promise.all(first).then(
-            () => this.write(col, { ...w, queued: true }).ack
+          Promise.all(first).then(() =>
+            this.closed ? CLOSED : this.write(col, { ...w, queued: true }).ack
           )
         );
       const wait = w.loaded
@@ -6386,7 +6386,9 @@ export class MeshPeer implements PeerCore {
                     : undefined
           );
       if (wait) {
-        const again = (done?: () => void): Promise<WriteOutcome> => {
+        const again = async (done?: () => void): Promise<WriteOutcome> => {
+          // (Its storage may be closed, too.)
+          if (this.closed) return CLOSED;
           try {
             return this.write(col, { ...w, queued: true, loaded: true }).ack;
           } finally {
@@ -7303,6 +7305,7 @@ export class MeshPeer implements PeerCore {
       if (queued || waits.length) {
         const run = async (): Promise<void> => {
           const ready = await Promise.allSettled(waits);
+          if (this.closed) return;
           try {
             this.applySet(senderId, ops, true);
           } finally {
@@ -11324,6 +11327,9 @@ function cameFrom(peer: string, env: OpEnvelope): boolean {
 }
 
 /** Which removal of `id`: `v` is its stamp (off the wire, for a restore). */
+/** What waited, and comes too late. */
+const CLOSED: WriteOutcome = { status: 'rejected', reason: 'closed' };
+
 function besideKey(parentId: string, id: string, where: Position): string {
   return JSON.stringify([parentId, id, where]);
 }
