@@ -48,6 +48,14 @@ import { ChannelRegistry, type ChannelProps } from './channels.js';
 import { HlcClock } from './clock.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from './home.js';
 import {
+  KeyRing,
+  Signer,
+  STATEMENT_MS,
+  type KeyPair,
+  type KeyStatement,
+  type SignatureScheme,
+} from './signing.js';
+import {
   GRANT_MODEL,
   GRANT_RTYPE,
   grantOf,
@@ -137,7 +145,18 @@ import {
 } from './blobs.js';
 
 export interface MeshPeerConfig {
-  identity: { peerId: string; displayName?: string };
+  identity: {
+    peerId: string;
+    displayName?: string;
+    /** What this peer signs its writes with (signing.ts). Default: a new pair
+     *  for each instance. That is right for a tab; a server that others name
+     *  in grants by its key stores one (`peer.keys`) and gives it here. */
+    keys?: KeyPair;
+  };
+  /** Signature algorithms: one with the name of a built-in one (`ed25519`)
+   *  replaces it, e.g. by node:crypto's; another is known beside it. The first
+   *  makes this peer's keys when it isn't given any. */
+  signatures?: readonly SignatureScheme[];
   /** The document types, declared once and shared by every peer (typically
    *  from app-wide shared code): classes decorated with `@model` (model.ts).
    *  All of them are open from the start; there are no others. What only
@@ -608,6 +627,16 @@ export class MeshPeer implements PeerCore {
       isClientParticipant(id) ? participantServer(id) : undefined,
   });
   private readonly grantStore: GrantStore;
+  private readonly signer: Signer;
+  private readonly keyRing: KeyRing;
+  /** On a server: what it states about its tabs' keys, by tab; those of tabs
+   *  that are gone until they end. */
+  private readonly keyStated = new Map<string, KeyStatement>();
+  /** Which statements each linked peer was sent, by signature. */
+  private readonly keysSent = new Map<string, Set<string>>();
+  private keyTimer: ReturnType<typeof setInterval> | undefined;
+  /** A write passed on toward its home → as its writer signed it. */
+  private readonly asSent = new WeakMap<OpEnvelope, OpEnvelope>();
   /** Removed id → [id, ...ancestors] as they were at removal. The containment
    *  index forgets a removed entity; grants scoped to a subtree still need to
    *  know whether a tombstone falls inside it. */
@@ -764,6 +793,13 @@ export class MeshPeer implements PeerCore {
       },
       uuid
     );
+    this.signer = new Signer(cfg.identity.keys, cfg.signatures);
+    this.keyRing = new KeyRing(
+      this.id,
+      this.signer,
+      (peer) => this.namedKeys(peer),
+      () => this.now()
+    );
     this.blobService = new BlobService(
       {
         id: this.id,
@@ -869,6 +905,12 @@ export class MeshPeer implements PeerCore {
   /** The id of this peer's home document: its own address. */
   get homeId(): string {
     return this.id;
+  }
+
+  /** What this peer signs its writes with. `keys.public` is what others name in
+   *  the grants they issue it (`Grant.key`). */
+  get keys(): KeyPair {
+    return this.signer.keys;
   }
 
   /** This peer's home document (see home.ts). */
@@ -1624,6 +1666,9 @@ export class MeshPeer implements PeerCore {
       return fn();
     } finally {
       this.txOut = null;
+      // Signed as they go out: what is one message is one signature.
+      for (const [peer, ops] of out)
+        this.signer.signWrites(ops.filter((op) => this.isToSign(op, peer)));
       for (const [peer, ops] of out)
         if (ops.length > 1) this.transmit(peer, { t: 'tx', ops });
         else for (const op of ops) this.transmit(peer, op);
@@ -2133,6 +2178,7 @@ export class MeshPeer implements PeerCore {
   close(): void {
     this.lazyState.close();
     clearInterval(this.siblingTimer);
+    clearInterval(this.keyTimer);
     clearInterval(this.beat);
     for (const t of this.transports) t.stop();
     for (const p of this.pendingAcks.values()) clearTimeout(p.timer);
@@ -3841,25 +3887,27 @@ export class MeshPeer implements PeerCore {
     col: AnyCollection,
     path: string | undefined,
     data: unknown,
-    senderId: string
+    senderId: string,
+    /** Puts them on the sender's clock first (`OpEnvelope.skew`). */
+    skew = 0
   ): unknown {
     const fields = col.cfg.clockFields;
     if (!fields?.length || data === null || typeof data !== 'object') {
       if (fields?.includes(path ?? '') && typeof data === 'number')
-        return Math.round(this.toLocalTime(senderId, data));
+        return Math.round(this.toLocalTime(senderId, data + skew));
       return data;
     }
     if (path) return data; // a nested branch: clock fields are top-level
     if (Array.isArray(data)) // op 'fields'
       return data.map((w: FieldWrite) => ({
         ...w,
-        value: this.localizeClocks(col, w.path, w.value, senderId),
+        value: this.localizeClocks(col, w.path, w.value, senderId, skew),
       }));
     let out = data as Record<string, unknown>;
     for (const f of fields) {
       const v = out[f];
       if (typeof v === 'number')
-        out = { ...out, [f]: Math.round(this.toLocalTime(senderId, v)) };
+        out = { ...out, [f]: Math.round(this.toLocalTime(senderId, v + skew)) };
     }
     return out;
   }
@@ -4384,6 +4432,112 @@ export class MeshPeer implements PeerCore {
     this.transmit(peer, { t: 'grants', grants: this.grantsDeliveredTo(peer) });
   }
 
+  // --- keys -------------------------------------------------------------------------
+  //
+  // What proves who wrote something (signing.ts). A server states which keys
+  // its tabs have; statements go ahead of what the tabs write, over the same
+  // links.
+
+  /** The keys the grants for `peer` name: those issued here, and on a tab its
+   *  server's. */
+  private namedKeys(peer: string): string[] {
+    const delegated = this.upstream
+      ? (this.received.get(this.upstream) ?? []).filter(
+          (g) => g.kind === 'delegated'
+        )
+      : [];
+    return [
+      ...new Set(
+        [...this.grantStore.list(), ...delegated].flatMap((g) =>
+          g.grantee === peer && g.key !== undefined ? [g.key] : []
+        )
+      ),
+    ];
+  }
+
+  /** State which key our tab `tab` has, if that is due: it is new, or the last
+   *  statement is half over. Returns whether it did. */
+  private stateKey(tab: string): boolean {
+    const key = this.keyRing.shownBy(tab);
+    if (key === undefined) return false;
+    const from = this.now();
+    const had = this.keyStated.get(tab);
+    if (had?.key === key && had.until - from > STATEMENT_MS / 2)
+      return false;
+    this.keyStated.set(
+      tab,
+      this.signer.state({ who: tab, key, from, until: from + STATEMENT_MS })
+    );
+    if (this.keyTimer === undefined) {
+      this.keyTimer = setInterval(
+        () => this.renewKeys(),
+        STATEMENT_MS / 4
+      );
+      (this.keyTimer as { unref?: () => void }).unref?.();
+    }
+    return true;
+  }
+
+  private renewKeys(): void {
+    for (const tab of this.ownParticipants()) this.stateKey(tab);
+    this.sendKeys();
+  }
+
+  /** Tell each linked peer the statements it needs and hasn't had. */
+  private sendKeys(): void {
+    const now = this.now();
+    for (const [tab, s] of this.keyStated)
+      if (s.until < now) this.keyStated.delete(tab);
+    const mine = [...this.keyStated.values()];
+    let all: KeyStatement[] | undefined;
+    for (const peer of this.links.keys()) {
+      if (peer === this.upstream) continue;
+      let due: KeyStatement[];
+      if (this.upstream)
+        due = (all ??= this.keyRing.statements()).filter(
+          (s) => s.who === this.id
+        );
+      else if (this.isOwnParticipant(peer))
+        due = [...mine, ...(all ??= this.keyRing.statements())];
+      else due = this.sharesWith(peer) ? mine : [];
+      let sent = this.keysSent.get(peer);
+      if (!sent) this.keysSent.set(peer, (sent = new Set()));
+      const keys = due.filter((s) => !sent.has(s.sig));
+      if (!keys.length) continue;
+      for (const s of keys) sent.add(s.sig);
+      this.transmit(peer, { t: 'keys', keys });
+    }
+  }
+
+  private handleKeys(keys: KeyStatement[]): void {
+    if (!Array.isArray(keys)) return;
+    let news = false;
+    for (const s of keys) if (this.keyRing.take(s)) news = true;
+    if (news) this.sendKeys();
+  }
+
+  /** Why the writes `ops` of an incoming set can't be from whom they say, if
+   *  so: this peer, their home, checks each one's signature with a key it
+   *  knows of its writer. */
+  private unproven(ops: readonly OpEnvelope[]): string | undefined {
+    const sets = new Map<string, OpEnvelope[]>();
+    for (const op of ops) {
+      if (typeof op.sig !== 'string') return 'unsigned';
+      const set = sets.get(op.sig);
+      if (set) set.push(op);
+      else sets.set(op.sig, [op]);
+    }
+    for (const set of sets.values()) {
+      const { origin } = set[0];
+      if (set.some((op) => op.origin !== origin)) return 'bad-signature';
+      const last = Math.max(...set.map((op) => op.v!.t));
+      const keys = this.keyRing.of(origin, last);
+      if (!keys.length) return `unknown-key: '${origin}'`;
+      if (!this.signer.verifyWrites(set, keys)) return 'bad-signature';
+    }
+    return undefined;
+  }
+
   /** How many `batchGrants` are open: a change to our grants waits. */
   private grantBatches = 0;
   /** Our grants changed and nobody has been told. */
@@ -4403,6 +4557,7 @@ export class MeshPeer implements PeerCore {
         this.renarrowForTabs();
         this.grantsDue = false;
         for (const peer of this.links.keys()) this.deliverGrants(peer);
+        this.sendKeys();
         this.sendRosters();
         this.admitPending();
         this.revalidateInSubs();
@@ -4488,6 +4643,9 @@ export class MeshPeer implements PeerCore {
     const lost = this.lostReads(this.received.get(senderId) ?? [], grants);
     const before = lost.length ? this.heldReadableBy(lost) : [];
     this.received.set(senderId, grants);
+    // It may have learned our key only now (`Grant.key`).
+    this.keysSent.delete(senderId);
+    this.sendKeys();
     // A change of our own grants (the narrowing ones) is told to everyone,
     // `senderId` and our own participants included.
     const changed = this.batchGrants(() =>
@@ -5056,6 +5214,7 @@ export class MeshPeer implements PeerCore {
       t: 'version',
       protocol: MESH_PROTOCOL,
       models: this.modelsHash,
+      key: this.signer.keys.public,
     };
     link.send(mine);
     const early = this.earlyVersion.get(peerId);
@@ -5088,6 +5247,7 @@ export class MeshPeer implements PeerCore {
       });
       return;
     }
+    this.keyRing.show(peerId, msg.key);
     this.openLink(peerId, link);
   }
 
@@ -5106,6 +5266,9 @@ export class MeshPeer implements PeerCore {
   private openLink(peerId: string, link: PeerLink): void {
     this.links.set(peerId, link);
     this.startClockSync(peerId);
+    this.keysSent.delete(peerId);
+    if (this.isOwnParticipant(peerId)) this.stateKey(peerId);
+    this.sendKeys();
     this.deliverGrants(peerId);
     this.rosterSent.delete(peerId);
     this.sendRosters();
@@ -5205,6 +5368,8 @@ export class MeshPeer implements PeerCore {
         return;
       case 'grants':
         return this.handleGrants(senderId, msg.grants);
+      case 'keys':
+        return this.handleKeys(msg.keys);
       case 'roster':
         return this.handleRoster(senderId, msg);
       case 'signal':
@@ -5691,6 +5856,7 @@ export class MeshPeer implements PeerCore {
         const col = this.collections.get(env.rtype);
         const ch = this.channels.get(env.ch);
         if (!col || !ch) return [];
+        const arrived = env;
         const back = kept(env);
         if (back) env = { ...env, at: this.placeAt(env.id, back.spot) };
         // Saved here since its writer moved or removed it.
@@ -5702,6 +5868,7 @@ export class MeshPeer implements PeerCore {
             ch,
             env,
             /** As it arrived. */
+            arrived,
             sent: env,
             data: env.data,
             corrected: false,
@@ -5871,6 +6038,12 @@ export class MeshPeer implements PeerCore {
       else if (decider !== it.decider) return refuse('cross-home');
     }
     const decides = decider === 'self';
+    if (decides) {
+      const why = this.unproven(
+        items.filter((it) => it.guarded).map((it) => it.arrived)
+      );
+      if (why !== undefined) return refuse(why);
+    }
 
     for (const it of items) {
       const { col } = it;
@@ -5902,7 +6075,8 @@ export class MeshPeer implements PeerCore {
                 col,
                 undefined,
                 env.data.writes,
-                senderId
+                senderId,
+                env.skew
               ) as FieldWrite[])
             : env.data.writes,
         };
@@ -5970,7 +6144,13 @@ export class MeshPeer implements PeerCore {
       if (col.cfg.clockFields && env.data !== undefined)
         env = {
           ...env,
-          data: this.localizeClocks(col, env.path, env.data, senderId),
+          data: this.localizeClocks(
+            col,
+            env.path,
+            env.data,
+            senderId,
+            env.skew
+          ),
         };
       const cur = staged.has(key) ? staged.get(key) : col.replica.raw(env.id);
       let data = env.data;
@@ -6264,6 +6444,7 @@ export class MeshPeer implements PeerCore {
     it: {
       col: AnyCollection;
       env: OpEnvelope;
+      arrived: OpEnvelope;
       data: unknown;
       guarded: boolean;
       decider: string;
@@ -6385,6 +6566,7 @@ export class MeshPeer implements PeerCore {
     it: {
       col: AnyCollection;
       env: OpEnvelope;
+      arrived: OpEnvelope;
       data: unknown;
       decider: string;
       provisional: boolean;
@@ -6413,6 +6595,17 @@ export class MeshPeer implements PeerCore {
       write: { op: env.op, path: env.path, data: env.data, place: env.at, meta },
     };
     this.towardDecider.set(env, hop);
+    // (After a sleep, the timer that renews it may not have run yet.)
+    if (this.isOwnParticipant(env.origin) && this.stateKey(env.origin))
+      this.sendKeys();
+    // Its home gets it as it was signed: what this peer makes of it (a
+    // correction, times on its own clock) is for its other subscribers.
+    this.asSent.set(env, {
+      ...it.arrived,
+      skew: col.cfg.clockFields
+        ? this.toLocalTime(senderId, it.arrived.skew ?? 0)
+        : undefined,
+    });
     if (
       env.op === 'restore' ||
       env.op === 'unsave' ||
@@ -6513,10 +6706,15 @@ export class MeshPeer implements PeerCore {
           this.isSourceFor(senderId, env.rtype, env.id, parent)))
     )
       return true;
-    // It counts by the rights of who wrote it: not one of our own
-    // participants, whose writes come from them. (Any other origin is taken
-    // at its word until writes are signed, 0.4 M4.)
-    if (senderId !== env.origin && this.isOwnParticipant(env.origin))
+    // It counts by the rights of who wrote it. A write we decide with an ack
+    // was signed by them (unproven). Any other is taken at its word until
+    // those are signed too (0.4 M8), except what claims to be from one of our
+    // own participants and came from elsewhere.
+    if (
+      senderId !== env.origin &&
+      this.isOwnParticipant(env.origin) &&
+      !(env.ack && this.deciderFor(col, env.id) === 'self')
+    )
       return false;
     // Grants: only its own participants issue for a home, and by what they hold
     // (applyTx, once what the write leaves is known).
@@ -8748,8 +8946,21 @@ export class MeshPeer implements PeerCore {
         const list = this.txOut.get(t);
         if (list) list.push(env);
         else this.txOut.set(t, [env]);
-      } else this.transmit(t, env, lossy);
+      } else {
+        if (this.isToSign(env, t)) this.signer.signWrites([env]);
+        this.transmit(t, env, lossy);
+      }
     }
+  }
+
+  /** Is `env` a write of ours that `peer` takes to its home? */
+  private isToSign(env: OpEnvelope, peer: string): boolean {
+    return (
+      env.origin === this.id &&
+      env.ack !== undefined &&
+      env.sig === undefined &&
+      this.towardDecider.get(env) === peer
+    );
   }
 
   // --- egress ---------------------------------------------------------------------------------
@@ -8791,9 +9002,11 @@ export class MeshPeer implements PeerCore {
         // A write goes to whoever let us make it (or on toward whoever
         // decides it, see towardDecider); everything else to those who may
         // read the document.
-        if (this.towardDecider.get(msg) === peerId) return msg;
-        // Only the decider is asked for a verdict.
-        if (msg.ack) msg = { ...msg, ack: undefined };
+        if (this.towardDecider.get(msg) === peerId)
+          return this.asSent.get(msg) ?? msg;
+        // Only the decider is asked for a verdict, and checks who asks.
+        if (msg.ack)
+          msg = { ...msg, ack: undefined, sig: undefined, skew: undefined };
         {
           const layer = msg.op === 'layer' ? msg.ch : undefined;
           return this.grantorOfWrite(peerId, msg.rtype, msg.id, layer) ||

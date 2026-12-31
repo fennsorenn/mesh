@@ -21,6 +21,12 @@ export { Collection } from './collection.js';
 export { HOME_MODEL, HOME_RTYPE } from './home.js';
 export type { HomeDoc } from './home.js';
 export { GRANT_MODEL, GRANT_RTYPE, type GrantDoc } from './grant.js';
+export {
+  ED25519,
+  type KeyPair,
+  type KeyStatement,
+  type SignatureScheme,
+} from './signing.js';
 export { SHARE_MODEL, SHARE_RTYPE } from './share.js';
 export type { ShareDoc } from './share.js';
 export {

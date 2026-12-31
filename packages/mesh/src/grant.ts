@@ -63,6 +63,8 @@ export function grantProblem(
     if (!list || !Array.isArray(v) || !v.every(isText))
       return `'${r}' is true or false${list ? ', or a list of channels' : ''}`;
   }
+  if (g.key !== undefined && !(isText(g.key) && /^[^:]+:.+/.test(g.key)))
+    return "'key' is a public key, '<algorithm>:<key>'";
   if (g.narrows !== undefined && !isText(g.narrows))
     return "'narrows' is the id of a grant";
   if (declared)
@@ -80,6 +82,7 @@ export function grantOf(d: GrantDoc): Grant {
     root: { rtype: d.root.rtype, id: d.root.id },
     types: d.types,
     rights: d.rights,
+    ...(d.key !== undefined ? { key: d.key } : {}),
     ...(d.narrows !== undefined ? { narrows: d.narrows } : {}),
     ...(d.offer !== undefined ? { offer: d.offer } : {}),
   };

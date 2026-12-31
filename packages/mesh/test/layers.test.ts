@@ -16,7 +16,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { Rights } from '../src/sync.js';
 import type { MeshTransport } from '../src/transport.js';
-import type { MeshMessage } from '../src/wire.js';
+import type { MeshMessage, OpEnvelope } from '../src/wire.js';
 import { declare, colOf, type Decls } from './declare.js';
 import { home, RUCD } from './grantShapes.js';
 
@@ -1275,15 +1275,19 @@ describe('layers: rights by channel (decision 15)', () => {
     const s = w.s.peer as unknown as {
       onMessage(from: string, m: unknown): void;
     };
+    const signed = (op: object) => {
+      if ('ack' in op) w.a.peer['signer'].signWrites([op as OpEnvelope]);
+      return op;
+    };
     const say = (m: object) =>
-      s.onMessage('S#a', {
+      s.onMessage('S#a', signed({
         t: 'op',
         rtype: 'node',
         id: 'n',
         v: { ...w.a.peer.clock.tick(), t: Date.now() + 5 },
         origin: 'S#a',
         ...m,
-      });
+      }));
     say({ op: 'patch', path: 'x', data: 2, ch: 'committed', ack: 'one' });
     say({ op: 'layer', data: [{ path: 'y', value: 3 }], ch: 'runtime' });
     say({ op: 'remove', ch: 'committed', ack: 'two' });

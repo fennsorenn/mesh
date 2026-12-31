@@ -224,6 +224,10 @@ export interface Grant {
   /** Document types covered, root included. Non-empty. */
   types: readonly string[];
   rights: Rights;
+  /** The grantee's public key (signing.ts): what it, and whatever a server
+   *  says of its tabs, is checked with. Without one it is the key the grantee
+   *  shows on its link. */
+  key?: string;
   /** Id of the grant (issued to `issuer`, by someone else) this one narrows. */
   narrows?: string;
   /** The app's description of what this grant offers, for listing it

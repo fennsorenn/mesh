@@ -18,14 +18,14 @@ import { describe, expect, it } from 'vitest';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import {
-  MESH_PROTOCOL,
   type MeshMessage,
   type OpEnvelope,
 } from '../src/wire.js';
 import type { Rights } from '../src/sync.js';
 import type { MeshTransport } from '../src/transport.js';
 import { home, homeParent, RUCD, placed, placedModels } from './grantShapes.js';
-import { colOf, hashOf } from './declare.js';
+import { colOf } from './declare.js';
+import { rawSigner } from './raw.js';
 
 const MODELS = placedModels({
   doc: {},
@@ -370,12 +370,13 @@ function rawPeer(
   targetId: string
 ): (m: MeshMessage) => void {
   const lb = t.link(self, targetId);
+  const raw = rawSigner(MODELS);
   target.addTransport(lb.b);
   let send: (m: MeshMessage) => void = () => {};
   lb.a.start({
     peerConnected: (_id, link) => {
-      link.send({ t: 'version', protocol: MESH_PROTOCOL, models: hashOf(MODELS) });
-      send = (m) => link.send(m);
+      link.send(raw.version);
+      send = (m) => link.send(raw.signed(m));
     },
     peerDisconnected: () => {},
     message: () => {},
