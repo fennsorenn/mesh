@@ -478,6 +478,138 @@ describe('changes while a unit is held', () => {
     expect(col(w.t, 'node').get('n1')?.x).toBe(7);
   });
 
+  it('what comes for a unit just let go doesn’t stay', async () => {
+    const w = await world();
+    col(w.t, 'node').get('n1');
+    await w.flush();
+    [...w.t['interests'].values()][0].handle.unsubscribe();
+    col(w.s, 'node').create({ id: 'n8' }, at('scene', 's1'));
+    w.s.batch(() => ['n1', 'n2'].map((id) => col(w.s, 'node').set(id, 'x', 1)));
+    await w.flush();
+    expect(held(w.t)).toBe('');
+  });
+
+  it('a scene still knows whose it is once what it sits below is let go', async () => {
+    const w = await world();
+    const stop = col(w.t, 'node').observe('n1', () => {});
+    col(w.t, 'folder').get('f1');
+    col(w.t, 'project').get('p2');
+    await w.flush();
+    col(w.t, 'scene').move('s1', { parent: { rtype: 'project', id: 'p2' } });
+    for (let i = 0; i < 8; i++) {
+      w.time.now += IDLE / 4;
+      w.t['units']['sweep']();
+    }
+    expect(held(w.t)).toBe('n1 n2 s1 t1');
+    await w.flush();
+    expect(held(w.t)).toBe('n1 n2 s1 t1');
+    expect(col(w.t, 'scene').get('s1')).toBeTruthy();
+    expect(w.s.tree.parentOf('s1')?.id).toBe('p2');
+    // Back under a folder this tab no longer has.
+    expect(w.t.undo()).toBe(true);
+    await w.flush();
+    expect(w.s.tree.parentOf('s1')?.id).toBe('f1');
+    expect(held(w.t)).toBe('n1 n2 s1 t1');
+    stop();
+    await w.idle(w.t, IDLE * 2);
+    expect(w.t['leftAbove'].size).toBe(0);
+  });
+
+  it('what moves in from a unit just let go isn’t lost', async () => {
+    const w = await world();
+    col(w.t, 'node').get('n1');
+    col(w.t, 'node').get('n3');
+    await w.flush();
+    const s2 = [...w.t['interests'].values()].find((i) => i.sub.root?.id === 's2')!;
+    s2.handle.unsubscribe();
+    // S hasn't heard of that yet.
+    col(w.s, 'node').move('n3', { parent: { rtype: 'scene', id: 's1' } });
+    await w.flush();
+    expect(held(w.t)).toBe('n1 n2 n3 s1 t1');
+  });
+
+  it('what moves out to a unit just let go doesn’t stay', async () => {
+    const w = await world();
+    col(w.t, 'node').get('n1');
+    col(w.t, 'node').get('n3');
+    await w.flush();
+    const s2 = [...w.t['interests'].values()].find((i) => i.sub.root?.id === 's2')!;
+    s2.handle.unsubscribe();
+    // S hasn't heard of that yet.
+    col(w.s, 'node').move('n1', { parent: { rtype: 'scene', id: 's2' } });
+    await w.flush();
+    expect(held(w.t)).toBe('s1');
+  });
+
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    'what was moved out from under a removal is there to be read (undone: %s, removed first: %s)',
+    async (undone, first) => {
+      const w = await world();
+      col(w.s, 'node').create({ id: 'n5' }, at('node', 'n2'));
+      col(w.t, 'node').get('n1');
+      col(w.t, 'node').get('n3');
+      await w.flush();
+      const s2 = [...w.t['interests'].values()].find((i) => i.sub.root?.id === 's2')!;
+      s2.handle.unsubscribe();
+      // Neither has heard of the other's.
+      if (first) col(w.t, 'node').remove('n1');
+      w.time.now += 10;
+      col(w.s, 'node').move('n5', { parent: { rtype: 'scene', id: 's2' } });
+      w.time.now += 10;
+      if (!first) col(w.t, 'node').remove('n1');
+      await w.flush();
+      if (undone) {
+        expect(w.t.undo()).toBe(true);
+        await w.flush();
+      }
+      expect(held(w.t)).toBe(undone ? 'n1 n2 s1 t1' : 's1');
+      col(w.t, 'node').get('n3');
+      await w.flush();
+      expect(held(w.t)).toBe(undone ? 'n1 n2 n3 n5 s1 s2 t1' : 'n3 n5 s1 s2');
+    }
+  );
+
+  it('one that went during a gap goes, and is back when it is', async () => {
+    const w = await world();
+    col(w.t, 'node').get('n1');
+    col(w.t, 'node').get('n3');
+    await w.flush();
+    w.l.disconnect();
+    await w.flush();
+    col(w.s, 'scene').remove('s1');
+    w.l.connect();
+    await w.flush();
+    expect(held(w.t)).toBe('n3 s2');
+    expect(w.s.undo()).toBe(true);
+    await w.flush();
+    expect(held(w.t)).toBe('n1 n2 n3 s1 s2 t1');
+  });
+
+  it('what a tab makes or moves where it holds nothing is held too', async () => {
+    const w = await world();
+    col(w.t, 'tag').get('t0');
+    col(w.t, 'node').get('n1');
+    await w.flush();
+    col(w.t, 'scene').create({ id: 's9' }, at('project', 'p1'));
+    col(w.t, 'node').move('n2', { parent: { rtype: 'node', id: 'n3' } });
+    col(w.t, 'note').create({ id: 'k2' }, { parent: home('S') });
+    await w.flush();
+    col(w.s, 'node').create({ id: 'n9' }, at('scene', 's9'));
+    col(w.s, 'node').set('n2', 'x', 4);
+    await w.flush();
+    expect(held(w.t)).toBe('f1 k2 n1 n2 n3 n9 p1 s1 s2 s9 t0 t1');
+    expect(col(w.t, 'node').get('n2')?.x).toBe(4);
+    // n2 was read just now; the rest goes.
+    await w.idle(w.t, IDLE);
+    await w.idle(w.t, IDLE * 0.25);
+    expect(held(w.t)).toBe('k2');
+  });
+
   it('writes in it are the home’s to decide, like any', async () => {
     const w = await world();
     col(w.t, 'node').get('n1');

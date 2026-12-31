@@ -643,6 +643,7 @@ export class MeshPeer implements PeerCore {
     outerParent: (id) =>
       this.shareByRoot?.get(id) ??
       this.unitsAbove?.get(id)?.id ??
+      this.leftAbove?.get(id)?.id ??
       (isClientParticipant(id) ? participantServer(id) : undefined),
   });
   private readonly grantStore: GrantStore;
@@ -1264,10 +1265,18 @@ export class MeshPeer implements PeerCore {
   private coveredNow(): (rtype: string, id: string) => boolean {
     const grants = this.receivedGrants().filter((g) => g.rights.read);
     const interests = [...this.interests.values(), ...this.tabHomes.values()];
-    return (rtype, id) =>
-      interests.some((i) =>
-        this.selects(i.sub, rtype, id, true)
-      ) && grants.some((g) => this.covers(g, rtype, id));
+    return (rtype, id) => {
+      const by = interests.filter((i) => this.selects(i.sub, rtype, id, true));
+      if (!by.length) return false;
+      if (grants.some((g) => this.covers(g, rtype, id))) return true;
+      // A unit below something we don't hold: moved there a moment ago, and
+      // its source hasn't said where that is (SubOkMsg.above).
+      return (
+        by.some((i) => i.sub.bounded) &&
+        this.homeKey(rtype, id) === undefined &&
+        grants.some((g) => g.types.includes(rtype))
+      );
+    };
   }
 
   /** Every document and tombstone this peer holds that `sub` selects. */
@@ -4633,7 +4642,33 @@ export class MeshPeer implements PeerCore {
     const share = this.shareByRoot.get(id);
     return share !== undefined
       ? { rtype: SHARE_RTYPE, id: share }
-      : this.unitsAbove.get(id);
+      : (this.unitsAbove.get(id) ?? this.leftAbove.get(id));
+  }
+
+  /** Where documents sat that were forgotten from above some that stay (a unit
+   *  goes, one below it doesn't): kept while something is below them. */
+  private readonly leftAbove = new Map<string, NodeRef>();
+
+  /** `ids` are about to be forgotten: see `leftAbove`. */
+  private keepAbove(ids: readonly string[]): void {
+    for (const id of ids) {
+      const rtype = this.index.rtypeOf(id);
+      const up = this.index.parentRefOf(id);
+      if (rtype && up && this.lazyState.onDemand(rtype))
+        this.leftAbove.set(id, up);
+    }
+    const going = new Set(ids);
+    const needed = new Set<string>();
+    for (const id of this.leftAbove.keys())
+      if (this.index.childrenOf(id).some((c) => !going.has(c)))
+        for (
+          let cur: string | undefined = id;
+          cur !== undefined && !needed.has(cur);
+          cur = this.leftAbove.get(cur)?.id
+        )
+          needed.add(cur);
+    for (const id of [...this.leftAbove.keys()])
+      if (!needed.has(id)) this.leftAbove.delete(id);
   }
 
   /** `SubOkMsg.above` for the unit under `root`. */
@@ -4743,6 +4778,38 @@ export class MeshPeer implements PeerCore {
     return this.units.want({ rtype, id }, more);
   }
 
+  /** `from` sent a document we don't hold, of a unit we have let go (it hadn't
+   *  heard of that): nothing would keep it up to date. */
+  private isStray(from: string, env: OpEnvelope): boolean {
+    const { rtype, id } = env;
+    return (
+      this.lazyState.onDemand(rtype) &&
+      !this.lazyState.loads(rtype) &&
+      !this.isOwnParticipant(from) &&
+      env.origin !== this.id &&
+      this.homeKey(rtype, id) !== this.id &&
+      !this.isSubscribed(rtype, id)
+    );
+  }
+
+  private isSubscribed(rtype: string, id: string): boolean {
+    for (const { sub } of this.interests.values())
+      if (this.selects(sub, rtype, id, true)) return true;
+    return false;
+  }
+
+  /** What a peer makes or puts where it subscribes nothing is no longer kept
+   *  up to date, so that counts as reading it. */
+  private keepWritten(rtype: string, w: LocalWrite): void {
+    const { id } = w;
+    if (this.closed || w.hydrateV || !this.lazyState.onDemand(rtype)) return;
+    if (this.lazyState.loads(rtype)) return;
+    if (!this.index.has(id) && w.op !== 'restore') return;
+    if (this.homeKey(rtype, id) === this.id) return;
+    if (this.isLocal(this.collections.get(rtype)!, id)) return;
+    if (!this.isSubscribed(rtype, id)) this.units.want({ rtype, id }, []);
+  }
+
   /** Has a source that may have the unit said whether it does? A participant
    *  speaks for its own home only: that it hasn't got it says nothing. */
   private isAnswered(interest: Interest): boolean {
@@ -4755,6 +4822,48 @@ export class MeshPeer implements PeerCore {
       servers.length > 0 &&
       servers.every((l) => l.status === 'waiting' && !l.loading)
     );
+  }
+
+  /** `from` moved a document we don't hold into a unit we do: it took us for
+   *  still holding the unit it comes from, which we had just let go. Ask for
+   *  this one again. */
+  private movedInUnheld(from: string, env: OpEnvelope): void {
+    const up = env.at?.parent;
+    const type = up && this.index.rtypeOf(up.id);
+    if (!type || this.collections.get(env.rtype)?.cfg.lazy) return;
+    if (this.index.has(env.id) || this.tombChains.has(env.id)) return;
+    for (const interest of [...this.interests.values()]) {
+      const leg = interest.legs.get(from);
+      if (!interest.request.unit || leg?.status !== 'active') continue;
+      if (!this.selects(interest.sub, type, up.id)) continue;
+      this.dropLeg(leg, true);
+      this.reconcileInterest(interest);
+    }
+  }
+
+  /** Interest `i` in a unit is in none we know of: let go of what it held. */
+  private unplaceUnit(i: Interest): void {
+    const left = i.sub;
+    i.sub = NO_UNIT_YET;
+    for (const l of i.legs.values()) l.sub = i.sub;
+    // (Before it is forgotten where that sits.)
+    this.forgetUncovered(left);
+    i.above = undefined;
+    this.mapAbove();
+  }
+
+  /** The source of `leg` has nothing for us of the unit it asks for. If that is
+   *  its home, there is nothing: it went while we weren't linked, say. */
+  private unitGone(leg: OutSub): void {
+    const { interest } = leg;
+    const { root } = interest.sub;
+    if (
+      interest.request.unit &&
+      root &&
+      this.homeKey(root.rtype, root.id) === leg.peer
+    )
+      this.unplaceUnit(interest);
+    this.unitAnswered(interest);
   }
 
   private unitAnswered(interest: Interest, failed?: Error): void {
@@ -4827,12 +4936,8 @@ export class MeshPeer implements PeerCore {
             : this.tombChains.has(ref)
         )
           continue;
-        const left = i.sub;
-        i.sub = NO_UNIT_YET;
-        i.above = undefined;
-        this.mapAbove();
         for (const leg of [...i.legs.values()]) this.dropLeg(leg, true);
-        this.forgetUncovered(left);
+        this.unplaceUnit(i);
         this.reconcileInterest(i);
       }
     });
@@ -5268,6 +5373,8 @@ export class MeshPeer implements PeerCore {
     // refused, everyone else has to hear that they are over.
     const ends = this.ownPreviews(col, w);
     const h = this.write(col, w);
+    if (w.op === 'upsert' || w.op === 'move' || w.op === 'restore')
+      this.afterTx(() => this.keepWritten(col.rtype, w));
     if (!ends.length) return h;
     return {
       ack: h.ack.then((o) => {
@@ -5890,7 +5997,7 @@ export class MeshPeer implements PeerCore {
         }
         if (leg?.peer === senderId) {
           leg.loading = msg.loading;
-          if (!msg.loading) this.unitAnswered(leg.interest);
+          if (!msg.loading) this.unitGone(leg);
         }
         return;
       }
@@ -7031,6 +7138,11 @@ export class MeshPeer implements PeerCore {
       this.owedDrops.delete(`${env.rtype}\0${env.id}`);
     const anew = !it.guarded && col.replica.isTombstoned(env.id);
     const fresh = env.op === 'upsert' && !col.replica.has(env.id);
+    if (fresh && this.isStray(senderId, env)) {
+      if (it.provisional) this.indexRemove(env.id);
+      return;
+    }
+    const wasUnder = this.index.parentRefOf(env.id);
     const change = col.applyOp(
       env.op,
       env.id,
@@ -7044,6 +7156,7 @@ export class MeshPeer implements PeerCore {
     if (!change) {
       if (it.provisional) this.indexRemove(env.id);
       if (env.op === 'remove') this.layersBefore(senderId, col, env, preRecipients);
+      if (env.op === 'move') this.movedInUnheld(senderId, env);
       // Its writer moved it on meanwhile, and still has to hear (noteSettled).
       if (isSettled(env.at) && col.replica.has(env.id))
         this.relay(col, env, senderId, preRecipients, it.decider);
@@ -7088,6 +7201,8 @@ export class MeshPeer implements PeerCore {
     if (anew && change.op === 'upsert' && it.decider === 'self')
       this.placeAnew(col, env.id);
     if (it.decider === 'self') this.tellPlace(senderId, col, env);
+    if (env.op === 'move' && this.isStray(senderId, env))
+      this.forgetLeft(env.id, wasUnder);
     this.answerUnacked(senderId, it);
   }
 
@@ -7541,8 +7656,11 @@ export class MeshPeer implements PeerCore {
     const touched = entry.touched;
     entry.touched = new Set();
     const pending = this.pendingKeys();
+    const movedIn = scopes.length ? this.movedInto(entry.sub, scopes) : [];
     const inside = (col: AnyCollection, id: string): boolean =>
-      scopes.length > 0 && this.inScopes(col.rtype, id, scopes);
+      scopes.length > 0 &&
+      this.inScopes(col.rtype, id, scopes) &&
+      !movedIn.some((m) => id === m || this.tree.isDescendant(id, m));
     const kept = (col: AnyCollection, id: string): boolean =>
       this.isKept(col, id, pending) ||
       touched.has(`${col.rtype}\0${id}`) ||
@@ -7552,13 +7670,24 @@ export class MeshPeer implements PeerCore {
     //    those documents, so their delete records go (a cache keeps none
     //    lasting). What the snapshot carries applies below as if new.
     if (scopes.length) {
-      const resets: { rtype: string; id: string }[] = [];
+      const resets = new Map<string, { rtype: string; id: string }>();
       this.eachHeld(entry.sub, (col, id, tombstoned) => {
         if (tombstoned && inside(col, id) && !kept(col, id))
-          resets.push({ rtype: col.rtype, id });
+          resets.set(id, { rtype: col.rtype, id });
       });
-      if (resets.length)
-        this.forgetDocs(resets, { except: senderId, origin: senderId });
+      // And of those it carries that were somewhere else when they went here.
+      const whole = scopes.some((s) => s.root && s.root.id === entry.sub.root?.id);
+      for (const { rtype, id } of msg.docs) {
+        const col = this.collections.get(rtype);
+        if (
+          col?.replica.isTombstoned(id) &&
+          (whole || inside(col, id)) &&
+          !kept(col, id)
+        )
+          resets.set(id, { rtype, id });
+      }
+      if (resets.size)
+        this.forgetDocs([...resets.values()], { except: senderId, origin: senderId });
     }
 
     // 2. The documents. Snapshot state is new state for OUR subscribers too —
@@ -7910,6 +8039,23 @@ export class MeshPeer implements PeerCore {
     return false;
   }
 
+  /** What is where a snapshot of `sub` is complete only by a move its home
+   *  hasn't answered: that the snapshot lacks it says nothing about it. */
+  private movedInto(
+    sub: SubScope,
+    scopes: readonly SnapshotScope[]
+  ): string[] {
+    return this.waitingMoves().flatMap((w) => {
+      const from = w.pre.place?.parent;
+      if (!from) return [];
+      const { rtype, id } = from;
+      const wasIn =
+        this.inScopes(rtype, id, scopes) &&
+        this.selects({ ...sub, types: [rtype] }, rtype, id, true);
+      return wasIn ? [] : [w.id];
+    });
+  }
+
   /** Writes of ours awaiting their decider's ack (`rtype\0id`): our own, and
    *  those we forwarded for a writer. */
   private pendingKeys(): Set<string> {
@@ -8026,6 +8172,7 @@ export class MeshPeer implements PeerCore {
     picked.sort((a, b) => b.depth - a.depth);
     // Told before they go: who was served each is read off the index.
     this.announceDrops(picked, opts.except);
+    this.keepAbove(picked.map((d) => d.id));
     for (const { col, id } of picked) {
       col.forgetLocal(id, {
         origin: opts.origin ?? this.id,
@@ -8301,6 +8448,7 @@ export class MeshPeer implements PeerCore {
     }
     if (write.op !== 'upsert' && write.op !== 'move') return;
     if (!col.replica.has(id) || this.homeKey(col.rtype, id) !== undefined) return;
+    if (this.coveredNow()(col.rtype, id)) return;
     this.forgetDocs([{ rtype: col.rtype, id }]);
   }
 
