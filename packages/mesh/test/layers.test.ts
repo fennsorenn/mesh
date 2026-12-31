@@ -6,7 +6,7 @@
  * Topology: server S with tabs S#a and S#b, and server H, whose tree S and its
  * tabs may write.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineChannel, type ChannelRef } from '../src/channels.js';
 import type { Collection } from '../src/collection.js';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
@@ -350,13 +350,6 @@ describe('layers: a base channel per document', () => {
     await w.flush();
     expect(read(w.all, 'v')).toEqual([2, 2, 2, 2]);
     expect(w.h.nodes.saved('v', 'x')).toBe(1);
-    // Undoing the save takes the document away, as undoing a create does.
-    w.a.peer.undo();
-    await w.flush();
-    expect(held(w.all, 'v')).toEqual([false, false, false, false]);
-    w.a.peer.redo();
-    await w.flush();
-    expect(w.h.nodes.saved('v')).toMatchObject({ x: 1 });
   });
 
   it('what the old base got after the save lies on top of it', async () => {
@@ -408,6 +401,237 @@ describe('layers: a base channel per document', () => {
     await w.flush();
     expect(held([w.s, w.a, w.b], 'left')).toEqual([false, false, false]);
     expect(w.s.nodes.saved('kept')).toEqual({ id: 'kept', x: 2 });
+  });
+});
+
+describe('layers: undoing a save (decision 50)', () => {
+  /** Tab a creates 'v' in H's tree, on `channel`; `who` saves it. */
+  async function savedBy(who: 'a' | 'b', channel = 'runtime') {
+    const w = await world();
+    const stored: string[] = [];
+    w.h.nodes.onCommitted((c) =>
+      stored.push(c.dropped ? 'dropped' : c.op)
+    );
+    w.a.nodes.create(
+      { id: 'v', x: 1, y: 1 },
+      { channel, parent: home('H') }
+    );
+    await w.flush();
+    w[who].nodes.set('v', 'x', 2, { channel: 'committed' });
+    await w.flush();
+    expect(w.all.map((p) => p.nodes.baseOf('v'))).toEqual(
+      Array(4).fill('committed')
+    );
+    return { ...w, stored };
+  }
+  const bases = (w: { all: Side[] }) => w.all.map((p) => p.nodes.baseOf('v'));
+
+  it.each(['a', 'b'] as const)(
+    'it is unsaved again, as it was (saved by %s)',
+    async (who) => {
+      const w = await savedBy(who);
+      w[who].peer.undo();
+      await w.flush();
+      expect(bases(w)).toEqual(Array(4).fill('runtime'));
+      for (const p of w.all) expect(p.nodes.get('v')).toEqual({ id: 'v', x: 1, y: 1 });
+      expect(w.stored).toEqual(['upsert', 'dropped']);
+      // It is its creator's again: everyone takes its writes, and it goes with
+      // its link.
+      w.a.nodes.set('v', 'y', 5);
+      await w.flush();
+      expect(read(w.all, 'v', 'y')).toEqual([5, 5, 5, 5]);
+      w[who].peer.redo();
+      await w.flush();
+      expect(bases(w)).toEqual(Array(4).fill('committed'));
+      for (const p of w.all) expect(p.nodes.get('v')).toEqual({ id: 'v', x: 2, y: 5 });
+      w[who].peer.undo();
+      await w.flush();
+      expect(bases(w)).toEqual(Array(4).fill('runtime'));
+      w.links['S-S#a'].disconnect();
+      await w.flush();
+      expect(held(w.all, 'v')).toEqual([false, false, true, false]);
+      w.links['S-S#a'].connect();
+      await w.flush();
+      expect(held(w.all, 'v')).toEqual([true, true, true, true]);
+    }
+  );
+
+  it('what was put on it since stays, and so do unsaved documents below', async () => {
+    const w = await savedBy('b');
+    w.b.nodes.set('v', 'z', 7, { channel: 'preview' });
+    w.a.nodes.create({ id: 'c' }, { channel: 'runtime', ...under('v') });
+    await w.flush();
+    w.b.peer.undo();
+    await w.flush();
+    expect(read(w.all, 'v', 'z')).toEqual([7, 7, 7, 7]);
+    expect(w.h.nodes.replica.raw('v')).toEqual({ id: 'v', x: 1, y: 1 });
+    expect(held(w.all, 'c')).toEqual([true, true, true, true]);
+  });
+
+  it('with its creator gone, it is removed', async () => {
+    const w = await savedBy('b');
+    w.links['S-S#a'].disconnect();
+    await w.flush();
+    expect(held([w.h, w.s, w.b], 'v')).toEqual([true, true, true]);
+    w.b.peer.undo();
+    await w.flush();
+    expect(held([w.h, w.s, w.b], 'v')).toEqual([false, false, false]);
+    w.links['S-S#a'].connect();
+    await w.flush();
+    expect(held(w.all, 'v')).toEqual([false, false, false, false]);
+    w.b.peer.redo();
+    await w.flush();
+    expect(bases(w)).toEqual(Array(4).fill('committed'));
+  });
+
+  it('its creator undoing it is there, whatever happened to its link', async () => {
+    const w = await savedBy('a');
+    w.links['S-S#a'].disconnect();
+    await w.flush();
+    w.links['S-S#a'].connect();
+    await w.flush();
+    w.a.peer.undo();
+    await w.flush();
+    expect(bases(w)).toEqual(Array(4).fill('runtime'));
+  });
+
+  it('on a channel that outlives its creator, it stays', async () => {
+    const stays = defineChannel('stays', { type: 'runtime', endsWithWriter: false });
+    const w = await world({
+      types: { node: { parents, channels: ['committed', stays] } },
+    });
+    w.a.nodes.create({ id: 'v', x: 1 }, { channel: stays, parent: home('H') });
+    await w.flush();
+    w.b.nodes.save('v');
+    await w.flush();
+    w.links['S-S#a'].disconnect();
+    await w.flush();
+    w.b.peer.undo();
+    await w.flush();
+    expect(w.h.nodes.baseOf('v')).toBe('stays');
+    expect(held([w.h, w.s, w.b], 'v')).toEqual([true, true, true]);
+  });
+
+  it('one that only this peer had is only this peer’s again', async () => {
+    const w = await world();
+    w.a.nodes.create({ id: 'v', x: 1 }, { channel: 'local', parent: home('S') });
+    w.a.nodes.save('v');
+    await w.flush();
+    expect(held([w.s, w.a, w.b], 'v')).toEqual([true, true, true]);
+    w.a.peer.undo();
+    await w.flush();
+    expect(held([w.s, w.a, w.b], 'v')).toEqual([false, true, false]);
+    expect(w.a.nodes.baseOf('v')).toBe('local');
+  });
+
+  it('a home that can’t store that refuses, and it stays saved', async () => {
+    const w = await savedBy('b');
+    w.h.nodes.onCommitted((c) => {
+      if (c.dropped) throw new Error('disk full');
+    });
+    const said = vi.spyOn(console, 'error').mockImplementation(() => {});
+    w.b.peer.undo();
+    await w.flush();
+    expect(said).toHaveBeenCalledWith('[mesh] undo refused: disk full');
+    said.mockRestore();
+    expect(bases(w)).toEqual(Array(4).fill('committed'));
+    expect(read(w.all, 'v')).toEqual([2, 2, 2, 2]);
+    expect(w.b.peer.canRedo()).toBe(false);
+  });
+
+  it('not while saved documents lie below: they can’t go with a creator', async () => {
+    const w = await savedBy('b');
+    w.b.nodes.create({ id: 'c' }, { ...under('v'), undo: false });
+    await w.flush();
+    const said = vi.spyOn(console, 'error').mockImplementation(() => {});
+    w.b.peer.undo();
+    await w.flush();
+    expect(said.mock.calls.flat().join()).toMatch(/parent-ends/);
+    said.mockRestore();
+    expect(bases(w)).toEqual(Array(4).fill('committed'));
+  });
+
+  it('needs the right to delete, as undoing a create does', async () => {
+    const w = await world({ tabs: { read: true, update: true, create: true } });
+    w.a.nodes.create({ id: 'v', x: 1 }, { channel: 'runtime', parent: home('S') });
+    w.a.nodes.save('v');
+    await w.flush();
+    const said = vi.spyOn(console, 'error').mockImplementation(() => {});
+    w.a.peer.undo();
+    await w.flush();
+    expect(said).toHaveBeenCalledWith('[mesh] undo refused: denied');
+    said.mockRestore();
+    expect(w.s.nodes.baseOf('v')).toBe('committed');
+  });
+});
+
+describe('layers: values are checked (decision 51)', () => {
+  const free = defineChannel('free', { type: 'preview', validated: false });
+  const types: Decls = {
+    node: {
+      parents,
+      channels: ['committed', 'runtime', 'preview', free],
+      validate: (d) => {
+        const doc = d as Doc;
+        if (Number(doc.x) < 0) throw new Error('negative');
+        return Number(doc.x) > 10 ? { ...doc, x: 10, capped: true } : doc;
+      },
+    },
+  };
+
+  it.each(['runtime', 'preview'])('of a layer on %s', async (channel) => {
+    const { nodes } = solo(types);
+    nodes.create({ id: 'n', x: 1 });
+    const out = nodes.set('n', 'x', -1, { channel });
+    expect(await out.ack).toMatchObject({ status: 'rejected', reason: 'negative' });
+    expect(nodes.get('n')).toEqual({ id: 'n', x: 1 });
+    nodes.set('n', 'x', 99, { channel });
+    expect(nodes.get('n')).toEqual({ id: 'n', x: 10, capped: true });
+    expect(nodes.saved('n')).toEqual({ id: 'n', x: 1 });
+  });
+
+  it('of a document that is a preview', async () => {
+    const { nodes } = solo(types);
+    const bad = nodes.create({ id: 'v', x: -1 }, { channel: 'preview' });
+    expect(await bad.ack).toMatchObject({ status: 'rejected' });
+    expect(nodes.get('v')).toBeUndefined();
+    nodes.create({ id: 'v', x: 99 }, { channel: 'preview' });
+    expect(nodes.get('v')).toMatchObject({ x: 10 });
+  });
+
+  it('a channel can opt out', () => {
+    const { nodes } = solo(types);
+    nodes.create({ id: 'n', x: 1 });
+    nodes.set('n', 'x', -1, { channel: free });
+    nodes.create({ id: 'v', x: -1 }, { channel: free });
+    expect([nodes.get('n')!.x, nodes.get('v')!.x]).toEqual([-1, -1]);
+    expect(() =>
+      defineChannel('c', { type: 'committed', validated: false })
+    ).toThrow(/checked/);
+  });
+
+  it('by whoever receives them, not only their writer', async () => {
+    const w = await world({ types });
+    // A tab whose own check says nothing.
+    delete (w.a.nodes as unknown as { cfg: { validate?: unknown } }).cfg.validate;
+    w.s.nodes.create({ id: 'n', x: 1 });
+    w.a.nodes.create({ id: 'v', x: 1 }, { channel: 'preview' });
+    await w.flush();
+    for (const id of ['n', 'v']) {
+      w.a.nodes.set(id, 'x', -1, { channel: 'preview' });
+      await w.flush();
+      expect(read([w.s, w.b], id)).toEqual([1, 1]);
+      w.a.nodes.set(id, 'x', 99, { channel: 'preview' });
+      await w.flush();
+      expect(read([w.s, w.b], id)).toEqual([10, 10]);
+      expect(read([w.s, w.b], id, 'capped')).toEqual([true, true]);
+    }
+    // One that doesn't get lost is answered: its writer drops it, too.
+    w.a.nodes.set('n', 'y', 1, { channel: 'runtime' });
+    w.a.nodes.set('n', 'x', -5, { channel: 'runtime' });
+    w.a.nodes.cancelPreview('n');
+    await w.flush();
+    expect(read([w.s, w.a, w.b], 'n')).toEqual([1, 1, 1]);
   });
 });
 
