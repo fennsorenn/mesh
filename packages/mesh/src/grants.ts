@@ -19,11 +19,14 @@ import {
   grantNarrows,
   participantServer,
   randomUUID,
+  rightCovers,
   type Grant,
   type GrantInput,
   type IsDescendant,
+  type Right,
   type Subscription,
 } from './sync.js';
+import { deepEqual } from './paths.js';
 
 /** Does a read grant overlap a subscription (types intersect, roots nested
  *  either way)? A subscription is admitted on overlap; what it then receives
@@ -40,6 +43,40 @@ export function grantOverlapsSubscription(
     sub.root.id === g.root.id ||
     isDescendant(sub.root.rtype, sub.root.id, g.root.id) ||
     isDescendant(g.root.rtype, g.root.id, sub.root.id)
+  );
+}
+
+/** Does what `held` lets its holder do include all of `g`? Per type and right
+ *  (and channel), some grant in `held` has to cover `g`'s root: the rule for
+ *  issuing one (grant only what you hold). The root rule is monotone, so what
+ *  holds at the root holds below it. */
+export function grantWithin(
+  g: Grant,
+  held: readonly Grant[],
+  isDescendant: (held: Grant) => IsDescendant
+): boolean {
+  const over = held.filter(
+    (h) =>
+      h.root.id === g.root.id ||
+      isDescendant(h)(g.root.rtype, g.root.id, h.root.id)
+  );
+  const has = (t: string, r: Right, channel?: string) =>
+    over.some((h) => {
+      const theirs = h.rights[r];
+      return (
+        h.types.includes(t) &&
+        (theirs === true ||
+          (channel !== undefined && rightCovers(theirs, channel)))
+      );
+    });
+  return g.types.every((t) =>
+    (Object.keys(g.rights) as Right[]).every((r) => {
+      const mine = g.rights[r];
+      if (!mine) return true;
+      return Array.isArray(mine)
+        ? mine.every((c) => has(t, r, c))
+        : has(t, r);
+    })
   );
 }
 
@@ -79,10 +116,14 @@ export function applyChains(
 }
 
 /** The peer's grant store: the grants it issued, with a per-participant
- *  cache. Ids are unique per issuer; adding a grant with an id already held
- *  replaces it. */
+ *  cache. Those an app issues are the peer's grant documents (`put`,
+ *  grant.ts); the ones the mesh derives from others are kept here only
+ *  (`add`, `remove`). Ids are unique per issuer; adding a grant with an id
+ *  already held replaces it. */
 export class GrantStore {
   private readonly entries = new Map<string, Grant>();
+  /** Ids of the entries that are documents. */
+  private readonly docs = new Set<string>();
   private readonly cache = new Map<string, Grant[]>();
   private readonly observers: ((grants: Grant[]) => void)[] = [];
 
@@ -97,15 +138,35 @@ export class GrantStore {
     const id = g.id ?? this.newId();
     const { id: _id, ...rest } = g;
     this.entries.set(id, { ...rest, id, issuer: this.issuer });
+    this.docs.delete(id);
     this.changed();
     return id;
   }
 
   /** Returns whether the grant existed. */
   remove(id: string): boolean {
+    this.docs.delete(id);
     if (!this.entries.delete(id)) return false;
     this.changed();
     return true;
+  }
+
+  /** Grant document `id` states `g` now (undefined: it is gone, or no grant
+   *  of this peer). */
+  put(id: string, g: Grant | undefined): void {
+    if (!g) {
+      if (this.docs.has(id)) this.remove(id);
+      return;
+    }
+    if (this.docs.has(id) && deepEqual(this.entries.get(id), g)) return;
+    this.entries.set(id, g);
+    this.docs.add(id);
+    this.changed();
+  }
+
+  /** Is `id` a grant the mesh derived, not a document? */
+  isDerived(id: string): boolean {
+    return this.entries.has(id) && !this.docs.has(id);
   }
 
   list(): Grant[] {

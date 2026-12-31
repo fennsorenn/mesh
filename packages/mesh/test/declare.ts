@@ -69,6 +69,16 @@ export const pretending = (
 ): MeshTransport => {
   const as = (m: MeshMessage, models: readonly ModelClass[]): MeshMessage =>
     m.t === 'version' ? { ...m, models: hashOf(models) } : m;
+  /** What it is granted, on the types only it knows too. */
+  const names = (l: readonly ModelClass[]) => [...compileModels(l).keys()];
+  const extra = names(mine).filter((t) => !names(theirs).includes(t));
+  const widened = (m: MeshMessage): MeshMessage =>
+    m.t === 'grants'
+      ? {
+          ...m,
+          grants: m.grants.map((g) => ({ ...g, types: [...g.types, ...extra] })),
+        }
+      : m;
   return {
     start: (h) =>
       t.start({
@@ -78,7 +88,7 @@ export const pretending = (
             ...link,
             send: (m) => link.send(as(m, theirs)),
           }),
-        message: (peer, m) => h.message(peer, as(m, mine)),
+        message: (peer, m) => h.message(peer, widened(as(m, mine))),
       }),
     stop: () => t.stop(),
   };

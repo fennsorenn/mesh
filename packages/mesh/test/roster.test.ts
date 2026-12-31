@@ -16,6 +16,9 @@ import type {
   PeerLink,
 } from '../src/transport.js';
 import type { MeshMessage } from '../src/wire.js';
+import { declare } from './declare.js';
+
+const models = declare({ doc: {} });
 
 /** A transport that only captures the directory it is handed. */
 function probe(): MeshTransport & { dir: () => PeerDirectory } {
@@ -67,10 +70,12 @@ function world(opts: { share?: boolean } = {}) {
   const s2b = link('S2', 'S2#b');
   const s1 = createMeshPeer({
     identity: { peerId: 'S1' },
+    models,
     transports: [s1s2.a, s1a.a],
   });
   const s2 = createMeshPeer({
     identity: { peerId: 'S2' },
+    models,
     transports: [s1s2.b, s2b.a],
   });
   const pa = probe();
@@ -78,10 +83,12 @@ function world(opts: { share?: boolean } = {}) {
   const bToS2 = captured(s2b.b);
   const a = createMeshPeer({
     identity: { peerId: 'S1#a' },
+    models,
     transports: [s1a.b, pa],
   });
   const b = createMeshPeer({
     identity: { peerId: 'S2#b' },
+    models,
     transports: [bToS2, pb],
   });
   const share = opts.share === false ? null : s1.grants.grant(grant('S2'));
@@ -115,7 +122,7 @@ describe('rosters', () => {
 
     const s1c = t.link('S1', 'S1#c');
     t.s1.addTransport(s1c.a);
-    createMeshPeer({ identity: { peerId: 'S1#c' }, transports: [s1c.b] });
+    createMeshPeer({ models, identity: { peerId: 'S1#c' }, transports: [s1c.b] });
     await t.flush();
     expect(t.pb.dir().wanted()).toEqual(['S1#a', 'S1#c']);
 

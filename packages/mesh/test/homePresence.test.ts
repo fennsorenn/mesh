@@ -264,7 +264,8 @@ describe('presence on the home document', () => {
       });
       beforeSub = () =>
         colOf<Vp>(t, 'vp').remove('vp:' + T, { channel: 'runtime' });
-      t.grants.grant({
+      // The mesh's own grant of the tab on its home, on fewer types.
+      t['grantStore'].add({
         id: 'home:' + T,
         grantee: 'S',
         root: home(T),

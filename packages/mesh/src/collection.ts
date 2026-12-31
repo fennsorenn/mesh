@@ -32,6 +32,7 @@ import {
   type LayerWrite,
 } from './replica.js';
 import type { DocOp } from './wire.js';
+import { GRANT_RTYPE } from './grant.js';
 import { modelTypeOf, type FieldDecl } from './model.js';
 import type { Place, TreeApi } from './containment.js';
 
@@ -311,8 +312,12 @@ export interface PeerCore {
   noteRemoved(id: string, chain: string[]): void;
   removedChainOf(id: string): readonly string[];
   /** Document (rtype, id) of a collection with `mountOf` now holds `doc`
-   *  (undefined: removed or forgotten). */
-  noteMount(rtype: string, id: string, doc: unknown): void;
+   *  (undefined: removed or forgotten); `at`: when it was written. */
+  noteMount(rtype: string, id: string, doc: unknown, at?: number): void;
+  /** When (rtype, id) started to mount what it mounts, if known. */
+  mountedAt(rtype: string, id: string): number | undefined;
+  /** Grant document `id` was written or went (see grant.ts). */
+  noteGrant(id: string): void;
   /** Run an observer notification now, or — while a tx is being applied —
    *  once the whole tx is in, so observers never see half of it. */
   notifyLater(fn: () => void): void;
@@ -752,7 +757,13 @@ export class Collection<T extends object> {
    *  carries the root stamp. */
   put(
     doc: T,
-    opts: { v: HLC; paths?: Record<string, HLC>; place?: Place }
+    opts: {
+      v: HLC;
+      paths?: Record<string, HLC>;
+      place?: Place;
+      /** Since when it mounts what it mounts (`AppliedChange.mountedAt`). */
+      mountedAt?: number;
+    }
   ): void {
     const id = this.idOf(doc);
     const m = this.memberFor(doc);
@@ -765,6 +776,8 @@ export class Collection<T extends object> {
       place: opts.place,
     });
     if (opts.paths) m.replica.restorePathStamps(id, opts.v, opts.paths);
+    if (opts.mountedAt !== undefined && m.cfg.mountOf)
+      this.peer.noteMount(m.rtype, id, m.replica.raw(id), opts.mountedAt);
   }
 
   /** Hydrate one tombstone with its restored stamp. `ancestors` (nearest
@@ -906,8 +919,14 @@ export class Collection<T extends object> {
     // A field write leaves the document where it is.
     if ((op === 'upsert' || op === 'move') && change.place)
       this.peer.indexUpsert(this.rtype, id, change.place);
-    if (this.cfg.mountOf)
-      this.peer.noteMount(this.rtype, id, this.replica.raw(id));
+    if (this.cfg.mountOf) {
+      // A stored document says itself since when (`put`).
+      const at = meta.hydrate ? undefined : v.t;
+      this.peer.noteMount(this.rtype, id, this.replica.raw(id), at);
+      const since = this.peer.mountedAt(this.rtype, id);
+      if (since !== undefined) change.mountedAt = since;
+    }
+    if (this.rtype === GRANT_RTYPE) this.peer.noteGrant(id);
     this.peer.noteTouched(this.rtype, id);
     const applied = change;
     // A newer stamp on a document already gone is no news to observers.
@@ -960,6 +979,7 @@ export class Collection<T extends object> {
     change.ancestors = preChain.slice(1);
     this.peer.indexRemove(id, this.rtype);
     if (this.cfg.mountOf) this.peer.noteMount(this.rtype, id, undefined);
+    if (this.rtype === GRANT_RTYPE) this.peer.noteGrant(id);
     this.peer.notifyLater(() => this.notify(change, preChain));
     this.safeTaps(change);
     return change;

@@ -42,10 +42,18 @@ import {
   applyChains,
   GrantStore,
   grantOverlapsSubscription,
+  grantWithin,
 } from './grants.js';
 import { ChannelRegistry, type ChannelProps } from './channels.js';
 import { HlcClock } from './clock.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from './home.js';
+import {
+  GRANT_MODEL,
+  GRANT_RTYPE,
+  grantOf,
+  grantProblem,
+  type GrantDoc,
+} from './grant.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from './share.js';
 import {
   Collection,
@@ -527,6 +535,14 @@ const CLOCK_WINDOW = 8;
 
 const uuid = (): string => randomUUID();
 
+/** Since when a document mounts share `share`; `was`: what it mounted before
+ *  that, for a write that is taken back. */
+interface MountTime {
+  share: string;
+  at: number;
+  was?: { share: string; at: number };
+}
+
 /** Does `g` let its grantee write document (rtype, id) in any way? The
  *  grantor checks the right a write needs itself; this only says whether
  *  writes to the document are its to decide. */
@@ -720,6 +736,9 @@ export class MeshPeer implements PeerCore {
   private readonly warnedShares = new Set<string>();
   /** On a server: mount document (`rtype\0id`) → the share it mounts. */
   private readonly mountShare = new Map<string, string>();
+  /** On a server: mount document (`rtype\0id`) → when it started to mount
+   *  that share. */
+  private readonly mountTimes = new Map<string, MountTime>();
   /** On a server: share id → the mount documents of its own home pointing
    *  at it. */
   private readonly mountsByShare = new Map<string, Set<string>>();
@@ -737,7 +756,14 @@ export class MeshPeer implements PeerCore {
     this.now = cfg.now ?? (() => Date.now());
     this.undoDepth = cfg.undo?.depth ?? 100;
     this.undoPolicy = cfg.undo?.policy ?? 'guarded';
-    this.grantStore = new GrantStore(this.id, () => this.grantsChanged(), uuid);
+    this.grantStore = new GrantStore(
+      this.id,
+      () => {
+        this.grantsDue = true;
+        this.flushGrants();
+      },
+      uuid
+    );
     this.blobService = new BlobService(
       {
         id: this.id,
@@ -765,7 +791,7 @@ export class MeshPeer implements PeerCore {
     // any transport starts, so nothing is sent.
     this.models = compileModels(cfg.models);
     this.channels = new ChannelRegistry(
-      [HOME_MODEL, SHARE_MODEL, ...this.models.values()].flatMap(
+      [HOME_MODEL, SHARE_MODEL, GRANT_MODEL, ...this.models.values()].flatMap(
         (m) => m.channels ?? []
       )
     );
@@ -786,7 +812,7 @@ export class MeshPeer implements PeerCore {
       { loader: cfg.loader, unloadIdleMs: cfg.unloadIdleMs },
       [...this.models.values()].some((m) => m.load !== undefined)
     );
-    for (const builtin of [HOME_RTYPE, SHARE_RTYPE])
+    for (const builtin of [HOME_RTYPE, SHARE_RTYPE, GRANT_RTYPE])
       if (this.models.has(builtin))
         throw new Error(`'${builtin}' is a built-in mesh type`);
     this.modelsHash = declarationHash(
@@ -892,10 +918,11 @@ export class MeshPeer implements PeerCore {
 
   /** The collection of a model: its documents, and those of the models that
    *  extend it. Typed by the class; by name, of untyped documents. The types
-   *  are the declared ones (`MeshPeerConfig.models`) and the mesh's own `home`
-   *  and `share`; any other throws. */
+   *  are the declared ones (`MeshPeerConfig.models`) and the mesh's own `home`,
+   *  `share` and `grant`; any other throws. */
   collection(rtype: typeof HOME_RTYPE): Collection<HomeDoc>;
   collection(rtype: typeof SHARE_RTYPE): Collection<ShareDoc>;
+  collection(rtype: typeof GRANT_RTYPE): Collection<GrantDoc>;
   collection(rtype: string): Collection<Record<string, unknown>>;
   collection<C extends ModelClass>(model: C): Collection<ModelRead<C>>;
   collection(which: string | ModelClass): Collection<any> {
@@ -910,9 +937,11 @@ export class MeshPeer implements PeerCore {
   /** Open every declared type, before anything can arrive for it. */
   private openCollections(): void {
     const all: [string, ModelDecl<any>][] = [
-      // The mesh's own types, never app models (see home.ts, share.ts).
+      // The mesh's own types, never app models (see home.ts, share.ts,
+      // grant.ts).
       [HOME_RTYPE, HOME_MODEL],
       [SHARE_RTYPE, SHARE_MODEL],
+      [GRANT_RTYPE, GRANT_MODEL],
       ...this.models,
     ];
     for (const [rtype, decl] of all)
@@ -946,7 +975,7 @@ export class MeshPeer implements PeerCore {
     const up = this.upstream;
     if (!up) return;
     const types = [...this.collections]
-      .filter(([, c]) => c.stores)
+      .filter(([rtype, c]) => c.stores && rtype !== GRANT_RTYPE)
       .map(([rtype]) => rtype);
     this.grantStore.add({
       id: MeshPeer.homeGrantId(this.id),
@@ -969,22 +998,53 @@ export class MeshPeer implements PeerCore {
   }
 
   /** The whitelist. Nothing is readable or writable by another participant
-   *  without a grant (principle 9). */
+   *  without a grant (principle 9). The grants issued here are documents
+   *  (grant.ts): writing one through `collection('grant')` does the same. */
   readonly grants = {
-    /** Issue a grant (issuer: this peer). A grant with the id of one already
-     *  issued replaces it. Returns the id. */
+    /** Issue a grant (issuer: this peer): writes its document. A grant with
+     *  the id of one already issued replaces it; one that says the same
+     *  writes nothing. Returns the id. Throws if it is no valid grant (a type
+     *  nobody declared, say). */
     grant: (g: GrantInput): string => {
-      let id = '';
-      this.batchGrants(() => {
-        id = this.grantStore.add(g);
-        this.renarrowForTabs();
-      });
+      const col = this.collection(GRANT_RTYPE);
+      const id = g.id ?? uuid();
+      const doc = Object.fromEntries(
+        Object.entries({ ...g, id, issuer: this.id }).filter(
+          ([, v]) => v !== undefined
+        )
+      ) as GrantDoc;
+      const why = this.grantRefusal(doc);
+      if (why) throw new Error(`grant '${id}': ${why}`);
+      if (deepEqual(col.replica.raw(id), doc)) return id;
+      col.set(id, '', doc, { undo: false });
+      if (!deepEqual(col.replica.raw(id), doc))
+        throw new Error(`grant '${id}' could not be written`);
       return id;
     },
+    /** Take back a grant this peer issued: removes its document. */
     revoke: (id: string): void => {
-      this.batchGrants(() => {
-        if (this.grantStore.remove(id)) this.renarrowForTabs();
-      });
+      if (this.grantStore.isDerived(id)) this.grantStore.remove(id);
+      else if (this.grantStore.list().some((g) => g.id === id))
+        this.collection(GRANT_RTYPE).remove(id, { undo: false });
+    },
+    /** The types to name in a grant that is to cover `models` with all that
+     *  extend them, or, without any, every type the app declares: a grant
+     *  covers exactly the types it lists, so the list is made when it is
+     *  issued, and a type declared later isn't in it. */
+    types: (...models: readonly (ModelClass | string)[]): string[] => {
+      const of = models.map((m) => this.collection(m as string).rtype);
+      return [...this.models]
+        .filter(([rtype, m]) => {
+          if (m.abstract) return false;
+          for (
+            let t: string | undefined = rtype;
+            t !== undefined;
+            t = this.models.get(t)?.base
+          )
+            if (!of.length || of.includes(t)) return true;
+          return false;
+        })
+        .map(([rtype]) => rtype);
     },
     /** Issue and revoke several grants as one change: peers hear the
      *  result once, after `fn`, and subscriptions are revalidated once (no
@@ -1409,6 +1469,7 @@ export class MeshPeer implements PeerCore {
       });
     } finally {
       for (const f of after) this.runAfter(f);
+      this.flushGrants();
       this.flushShares();
     }
   }
@@ -1520,6 +1581,7 @@ export class MeshPeer implements PeerCore {
       }
     }
     if (col.cfg.mountOf) this.noteMount(col.rtype, id, doc);
+    if (col.rtype === GRANT_RTYPE) this.noteGrant(id);
   }
 
   /** Where a removed `id` sits now (see TombPlace). */
@@ -3371,7 +3433,7 @@ export class MeshPeer implements PeerCore {
   /** PeerCore: a document of a type with `mountOf` changed. On a server,
    *  one of its own home that mounts a subtree of another home counts for
    *  that subtree's share (see reconcileShare). */
-  noteMount(rtype: string, id: string, doc: unknown): void {
+  noteMount(rtype: string, id: string, doc: unknown, at?: number): void {
     if (this.upstream) return;
     const key = `${rtype}\0${id}`;
     let next: string | undefined;
@@ -3388,6 +3450,14 @@ export class MeshPeer implements PeerCore {
         next = shareIdFor(m.home, m.root.id);
     }
     const prev = this.mountShare.get(key);
+    const time = this.mountTimes.get(key);
+    const was = time && { share: time.share, at: time.at };
+    if (next !== undefined && time?.share !== next) {
+      // Without a time it is a write taken back: what it mounted before it.
+      if (at !== undefined) this.mountTimes.set(key, { share: next, at, was });
+      else if (time?.was?.share === next) this.mountTimes.set(key, time.was);
+    } else if (at !== undefined && next !== undefined && prev === undefined)
+      this.mountTimes.set(key, { share: next, at, was });
     if (prev === next) return;
     if (prev !== undefined) {
       const set = this.mountsByShare.get(prev);
@@ -3402,6 +3472,14 @@ export class MeshPeer implements PeerCore {
       set.add(key);
       this.shareDue(next);
     } else this.mountShare.delete(key);
+  }
+
+  /** PeerCore: since when a document of this peer's home mounts what it
+   *  mounts (see `mountOf`), if known. */
+  mountedAt(rtype: string, id: string): number | undefined {
+    const key = `${rtype}\0${id}`;
+    const time = this.mountTimes.get(key);
+    return time?.share === this.mountShare.get(key) ? time?.at : undefined;
   }
 
   /** Bring share `id` in line (see reconcileShare) — now, or once the set
@@ -3468,6 +3546,39 @@ export class MeshPeer implements PeerCore {
       this.reconcileInterest(interest);
     } else if (!want) this.shareInterests.delete(id);
     if (had && (!want || !same)) had.handle.unsubscribe();
+  }
+
+  /** Why this peer can't issue `g`, if it can't. */
+  private grantRefusal(g: Partial<Record<keyof Grant, unknown>>) {
+    if (this.grantStore.isDerived(String(g.id))) return 'the id is the mesh\'s';
+    return grantProblem(g, (t) => this.collections.has(t));
+  }
+
+  /** PeerCore: grant document `id` was written, or went. The ones of this
+   *  peer's home are the grants it issued. */
+  noteGrant(id: string): void {
+    const d = this.collections.get(GRANT_RTYPE)!.replica.raw(id) as
+      | GrantDoc
+      | undefined;
+    this.grantStore.put(id, d?.issuer === this.id ? grantOf(d) : undefined);
+  }
+
+  /** May `who`, a participant of this peer, change a grant this peer issued
+   *  from `was` to `next` (undefined: none)? Who issues one grants only what
+   *  it holds, and takes back only that. Narrowing what another server
+   *  granted us decides for all of our participants: this peer's own. */
+  private mayIssue(
+    who: string,
+    was: GrantDoc | undefined,
+    next: GrantDoc | undefined
+  ): boolean {
+    const held = this.grantsFor(who);
+    return [was, next].every(
+      (g) =>
+        !g ||
+        (g.narrows === undefined &&
+          grantWithin(g, held, (h) => this.descFor(h)))
+    );
   }
 
   /** Offers: the grants another server issued us ('yours', to us or to
@@ -3699,6 +3810,10 @@ export class MeshPeer implements PeerCore {
     const cur = base.doc;
     const candidate = this.composeCandidate(col, op, id, path, data, cur);
     if (candidate === undefined) return undefined;
+    if (col.rtype === GRANT_RTYPE && base.decides && !base.hydrate) {
+      const why = this.grantRefusal(candidate as Partial<GrantDoc>);
+      if (why) throw new Error(why);
+    }
     const validated = col.validateDoc(
       candidate,
       origin,
@@ -4269,38 +4384,46 @@ export class MeshPeer implements PeerCore {
     this.transmit(peer, { t: 'grants', grants: this.grantsDeliveredTo(peer) });
   }
 
-  /** While set, a change to our grants waits (see `batchGrants`). */
-  private grantBatch: { changed: boolean } | null = null;
+  /** How many `batchGrants` are open: a change to our grants waits. */
+  private grantBatches = 0;
+  /** Our grants changed and nobody has been told. */
+  private grantsDue = false;
+  private flushingGrants = false;
 
   /** Our grants changed: tell everyone it concerns, admit what is now covered,
-   *  drop what no longer is. */
-  private grantsChanged(): void {
-    if (this.grantBatch) {
-      this.grantBatch.changed = true;
-      return;
+   *  drop what no longer is — now, or once the set or batch that changes them
+   *  is in. */
+  private flushGrants(): void {
+    if (this.flushingGrants || this.grantBatches) return;
+    if (this.currentSet || this.heldNotes) return;
+    this.flushingGrants = true;
+    try {
+      while (this.grantsDue) {
+        // Which `via:` grants there are depends on the others.
+        this.renarrowForTabs();
+        this.grantsDue = false;
+        for (const peer of this.links.keys()) this.deliverGrants(peer);
+        this.sendRosters();
+        this.admitPending();
+        this.revalidateInSubs();
+      }
+    } finally {
+      this.flushingGrants = false;
     }
-    for (const peer of this.links.keys()) this.deliverGrants(peer);
-    this.sendRosters();
-    this.admitPending();
-    this.revalidateInSubs();
   }
 
   /** Run `fn`, handling the grant changes it makes once at the end. Returns
    *  whether there were any. */
   private batchGrants(fn: () => void): boolean {
-    if (this.grantBatch) {
-      fn();
-      return false;
-    }
-    const batch = { changed: false };
-    this.grantBatch = batch;
+    this.grantBatches++;
     try {
       fn();
     } finally {
-      this.grantBatch = null;
+      this.grantBatches--;
     }
-    if (batch.changed) this.grantsChanged();
-    return batch.changed;
+    const due = this.grantsDue;
+    this.flushGrants();
+    return due;
   }
 
   /** The id of the grant a server issues its own tabs under a grant `g`
@@ -4741,9 +4864,14 @@ export class MeshPeer implements PeerCore {
     }
 
     if (guarded && decider !== 'self') {
+      const had = col.replica.has(w.id);
       if (!this.hopToward(decider)) return reject('authority-offline');
       // Nobody let us make this write: it would never leave this peer.
-      if (!this.grantorOfWrite(decider, col.rtype, w.id))
+      // (Who issues a grant of our server, it decides by what we hold.)
+      if (
+        !this.grantorOfWrite(decider, col.rtype, w.id) &&
+        !(col.rtype === GRANT_RTYPE && !had && decider === this.upstream)
+      )
         return reject('denied', col.get(w.id));
     }
 
@@ -4790,6 +4918,8 @@ export class MeshPeer implements PeerCore {
     // the write still replicates, persists and acks like any other.
     const loggable =
       w.undo !== false &&
+      // Undoing a revoke would grant again, unseen.
+      col.rtype !== GRANT_RTYPE &&
       !w.partOf &&
       this.replayMode === 'none' &&
       guarded;
@@ -5539,6 +5669,7 @@ export class MeshPeer implements PeerCore {
       this.heldNotes = outerNotes;
       for (const note of notes) this.notifyLater(note);
       for (const f of after) this.runAfter(f);
+      this.flushGrants();
       this.flushShares();
     }
   }
@@ -5883,7 +6014,16 @@ export class MeshPeer implements PeerCore {
       }
       it.env = env;
       it.data = data;
+      const issues = (next: unknown): boolean =>
+        env.rtype !== GRANT_RTYPE ||
+        it.decider !== 'self' ||
+        this.mayIssue(
+          env.origin,
+          cur as GrantDoc | undefined,
+          next as GrantDoc | undefined
+        );
       if (env.op === 'remove') {
+        if (!issues(undefined)) return refuse('denied');
         staged.set(key, undefined);
         // With everything below it, as the set's earlier moves leave that.
         for (const d of belowNow(env.id)) staged.set(d.key, undefined);
@@ -5903,6 +6043,7 @@ export class MeshPeer implements PeerCore {
           return refuse(`removed: ${env.rtype} '${env.id}'`);
         if (next === undefined && it.guarded && it.decider === 'self')
           return refuse(`not-found: ${env.rtype} '${env.id}'`);
+        if (!issues(next)) return refuse('denied');
         if (next !== undefined && !late) staged.set(key, next);
       }
     }
@@ -6377,6 +6518,15 @@ export class MeshPeer implements PeerCore {
     // at its word until writes are signed, 0.4 M4.)
     if (senderId !== env.origin && this.isOwnParticipant(env.origin))
       return false;
+    // Grants: only its own participants issue for a home, and by what they hold
+    // (applyTx, once what the write leaves is known).
+    if (env.rtype === GRANT_RTYPE) {
+      const at = exists ? this.homeKey(env.rtype, env.id) : parent?.id;
+      if (at !== this.id || participantServer(env.origin) !== this.id)
+        return false;
+      if (env.op === 'restore' || env.op === 'unsave') return false;
+      if (env.op === 'upsert' && !env.path && !exists) return true;
+    }
     const grants = this.grantsFor(env.origin);
     const can = (need: Right, channel?: string): boolean =>
       this.allows(grants, env.rtype, env.id, need, channel);
@@ -7595,6 +7745,7 @@ export class MeshPeer implements PeerCore {
     col.notify(restored, preChain);
     moved?.(restored);
     if (!col.replica.has(id)) this.yieldMovesInto(id);
+    this.flushGrants();
     this.flushShares();
   }
 

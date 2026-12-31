@@ -27,7 +27,11 @@ import type { MeshTransport } from '../src/transport.js';
 import { home, homeParent, RUCD, placed, placedModels } from './grantShapes.js';
 import { colOf, hashOf } from './declare.js';
 
-const MODELS = placedModels({ doc: {}, cmd: { channels: ['control'] } });
+const MODELS = placedModels({
+  doc: {},
+  other: {},
+  cmd: { channels: ['control'] },
+});
 
 interface Doc {
   id: string;
