@@ -23,6 +23,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#lazy-loading) |
 | Class-based models (`@model`, `@field`; optional instances) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#model-classes) |
 | Declared types (0.4, M2): classes only, all open at creation, unknown types refused with an error; models that extend each other, abstract models | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#models-that-extend-each-other) |
+| Channels as layers (0.4, M3): a base channel per document and a patch per other channel, values that end with their writer, rights by channel, removing keys | `@fennsorenn/mesh` | implemented (on `feature/mesh-0.4-layers`, not on dev yet) | [modules/mesh.md](modules/mesh.md#channels-and-layers) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
@@ -49,8 +50,12 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   `share` document on the receiver; a mount document subscribes to it.
 - Durable peers persist through `onCommitted` taps and hydrate with `put` /
   `putTombstone` — storage is always app-side.
-- Channels (`committed`, `preview`, `runtime`, `control`) carry delivery
-  semantics; the channel is the discriminator between model state and gestures.
+- A channel is a layer of a document. The one it was created on is its base;
+  on each other channel its type lists it can have a patch, and reads show the
+  topmost value, field by field. Built in are `committed` (the only one that is
+  saved, decided by the home and undoable), `runtime`, `preview`, `local` (never
+  sent) and `control` (commands, not a layer); apps declare more with
+  `defineChannel`.
 - Transports implement a small SPI (`transport.ts`); `loopback.ts` is the
   reference implementation used throughout the tests.
 - UI bindings (React, Svelte) are thin reactive wrappers over
@@ -72,6 +77,10 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   grant per tab (**decided**, user, 2026-12-23).
 - Peers upgrade together: a link is used only when the protocol and a hash of
   the declarations match (**decided**, user, 2026-12-23; the hash 2026-12-31).
+- Channels are layers in the order the model lists them. Each document has a base
+  channel, and saving promotes it; `read` and `update` rights can name channels;
+  what ends with its writer goes when that link drops (**decided**, user,
+  2026-12-31).
 - Lazy loading is a per-type property at node/subtree granularity
   (**decided**, user, 2026-12-24; [plans/lazy-types.md](plans/lazy-types.md)).
 - The package carries its own core sync model (`sync.ts`, `containment.ts`,

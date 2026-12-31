@@ -10,7 +10,7 @@ and persist from `onCommitted`.
 
 | Package | What |
 |---|---|
-| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
+| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels as layers of a document, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
 | `@fennsorenn/mesh-transports` | `./wsServer` (Node, `ws`), `./wsClient` (browser), `./webrtc` (tab↔tab, doubling redial backoff capped by `maxRedialMs`), `./browser` (`browserTransports`: both for a tab), `./pacing` (`BinaryPacer` for binary frames) |
 | `@fennsorenn/mesh-react` | React hooks (`useMeshDoc`, `useMeshField`, …) |
 | `@fennsorenn/mesh-svelte` | Svelte 5 rune bindings (`meshDoc(...).current`, `meshField`, …) |
@@ -78,6 +78,52 @@ peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDesce
   the action if one of those was changed since.
 - A durable peer stores `change.place` from `onCommitted` and hands it back:
   `put(doc, { v, place })`.
+
+### Channels
+
+A channel is a layer of a document. A model lists its channels bottom to top;
+reads show the topmost value, field by field.
+
+```ts
+import { defineChannel, path, REMOVE } from '@fennsorenn/mesh';
+
+const clip = defineChannel('clip', { type: 'local' });
+
+@model('lamp', { channels: ['committed', 'runtime', clip, 'preview'] })
+class Lamp {
+  @field('uuid') id!: string;
+  @field('number') level!: number;
+  @field('json') labels?: Record<string, string>;
+}
+
+const lamps = peer.collection(Lamp);
+lamps.create({ id: 'l1', level: 1 }, { parent: home });
+lamps.set('l1', 'level', 5, { channel: 'preview' }); // everyone sees 5
+lamps.saved('l1', 'level');                          // 1
+lamps.set('l1', 'level', 5);                         // the commit ends the preview
+// or, without a commit: lamps.cancelPreview('l1');
+```
+
+| Channel | For |
+|---|---|
+| `committed` | what is saved: decided by the home, persisted, undoable |
+| `runtime` | state that lives while its writer is linked (an override, a status) |
+| `preview` | high-frequency values where the latest counts (a drag, a pose) |
+| `local` | values this peer works out for itself, never sent |
+| `control` | commands: delivered once, never kept |
+
+- `defineChannel(name, { type, ...overrides })` makes one of your own from the
+  settings of a built-in one. Without `channels` a model has `committed` and
+  `preview`.
+- `layers(id, path)` lists what each channel has, `isLive(id, path)` tells
+  whether something lies over the document, `resolve(id, path, fn)` combines them.
+- A document lives on the channel it was created on. `save(id)` saves one that
+  isn't, under the same id. `onCommitted` reports saved documents only.
+- A grant can limit `read` and `update` to channels:
+  `rights: { read: true, update: ['preview'] }`. Whoever may read a document always
+  gets the document itself.
+- `removeKey(id, path)`, or `REMOVE` as a value, removes a key; `undefined` throws.
+  `path('labels', 'v1.2')` is the path of a key with a dot in it.
 
 ### Models
 
