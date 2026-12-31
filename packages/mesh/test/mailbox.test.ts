@@ -10,16 +10,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineChannel } from '../src/channels.js';
 import { createLoopbackPair } from '../src/loopback.js';
-import type { Mail, MailStore, StoredMail, StoredPosition } from '../src/mailbox.js';
+import type { Mail, MailStore, StoredMail } from '../src/mailbox.js';
 import { clockField, field, model, type ModelClass } from '../src/model.js';
 import { createMeshPeer, type MeshPeer, type MeshPeerConfig } from '../src/peer.js';
 import { Signer } from '../src/signing.js';
 import type { GrantInput, Rights } from '../src/sync.js';
 import type { MailMsg, MeshMessage } from '../src/wire.js';
+import { MemoryMailStore } from './mailStore.js';
 
 const quick = defineChannel('quick', { type: 'preview' });
 
-@model('room')
+@model('room', { parents: ['home', 'room'] })
 class Room {
   @field('string') id!: string;
 }
@@ -42,42 +43,6 @@ class Other {
   @field('string') id!: string;
 }
 const MODELS: ModelClass[] = [Room, Cmd, Other];
-
-/** What a storage adapter does, in memory, and outliving its peer. */
-class MemoryMailStore implements MailStore {
-  readonly boxes = new Map<
-    string,
-    { messages: StoredMail[]; positions: StoredPosition[] }
-  >();
-  failing = false;
-  private of(box: string) {
-    let b = this.boxes.get(box);
-    if (!b) this.boxes.set(box, (b = { messages: [], positions: [] }));
-    return b;
-  }
-  load(box: string) {
-    return structuredClone(this.of(box));
-  }
-  add(box: string, mail: StoredMail) {
-    if (this.failing) throw new Error('disk full');
-    this.of(box).messages.push(structuredClone(mail));
-  }
-  drop(box: string, seqs: number[]) {
-    const b = this.of(box);
-    b.messages = b.messages.filter((m) => !seqs.includes(m.seq));
-  }
-  setPosition(box: string, p: StoredPosition) {
-    this.dropPosition(box, p.peer, p.name);
-    this.of(box).positions.push({ ...p });
-  }
-  dropPosition(box: string, peer: string, name: string) {
-    const b = this.of(box);
-    b.positions = b.positions.filter((p) => p.peer !== peer || p.name !== name);
-  }
-  remove(box: string) {
-    this.boxes.delete(box);
-  }
-}
 
 interface World {
   peers: Map<string, MeshPeer>;
@@ -276,6 +241,23 @@ describe('delivery', () => {
     expect(m.reply).toBeUndefined();
   });
 
+  it('one sent again because nobody said it had come is queued once', async () => {
+    const { w, a, b } = await star();
+    const at = collect(b);
+    await w.settle();
+    w.drop = (m) => m.body.k === 'sent';
+    void send(a, 1);
+    await w.settle();
+    w.drop = undefined;
+    const again = send(a, 1);
+    // Another one's id is no way in.
+    const other = b.mailboxes.open(Cmd, 'box').send({ id: 'm1', n: 7 }).ack;
+    await w.settle();
+    expect(await again).toEqual({ status: 'acked' });
+    expect(await other).toMatchObject({ reason: "id-in-use: 'm1'" });
+    expect(at.got).toEqual([1]);
+  });
+
   it('two subscriptions of one peer each get every message', async () => {
     const { w, a, b } = await star();
     const one = collect(a);
@@ -353,6 +335,26 @@ describe('delivery', () => {
     await w.settle();
     expect(Math.abs(at.mails[0].data.due - b.now())).toBeLessThan(500);
     expect(Math.abs(at.mails[0].at - b.now())).toBeLessThan(500);
+  });
+
+  it('puts them there too when a server passes it on', async () => {
+    const w = world();
+    const h = w.add('H');
+    h.grants.grant(grant({ root: { rtype: 'home', id: 'H' } }));
+    h.mailboxes.create(Cmd, { id: 'box' });
+    w.add('S', { now: () => Date.now() + 40_000 });
+    const a = w.add('S#a', { now: () => Date.now() - 5_000 });
+    await w.link('H', 'S');
+    await w.link('S', 'S#a');
+    const [there, here] = [collect(h), [] as Mail<any>[]];
+    const box = a.mailboxes.open(Cmd, 'box', { home: 'H' });
+    box.subscribe((m) => void here.push(m));
+    await w.settle();
+    void box.send({ id: 'x', n: 1, due: a.now() });
+    await w.settle();
+    expect(Math.abs(there.mails[0].data.due - h.now())).toBeLessThan(500);
+    expect(Math.abs(here[0].data.due - a.now())).toBeLessThan(500);
+    expect(Math.abs(here[0].at - a.now())).toBeLessThan(500);
   });
 
   it('drops a malformed one', async () => {
@@ -553,6 +555,40 @@ describe('the position of a subscription', () => {
     expect([one.got, two.got]).toEqual([[], []]);
   });
 
+  it('ends with one that a server between could not pass on', async () => {
+    const w = world();
+    const store = new MemoryMailStore();
+    const h = w.add('H', { mailStore: store });
+    h.grants.grant(grant({ root: { rtype: 'home', id: 'H' }, grantee: 'S#a' }));
+    h.mailboxes.create(Cmd, { id: 'box', channel: 'committed' });
+    const s = w.add('S');
+    // (S has something of H's, so that they tell each other their keys.)
+    h.grants.grant(grant({ root: { rtype: 'home', id: 'H' } }));
+    const a = w.add('S#a');
+    await w.link('H', 'S');
+    await w.link('S', 'S#a');
+    const box = a.mailboxes.open(Cmd, 'box', { home: 'H' });
+    const got: number[] = [];
+    const sub = box.subscribe((m) => void got.push(m.data.n), { keepMs: Infinity, name: 'x' });
+    await w.settle();
+    expect(sub.state).toBe('active');
+    expect(store.boxes.get('box')!.positions).toHaveLength(1);
+    await w.cut('H', 'S');
+    sub.unsubscribe();
+    await w.settle();
+    void send(h, 1);
+    await w.settle();
+    expect(store.boxes.get('box')!.positions).toHaveLength(1);
+    await w.link('H', 'S');
+    expect(store.boxes.get('box')!.positions).toEqual([]);
+    expect((a as any).mail.ending.size).toBe(0);
+    // The name is free, and starts over.
+    box.subscribe((m) => void got.push(m.data.n), { name: 'x' });
+    await w.settle();
+    expect(got).toEqual([1]);
+    expect(s.id).toBe('S');
+  });
+
   it('ends with its signal', async () => {
     const { w, s, a } = await star();
     const stop = new AbortController();
@@ -683,12 +719,21 @@ describe('a mailbox that is loaded on demand', () => {
     sub.unsubscribe();
     await w.settle();
     expect(unload().unloaded).toBe(true);
+    // One that is stored, and ends while the mailbox isn't in memory.
+    store.setPosition('box', { peer: 'S#a', name: 'x', seq: 1 });
+    (s as any).mail.receive(
+      { t: 'mail', to: 'S', from: 'S#a', box: 'box', body: { k: 'unsub', name: 'x' } },
+      (t: number) => t
+    );
+    await w.settle();
+    expect(store.boxes.get('box')!.positions).toEqual([]);
+    expect(unload().unloaded).toBe(true);
     await w.settle();
     // Out of memory is not removed.
     expect(store.boxes.has('box')).toBe(true);
     void box.send({ id: 'two' });
     await w.settle();
-    expect(loads).toBe(2);
+    expect(loads).toBe(3);
     expect(await s.mailboxes.open(Task, 'none').send({}).ack).toMatchObject({
       reason: expect.stringContaining('not-found'),
     });
@@ -833,6 +878,60 @@ describe('a mailbox on a persisted channel', () => {
     expect(at.got).toEqual([2]);
   });
 
+  it('one made anew in the same instant loses nobody its first message', async () => {
+    const now = Date.now();
+    const w = world();
+    const s = w.add('S', { now: () => now });
+    const make = () => s.mailboxes.create(Cmd, { id: 'box' });
+    make();
+    const at = collect(s);
+    await w.settle();
+    void send(s, 1);
+    await w.settle();
+    s.collection('mailbox').remove('box');
+    make();
+    await w.settle();
+    void send(s, 2);
+    await w.settle();
+    expect(at.got).toEqual([1, 2]);
+  });
+
+  it('one made anew has nothing of the old one', async () => {
+    const { w, s, a } = await star({ timeoutMs: Infinity });
+    void send(s, 1);
+    await w.settle();
+    s.collection('mailbox').remove('box');
+    s.mailboxes.create(Cmd, { id: 'box' });
+    const at = collect(a);
+    await w.settle();
+    void send(s, 2);
+    await w.settle();
+    expect(at.got).toEqual([2]);
+  });
+
+  it.each([0, -60_000])(
+    'what came in before a subscriber was back is not lost after a restart (clock %i ms)',
+    async (shift) => {
+      const { w, s, a } = await star();
+      const at = collect(a);
+      await w.settle();
+      void send(s, 1);
+      await w.settle();
+      await w.cut('S', 'S#a');
+      await w.cut('S', 'S#b');
+      s.close();
+      const next = w.add('S', { now: () => Date.now() + shift });
+      next.grants.grant(grant());
+      next.mailboxes.create(Cmd, { id: 'box' });
+      void send(next, 2);
+      await w.settle();
+      await w.link('S', 'S#a');
+      void send(next, 3);
+      await w.settle();
+      expect(at.got).toEqual([1, 2, 3]);
+    }
+  );
+
   it('a queue that was not kept starts over without losing anyone', async () => {
     const { w, s, a } = await star();
     const at = collect(a);
@@ -845,6 +944,28 @@ describe('a mailbox on a persisted channel', () => {
     void send(next, 101);
     await w.settle();
     expect(at.got.slice(50)).toEqual([100, 101]);
+  });
+});
+
+describe('where a mailbox is', () => {
+  it('its document says, as soon as it is here', async () => {
+    const w = world();
+    const h = w.add('H');
+    h.mailboxes.create(Cmd, { id: 'box' });
+    const s = w.add('S');
+    await w.link('H', 'S');
+    // Nobody here knows it: it could come to be one of S's own.
+    const at = collect(s);
+    await w.settle();
+    expect(at.sub.state).toBe('waiting');
+    h.grants.grant(grant({ root: { rtype: 'home', id: 'H' } }));
+    await s.subscribe({ types: ['mailbox'] });
+    await w.settle();
+    expect(at.sub.state).toBe('active');
+    const ack = send(s, 1);
+    await w.settle();
+    expect(await ack).toEqual({ status: 'acked' });
+    expect(at.got).toEqual([1]);
   });
 });
 
@@ -902,12 +1023,67 @@ describe('grants', () => {
     void send(s, 2);
     await w.settle();
     expect(at.got).toEqual([1]);
+    // So does moving what it is in.
+    const room = (parent: string) => s.collection(Room).move('r2', { parent: { rtype: 'room', id: parent } });
+    room('r1');
+    await w.settle();
+    expect(at.sub.state).toBe('active');
+    s.collection(Room).move('r2', { parent: { rtype: 'home', id: 'S' } });
+    await w.settle();
+    expect(at.sub.state).toBe('waiting');
     s.grants.grant(
       grant({ id: 'g', grantee: 'S#a', root: { rtype: 'mailbox', id: 'box' }, types: ['cmd'] })
     );
     await w.settle();
     expect(at.sub.state).toBe('active');
     expect(at.got).toEqual([1, 2]);
+  });
+
+  it('a position outlasts a grant that is gone for a moment', async () => {
+    vi.useFakeTimers();
+    const { w, s, a } = await star({ timeoutMs: Infinity });
+    const at = collect(a, { name: 'x', keepMs: Infinity });
+    await w.settle();
+    const box = (s as any).mail.boxes.get('box');
+    const g = s.grants.list().find((x) => x.grantee === 'S')!;
+    s.grants.revoke(g.id);
+    void send(s, 1);
+    await w.settle();
+    expect(at.got).toEqual([]);
+    s.grants.grant(grant());
+    await w.settle();
+    expect(at.got).toEqual([1]);
+    s.grants.revoke(s.grants.list().find((x) => x.grantee === 'S')!.id);
+    void send(s, 2);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect([box.positions.size, box.queue.length]).toEqual([1, 1]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(box.positions.size).toBe(0);
+    expect(at.got).toEqual([1]);
+  });
+
+  it('a tab whose server is away keeps its position, unless the server has lost its grant', async () => {
+    vi.useFakeTimers();
+    const w = world();
+    const store = new MemoryMailStore();
+    const start = () => {
+      const h = w.add('H', { mailStore: store });
+      const root = { rtype: 'home', id: 'H' };
+      h.grants.grant(grant({ id: 'g', root }));
+      h.mailboxes.create(Cmd, { id: 'box', channel: 'committed' });
+      return h;
+    };
+    store.setPosition('box', { peer: 'S#a', name: 'x', seq: 1 });
+    const h = start();
+    void send(h, 1);
+    const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60_000);
+    await minutes(10);
+    h.grants.grant(grant({ root: { rtype: 'home', id: 'H' }, grantee: 'S2' }));
+    await minutes(10);
+    expect(store.boxes.get('box')).toMatchObject({ messages: [{}], positions: [{}] });
+    h.grants.revoke('g');
+    await minutes(2);
+    expect(store.boxes.get('box')!.positions).toEqual([]);
   });
 
   it('one of another server counts, once it has signed what it sends', async () => {

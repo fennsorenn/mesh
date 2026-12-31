@@ -8,8 +8,8 @@
  * server turns it on (`MeshPeerConfig.directSiblings`, off by default):
  *
  * - The server ({@link SiblingPairs}) notices traffic it relays between two of
- *   its tabs: messages and lossy values (preview, control) it fans out from one to the
- *   other, and addressed ops and replies either way. It offers the pair to
+ *   its tabs: lossy values (previews) it fans out from one to the other. It
+ *   offers the pair to
  *   each other (their rosters) once the traffic is a stream and the relay
  *   round trip `rtt(S,A) + rtt(S,B)` is at least `minGainMs`. A shared
  *   collection alone never links anyone.
@@ -22,9 +22,9 @@
  *   and the transports close it.
  *
  * **Decided** (user, 2026-12-25): a sibling link carries what isn't kept
- * only (preview values, control ops, replies, blobs referenced in them);
+ * only (lossy values, blobs referenced in them);
  * documents keep going through the server. Each side enforces it: a tab
- * sends a sibling nothing but messages and values on a lossy channel for a
+ * sends a sibling nothing but values on a lossy channel for a
  * document both hold (no create, removal or snapshot), and ignores the rest
  * from one. A tab checks a sibling's ops against the grants
  * its server holds for that sibling (delivered to it as delegated grants),
@@ -49,7 +49,7 @@ export const SIBLING_DEFAULTS: Required<DirectSiblingsConfig> = {
 };
 
 /** A pair streams when the server relayed at least this many messages
- *  between them within the window: a stream, not a one-off command. */
+ *  between them within the window: a stream, not a value or two. */
 const STREAM_MIN = 8;
 const STREAM_WINDOW_MS = 5_000;
 /** Routing hysteresis: margin (ms) and consecutive samples to flip. */
@@ -68,8 +68,7 @@ export class SiblingPairs {
   /** Per participant: siblings it reported it still has traffic with. */
   private readonly kept = new Map<string, Set<string>>();
   /** Pairs currently in each other's rosters: once offered, a pair stays
-   *  while either side keeps it. Being kept alone never offers a pair — one
-   *  command between two tabs is no reason to link them. */
+   *  while either side keeps it. Being kept alone never offers a pair. */
   private readonly offered = new Set<string>();
 
   constructor(

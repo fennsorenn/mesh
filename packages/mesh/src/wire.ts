@@ -31,8 +31,7 @@ export type DocOp =
  *  `op:'restore'` asks the home to bring back the subtree a remove of `id`
  *  took (`data`: that remove's stamp, `at`: where it sat); it answers with
  *  upserts. `op:'unsave'` asks it to undo the save of `id` (`data`: an
- *  UnsaveRequest); it answers with the document's state, or its removal.
- *  Without `v` it is a message: a command, delivered and not kept. */
+ *  UnsaveRequest); it answers with the document's state, or its removal. */
 export interface OpEnvelope {
   t: 'op';
   rtype: string;
@@ -424,6 +423,8 @@ export type MailBody =
       done: number;
     }
   | { k: 'unsub'; name: string }
+  /** It is: until this comes, `unsub` is sent again. */
+  | { k: 'ended'; name: string }
   /** Subscribed: what follows comes after message `at`. `anew`: the numbers
    *  start over. */
   | { k: 'ok'; name: string; at: number; anew?: boolean }

@@ -246,10 +246,10 @@ export interface MeshPeerConfig {
    *  may see. */
   delegateGrants?: boolean;
   /** Server: let two of its own tabs link to each other directly (WebRTC,
-   *  signalled through it) once they exchange a stream of preview or
-   *  control traffic and the relay through it costs at least `minGainMs`
+   *  signalled through it) once they exchange a stream of preview
+   *  traffic and the relay through it costs at least `minGainMs`
    *  (see siblings.ts). Off by default; `true` uses the defaults. Only
-   *  messages and lossy values take such a link: documents keep going through the
+   *  lossy values take such a link: documents keep going through the
    *  server. */
   directSiblings?: boolean | DirectSiblingsConfig;
 }
@@ -1575,9 +1575,8 @@ export class MeshPeer implements PeerCore {
    *  of it at once (`cross-home`): what was applied of it is rolled back here
    *  and none of it is sent. So does any other refusal of one of its writes
    *  on this peer (a check, a missing grant, an unreachable home, a
-   *  tap that throws where this peer decides). Unstamped writes (previews,
-   *  commands) and runtime writes are not part of the decision: they go out
-   *  as they are issued and a refusal doesn't recall them.
+   *  tap that throws where this peer decides). Writes on channels that
+   *  aren't persisted are not part of the decision: they go out as they are issued and a refusal doesn't recall them.
    *
    *  If `fn` throws, what it issued before the throw is committed as a set,
    *  then the error is rethrown. Only what `fn` issues synchronously is in
@@ -1778,11 +1777,11 @@ export class MeshPeer implements PeerCore {
     }
   }
 
-  /** Run `fn`, holding back every stamped op it sends; when it returns, each
+  /** Run `fn`, holding back every op it sends; when it returns, each
    *  recipient gets its ops in order — as ONE `tx` when there are several, as a
    *  single op otherwise. Nested scopes join
-   *  the outer one. Writes still apply locally as they are issued, and
-   *  unstamped ops (previews, commands) still go out at once. Only what `fn`
+   *  the outer one. Writes still apply locally as they are issued, and values
+   *  on a lossy channel still go out at once. Only what `fn`
    *  issues synchronously is held: a write after an `await` goes on its own. */
   private txScope<T>(fn: () => T): T {
     if (this.txOut) return fn();
@@ -4539,6 +4538,7 @@ export class MeshPeer implements PeerCore {
     const col = this.collections.get(rtype);
     col?.replica.forget(id, { origin: this.id, channel: col.baseOf(id) });
     this.indexRemove(id, rtype);
+    if (rtype === MAILBOX_RTYPE) this.mail.unloaded(id);
   }
 
   lazyRead(id: string): void {
@@ -5261,7 +5261,6 @@ export class MeshPeer implements PeerCore {
         this.sendRosters();
         this.admitPending();
         this.revalidateInSubs();
-        this.mail.recheck();
       }
     } finally {
       this.flushingGrants = false;
@@ -9549,7 +9548,7 @@ export class MeshPeer implements PeerCore {
   }
 
   /** Subscribers whose interest covers document (col, id); with `layer` (a
-   *  layer's channel, or a command's), that too. */
+   *  layer's channel), that too. */
   private recipients(
     col: AnyCollection,
     id: string,
@@ -9792,7 +9791,7 @@ export class MeshPeer implements PeerCore {
   }
 
   /** Does `sub` ask for what is on `channel` beside the documents themselves
-   *  (a layer, commands)? The documents it always gets. */
+   *  (a layer)? The documents it always gets. */
   private channelOk(sub: SubScope, channel: string): boolean {
     const selected = sub.channels;
     return !selected?.length || selected.includes(channel);
@@ -9847,9 +9846,9 @@ export class MeshPeer implements PeerCore {
   // --- sibling links: no documents ---------------------------------------------------------
   //
   // Decided (user, 2026-12-25): a direct link between two tabs of one server
-  // carries what isn't a document (layers, commands, replies, blobs), and the
+  // carries what isn't a document (lossy layers, blobs), and the
   // frames of a stream: writes to a document on a lossy channel that both
-  // have. Documents keep going through the server. Both ends enforce it.
+  // have. Documents and mail keep going through the server. Both ends enforce it.
 
   /** May `env` take a sibling link? */
   private isDirect(env: OpEnvelope): boolean {
@@ -9879,7 +9878,7 @@ export class MeshPeer implements PeerCore {
         return ops.length === msg.ops.length ? msg : { ...msg, ops };
       }
       case 'sub_ok':
-        // The subscription itself (its layers and commands) stands;
+        // The subscription itself (its layers) stands;
         // its documents come from the server, and so does any claim that a
         // snapshot is complete.
         return { ...msg, docs: [], tombstones: [], complete: [] };

@@ -305,7 +305,7 @@ describe('a mailbox somewhere else', () => {
     h['transmit']('S', {
       t: 'mail',
       to: 'S#t1',
-      from: 'S',
+      from: 'S#t2',
       box: 'box',
       body: { k: 'wait', name: 'x' },
     });

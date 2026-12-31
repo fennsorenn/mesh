@@ -27,7 +27,7 @@ import { channelName, MESSAGE_CHANNELS } from './channels.js';
 import type { ModelDecl, StoreView, WriteHandle, WriteOutcome } from './collection.js';
 import { HOME_RTYPE } from './home.js';
 import type { ModelClass, ModelFields } from './model.js';
-import { randomUUID, type HLC, type NodeRef } from './sync.js';
+import { participantServer, randomUUID, type HLC, type NodeRef } from './sync.js';
 import type { MailBody, MailMsg } from './wire.js';
 
 /** The built-in document type of a mailbox. */
@@ -301,6 +301,7 @@ export function soundMail({ to, from, box, body, skew }: MailMsg): boolean {
       return text(body.name) && seq(body.at);
     case 'wait':
     case 'unsub':
+    case 'ended':
       return text(body.name);
     default:
       return body.k === 'again' || body.k === 'off' || body.k === 'away';
@@ -354,6 +355,9 @@ interface Position extends StoredPosition {
   sent: number;
   /** Since when its subscriber is away. */
   away?: number;
+  /** Since when no grant lets its subscriber read. It is kept a while: a server
+   *  that comes back says again what its tabs may do. */
+  barred?: number;
 }
 
 interface Waiter {
@@ -388,6 +392,17 @@ interface Sub {
   running: { seq: number; finished: boolean }[];
 }
 
+/** The lowest number a message gets that comes at `t`. They go by time, so that
+ *  they go on where they were when a restart forgot the queue. */
+const numberAt = (t: number): number => Math.floor(t) * 1000;
+
+/** When a position ends by itself. */
+const goes = ({ away, barred, keepMs }: Position): number =>
+  Math.min(
+    away === undefined || keepMs === null ? Infinity : away + keepMs,
+    barred === undefined ? Infinity : barred + POSITION_KEEP_MS
+  );
+
 const keyOf = (...parts: string[]): string => parts.join('\0');
 const errText = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
@@ -400,8 +415,7 @@ export class Mailboxes {
   private readonly asking = new Map<string, { by: string; until: number }>();
 
   private readonly subs = new Map<string, Sub>();
-  /** Subscriptions ended while their mailbox's home was away: told once it is
-   *  back. */
+  /** Subscriptions that ended and whose mailbox's home hasn't said it knows. */
   private readonly ending = new Map<string, { box: string; name: string; home: string }>();
   private readonly acks = new Map<
     string,
@@ -593,14 +607,11 @@ export class Mailboxes {
       if (this.subs.get(key) !== sub) return;
       this.subs.delete(key);
       signal?.removeEventListener('abort', unsubscribe);
-      const to = sub.asked;
       sub.state = 'offline';
-      if (to !== undefined && !this.tell(to, box, { k: 'unsub', name: name! }))
-        this.ending.set(key, { box, name: name!, home: to });
+      this.end(sub);
     };
     if (!signal?.aborted && !this.closed) {
       this.subs.set(key, sub);
-      this.ending.delete(key);
       signal?.addEventListener('abort', unsubscribe, { once: true });
       this.ask(sub);
     }
@@ -612,11 +623,25 @@ export class Mailboxes {
     };
   }
 
+  /** Have the home `sub` was asked of forget it. */
+  private end({ asked: home, box, name }: Sub): void {
+    if (home === undefined) return;
+    this.ending.set(keyOf(home, box, name), { home, box, name });
+    this.tell(home, box, { k: 'unsub', name });
+  }
+
+  /** Say again what has ended (at `home`), before anything is asked for. */
+  private endAgain(home?: string): void {
+    for (const e of this.ending.values())
+      if (home === undefined || e.home === home)
+        this.tell(e.home, e.box, { k: 'unsub', name: e.name });
+  }
+
   /** Subscribe `sub` where its mailbox is, or say again how far it is. */
   private ask(sub: Sub): void {
     const to = sub.home ?? this.net.homeOf(sub.box);
     if (sub.asked !== undefined && sub.asked !== to) {
-      this.tell(sub.asked, sub.box, { k: 'unsub', name: sub.name });
+      this.end(sub);
       sub.after = sub.done = 0;
       sub.running = [];
     }
@@ -635,9 +660,7 @@ export class Mailboxes {
 
   /** A link came up. */
   linkUp(): void {
-    for (const [key, e] of [...this.ending])
-      if (this.tell(e.home, e.box, { k: 'unsub', name: e.name }))
-        this.ending.delete(key);
+    this.endAgain();
     for (const sub of this.subs.values())
       if (sub.asked !== this.net.id) this.ask(sub);
   }
@@ -750,8 +773,11 @@ export class Mailboxes {
       case 'sub':
         return this.loaded(box, () => this.handleSub(from, box, body));
       case 'unsub':
-        this.waiting.get(box)?.delete(keyOf(from, body.name));
-        return this.endPosition(this.boxes.get(box), keyOf(from, body.name));
+        return this.loaded(box, () => {
+          this.waiting.get(box)?.delete(keyOf(from, body.name));
+          this.endPosition(this.hosted(box)?.box, keyOf(from, body.name));
+          this.tell(from, box, { k: 'ended', name: body.name });
+        });
       case 'done': {
         const b = this.boxes.get(box);
         const p = b?.positions.get(keyOf(from, body.name));
@@ -768,8 +794,12 @@ export class Mailboxes {
             if (p.peer === from) this.wentAway(p);
         return;
       // To who sent or subscribed:
+      case 'ended':
+        this.ending.delete(keyOf(from, box, body.name));
+        return;
       case 'again':
       case 'off':
+        if (body.k === 'again') this.endAgain(from);
         for (const sub of this.subs.values())
           if (sub.asked === from && (!box || sub.box === box))
             if (body.k === 'again') this.ask(sub);
@@ -923,9 +953,7 @@ export class Mailboxes {
     }
     const now = this.net.now();
     const mail: StoredMail = {
-      // The numbers go on where they were after a restart that forgot the
-      // queue: time does.
-      seq: Math.max(box.last + 1, now),
+      seq: Math.max(box.last + 1, numberAt(now)),
       id: body.id,
       by: from,
       at: now,
@@ -967,13 +995,16 @@ export class Mailboxes {
     const h = this.hosted(id);
     const key = keyOf(from, body.name);
     if (!h || h.doc.type !== body.type || !this.mayRead(from, h.doc)) {
-      if (h) this.endPosition(h.box, key);
+      const p = h?.box.positions.get(key);
+      if (p) this.bar(p);
       return this.hold(id, { peer: from, name: body.name });
     }
     this.waiting.get(id)?.delete(key);
     const { box, doc } = h;
     // Numbers this queue can't have given: it started over.
-    const anew = body.after > Math.max(box.last, this.net.now());
+    const anew = body.after > Math.max(box.last, numberAt(this.net.now()));
+    // What comes next is news to it.
+    if (!anew) box.last = Math.max(box.last, body.after);
     const done = anew ? 0 : body.done;
     let p = box.positions.get(key);
     if (!p) {
@@ -981,7 +1012,7 @@ export class Mailboxes {
       box.positions.set(key, p);
     }
     p.keepMs = body.keepMs;
-    p.away = undefined;
+    p.away = p.barred = undefined;
     p.seq = Math.max(p.seq, done);
     p.sent = Math.max(p.seq, anew ? 0 : body.after);
     this.savePosition(box, p);
@@ -1003,8 +1034,9 @@ export class Mailboxes {
     const doc = this.net.doc(box.id);
     if (!doc || p.away !== undefined) return;
     const now = this.net.now();
-    for (const m of box.queue) {
-      if (m.seq <= p.sent) continue;
+    let i = box.queue.length;
+    while (i > 0 && box.queue[i - 1].seq > p.sent) i--;
+    for (const m of box.queue.slice(i)) {
       if (this.ends(m, doc) <= now) continue;
       if (!this.hand(box, p, m, false)) return;
       p.sent = m.seq;
@@ -1035,7 +1067,7 @@ export class Mailboxes {
     p.seq = seq;
     this.savePosition(box, p);
     const doc = this.net.doc(box.id);
-    if (doc) this.trim(box, doc);
+    if (doc?.timeoutMs === null) this.trim(box, doc);
   }
 
   private savePosition(box: Box, p: Position): void {
@@ -1066,7 +1098,13 @@ export class Mailboxes {
   private wentAway(p: Position): void {
     if (p.away !== undefined) return;
     p.away = this.net.now();
-    if (p.keepMs !== null) this.arm(p.away + p.keepMs);
+    this.arm(goes(p));
+  }
+
+  private bar(p: Position): void {
+    p.barred ??= this.net.now();
+    this.wentAway(p);
+    this.arm(goes(p));
   }
 
   private endPosition(box: Box | undefined, key: string): void {
@@ -1115,7 +1153,8 @@ export class Mailboxes {
     });
   }
 
-  /** Something in the tree changed: look again, once it is all in. */
+  /** Something in the tree changed, a grant of ours maybe: look again, once it is
+   *  all in. */
   changed(): void {
     if (this.looking || this.closed) return;
     if (!this.boxes.size && !this.waiting.size && !this.subs.size) return;
@@ -1124,6 +1163,11 @@ export class Mailboxes {
       this.looking = false;
       if (!this.closed) this.recheck();
     });
+  }
+
+  /** Mailbox `id` isn't in memory any more (it wasn't `busy`). */
+  unloaded(id: string): void {
+    this.boxes.delete(id);
   }
 
   /** Mailbox `id` was removed, and its queue goes with it. */
@@ -1146,15 +1190,19 @@ export class Mailboxes {
     for (const box of [...this.boxes.values()]) {
       const h = this.hosted(box.id);
       if (!h) {
-        // Not in memory any more, or in another home.
+        // In another home.
         this.boxes.delete(box.id);
         for (const p of box.positions.values()) this.hold(box.id, p);
         continue;
       }
-      for (const [key, p] of [...box.positions])
-        if (!this.mayRead(p.peer, h.doc)) {
-          this.hold(box.id, p);
-          this.endPosition(box, key);
+      for (const p of box.positions.values())
+        if (this.mayRead(p.peer, h.doc)) p.barred = undefined;
+        else if (p.barred === undefined) {
+          // Its server isn't linked, to say what it may.
+          const server = participantServer(p.peer);
+          if (!this.here(server) && this.mayRead(server, h.doc)) continue;
+          if (p.away === undefined) this.hold(box.id, p);
+          this.bar(p);
         }
       this.trim(box, h.doc);
     }
@@ -1199,9 +1247,8 @@ export class Mailboxes {
       else this.arm(a.until);
     for (const box of this.boxes.values()) {
       for (const [key, p] of [...box.positions]) {
-        if (p.away === undefined || p.keepMs === null) continue;
-        if (p.away + p.keepMs <= now) this.endPosition(box, key);
-        else this.arm(p.away + p.keepMs);
+        if (goes(p) <= now) this.endPosition(box, key);
+        else this.arm(goes(p));
       }
       const doc = this.net.doc(box.id);
       if (doc) this.trim(box, doc);
