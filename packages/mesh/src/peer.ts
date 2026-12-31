@@ -1325,7 +1325,7 @@ export class MeshPeer implements PeerCore {
   // { before, after } entry (see localWrite). `undo()` re-emits the inverse as
   // a fresh committed write — so propagation, persistence, and collaboration-
   // safety fall out of the normal write path + HLC LWW, with no bespoke
-  // protocol. Preview/ephemeral writes are never logged (the commit is the
+  // protocol. Writes to other channels are never logged (the commit is the
   // action boundary), so gizmo-drag coalescing is a non-issue.
 
   /** Run `fn`, grouping every committed write it issues into ONE set: one
@@ -8393,8 +8393,8 @@ export class MeshPeer implements PeerCore {
   private isDirect(env: OpEnvelope): boolean {
     return (
       !env.v ||
-      env.op === 'layer' ||
-      (this.channels.get(env.ch)?.transport === 'lossy' && this.isValue(env))
+      (this.channels.get(env.ch)?.transport === 'lossy' &&
+        (env.op === 'layer' || this.isValue(env)))
     );
   }
 

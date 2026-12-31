@@ -81,7 +81,7 @@ export function useMeshSelector<T extends object, R>(
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
-/** One document, overlay-aware; re-renders on any change to it. */
+/** One document with its layers; re-renders on any change to it. */
 export function useMeshDoc<T extends object>(
   col: Collection<T>,
   id: string
