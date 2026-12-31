@@ -64,7 +64,9 @@ export interface TableMapping {
 }
 
 /** A type the app stores itself, e.g. in several tables. What it is given it
- *  has to give back. In the transaction of the set (`db` is its connection). */
+ *  has to give back. In the transaction of the set: `db` is its connection as
+ *  the app gave it, so parameters are written as that database wants them
+ *  (`$1` with PostgreSQL). */
 export interface OwnMapping<Db extends Connection = Connection> {
   model: ModelClass;
   load(id: string, db: Db): Doc | undefined | Promise<Doc | undefined>;

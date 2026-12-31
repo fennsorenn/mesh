@@ -61,7 +61,7 @@ export class Clip {
   @field('string') name?: string;
   @field('json') keys?: Record<string, number>;
 }
-@model('mount', { parents: ['project', 'home'] })
+@model('mount', { parents: ['project', 'scene', 'home'] })
 export class Mount {
   @field('string') id!: string;
   @field('string') home!: string;
@@ -70,7 +70,11 @@ export class Mount {
     return { home: m.home, root: { rtype: 'project', id: m.root } };
   }
 }
-@model('cue', { message: true, channels: ['committed'], parents: ['project'] })
+@model('cue', {
+  message: true,
+  channels: ['committed'],
+  parents: ['project', 'scene'],
+})
 export class Cue {
   @field('string') id!: string;
   @field('number') n!: number;
@@ -144,14 +148,18 @@ export const TABLES: (TableMapping | OwnMapping<any>)[] = [
   { model: Node, table: 'nodes', parent: 'parent_id' },
   clips,
 ];
+/** (Not of the adapter: see `clips`.) */
+export const CLIP_TABLES = [
+  `CREATE TABLE IF NOT EXISTS clips (id TEXT PRIMARY KEY, name TEXT)`,
+  `CREATE TABLE IF NOT EXISTS clip_keys (clip TEXT REFERENCES clips(id) ON DELETE CASCADE, name TEXT, at REAL)`,
+];
 /** As an app has them: with foreign keys that take rows along. */
 const APP_TABLES = [
   `CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL)`,
   `CREATE TABLE scenes (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
      sort_key TEXT NOT NULL, name TEXT, hidden INTEGER, w REAL, look TEXT)`,
   `CREATE TABLE nodes (id TEXT PRIMARY KEY, rtype TEXT NOT NULL, parent_id TEXT, name TEXT, at TEXT, power REAL)`,
-  `CREATE TABLE clips (id TEXT PRIMARY KEY, name TEXT)`,
-  `CREATE TABLE clip_keys (clip TEXT REFERENCES clips(id) ON DELETE CASCADE, name TEXT, at REAL)`,
+  ...CLIP_TABLES,
 ];
 
 export type Kind = 'json' | 'typed';
@@ -204,8 +212,10 @@ export class Disk {
         this.exec(sql, params);
       },
       query: async (sql: string, params: readonly unknown[]) => {
-        await later();
-        return this.read(sql, params);
+        await new Promise((r) => setImmediate(r));
+        const rows = this.read(sql, params);
+        await this.slow;
+        return rows;
       },
     };
     const alone = <T>(fn: () => Promise<T>): Promise<T> => {

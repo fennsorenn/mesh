@@ -12,6 +12,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { shareIdFor, type MeshPeer, type WriteHandle } from '@fennsorenn/mesh';
 import {
   at,
+  CLIP_TABLES,
   Disk,
   Net,
   plain,
@@ -23,6 +24,7 @@ import {
   type Way,
 } from './rig.js';
 import type { AsyncDatabase, Row } from '../src/sql.js';
+import type { AsyncStorage } from '../src/storage.js';
 
 const env = process.env;
 const FROM = Number(env.FUZZ_FROM ?? 1);
@@ -328,6 +330,7 @@ async function run(seed: number, disk: Disk): Promise<void> {
     const before = await whole(s.peer);
     await s.stored();
     // Nothing was lost on the way, what is not in memory included.
+    expect((s.storage as AsyncStorage).failedSets ?? 0).toBe(0);
     expect(diff(before.parents, tree), `seed ${seed}, told`).toEqual([]);
     net.cut('S', 'H');
     net.cut('S', 'S#t');
@@ -388,12 +391,17 @@ describe.runIf(env.FUZZ_PG)('random work on PostgreSQL', () => {
   const pg = env.FUZZ_PG ? createRequire(env.FUZZ_PG_MODULE!)('pg') : undefined;
   const pool = pg && new pg.Pool({ connectionString: env.FUZZ_PG, max: 4 });
   afterAll(() => pool?.end());
+  /** (`clips` in the rig writes its statements for SQLite.) */
+  const own = (sql: string) => {
+    let n = 0;
+    return sql.replace(/\?/g, () => `$${++n}`);
+  };
   const on = (c: {
     query(sql: string, p?: unknown[]): Promise<{ rows: Row[] }>;
   }) => ({
-    run: (sql: string, p: readonly unknown[]) => c.query(sql, [...p]),
+    run: (sql: string, p: readonly unknown[]) => c.query(own(sql), [...p]),
     query: async (sql: string, p: readonly unknown[]) =>
-      (await c.query(sql, [...p])).rows,
+      (await c.query(own(sql), [...p])).rows,
   });
   const db: AsyncDatabase = pool && {
     ...on(pool),
@@ -411,7 +419,7 @@ describe.runIf(env.FUZZ_PG)('random work on PostgreSQL', () => {
       }
     },
   };
-  /** (Its tables are made by the adapter itself, all from the models.) */
+  /** (Its tables are made by the adapter, but for those it isn't told of.) */
   class PgDisk extends Disk {
     override driver() {
       return db;
@@ -429,7 +437,7 @@ describe.runIf(env.FUZZ_PG)('random work on PostgreSQL', () => {
       const disk = new PgDisk('json', 'async');
       (disk as { kind: Kind }).kind = kind;
       disk.schema = async (sql) => {
-        for (const x of sql) await pool.query(x);
+        for (const x of [...CLIP_TABLES, ...sql]) await pool.query(x);
       };
       try {
         await run(seed, disk);

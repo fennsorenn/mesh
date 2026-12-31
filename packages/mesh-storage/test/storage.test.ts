@@ -195,6 +195,28 @@ describe.each(ways)('%s, %s', (kind, way) => {
       expect(has(t, 'project', 'p1')).toBe(true);
     });
 
+    it('forgets a document whose save was undone', async () => {
+      await tree(s);
+      const nodes = col(s.peer, 'node');
+      nodes.create(
+        { id: 'n9', name: 'u' },
+        {
+          ...at('scene', 's1'),
+          channel: 'tick',
+        }
+      );
+      await acked(nodes.save('n9'));
+      await s.stored();
+      expect(row(disk, 'n9')).toBeDefined();
+      s.peer.undo();
+      await vi.waitFor(() => expect(nodes.isSaved('n9')).toBe(false));
+      await s.stored();
+      expect(has(s.peer, 'node', 'n9')).toBe(true);
+      expect(row(disk, 'n9')).toBeUndefined();
+      if (kind === 'typed')
+        expect(disk.rows(`SELECT id FROM nodes WHERE id = 'n9'`)).toEqual([]);
+    });
+
     it('does not store what is not saved, nor a tab’s own documents', async () => {
       await tree(s);
       const before = docsOf(disk).length;
@@ -475,6 +497,29 @@ describe.each(ways)('%s, %s', (kind, way) => {
       expect(row(disk, 'k1')!.removed_at).toBeNull();
     });
 
+    it('takes stored mail along, and counts as newer than all it takes', async () => {
+      await tree(s);
+      const box = s.peer.mailboxes.create(Cue, {
+        ...at('scene', 's1'),
+        channel: 'committed',
+      });
+      await box.ack;
+      await acked(s.peer.mailboxes.open(Cue, box.id).send({ n: 1 }));
+      s = await again(s, disk);
+      expect(disk.rows('SELECT * FROM mesh_mail')).toHaveLength(1);
+      // Written by someone whose clock is ahead.
+      const late = JSON.parse(row(disk, 'n3')!.meta);
+      late.v.t += 1e9;
+      disk.raw
+        .prepare('UPDATE mesh_docs SET meta = ? WHERE id = ?')
+        .run(JSON.stringify(late), 'n3');
+      await acked(col(s.peer, 'project').remove('p1'));
+      await s.stored();
+      expect(has(s.peer, 'scene', 's1')).toBe(false);
+      expect(disk.rows('SELECT * FROM mesh_mail')).toEqual([]);
+      expect(JSON.parse(row(disk, 'n3')!.meta).v).toEqual(late.v);
+    });
+
     it('leaves what was moved out just before', async () => {
       await tree(s);
       s.peer.batch(() => {
@@ -564,6 +609,21 @@ describe.each(ways)('%s, %s', (kind, way) => {
       await s.stored();
       expect(doc(s.peer, 'scene', 'hs')).toMatchObject({ name: 'S3' });
       expect(row(disk, 'hs2')).toMatchObject({ share: SHARE });
+    });
+
+    it('is known at once after a restart, wherever it is mounted', async () => {
+      await tree(s);
+      await acked(
+        s.peer.collection('mount').move('m', at('scene', 's1') as never)
+      );
+      await s.stored();
+      await restart();
+      expect(s.peer.mountsOf(SHARE)).toEqual([{ rtype: 'mount', id: 'm' }]);
+      expect(has(s.peer, 'scene', 'hs')).toBe(true);
+      // Its unit isn't all here for that.
+      expect(has(s.peer, 'node', 'n1')).toBe(false);
+      await load(s.peer, 'node', 'n1');
+      expect(has(s.peer, 'node', 'n1')).toBe(true);
     });
 
     it('removed there, leaves no trace here', async () => {
@@ -870,14 +930,23 @@ describe('an asynchronous database', () => {
     expect(doc(s.peer, 'node', 'n1')).toMatchObject({ name: 'late' });
     s = await again(s, disk);
     let go!: () => void;
-    disk.slow = new Promise((r) => (go = r));
+    const asked = async (sql: string) => {
+      while (!disk.log.slice(from).some((l) => l.startsWith(sql)))
+        await new Promise((r) => setImmediate(r));
+    };
+    const from = disk.log.length;
     const loading = load(s.peer, 'scene', 's1');
+    await asked('WITH RECURSIVE up');
+    disk.slow = new Promise((r) => (go = r));
+    await asked('WITH RECURSIVE down');
+    // (All of the answer is on its way.)
     const removed = s.peer.collection('project').remove('p1');
     disk.slow = undefined;
     go();
     await loading;
     await acked(removed);
     await s.stored();
+    expect(error).not.toHaveBeenCalled();
     expect(has(s.peer, 'scene', 's1')).toBe(false);
     expect(has(s.peer, 'node', 'n1')).toBe(false);
   });
