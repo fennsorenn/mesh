@@ -225,8 +225,9 @@ export interface Grant {
   types: readonly string[];
   rights: Rights;
   /** The grantee's public key (signing.ts): what it, and whatever a server
-   *  says of its tabs, is checked with. Without one it is the key the grantee
-   *  shows on its link. */
+   *  says of its tabs, is checked with. Left out for a server, the issuer
+   *  writes in the one it shows on its first direct link; from then on no
+   *  other counts. */
   key?: string;
   /** Id of the grant (issued to `issuer`, by someone else) this one narrows. */
   narrows?: string;

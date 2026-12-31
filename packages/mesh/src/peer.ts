@@ -1044,14 +1044,17 @@ export class MeshPeer implements PeerCore {
    *  (grant.ts): writing one through `collection('grant')` does the same. */
   readonly grants = {
     /** Issue a grant (issuer: this peer): writes its document. A grant with
-     *  the id of one already issued replaces it; one that says the same
-     *  writes nothing. Returns the id. Throws if it is no valid grant (a type
-     *  nobody declared, say). */
+     *  the id of one already issued replaces it, but keeps the key of the
+     *  same grantee unless it names one; one that says the same writes
+     *  nothing. Returns the id. Throws if it is no valid grant (a type nobody
+     *  declared, say). */
     grant: (g: GrantInput): string => {
       const col = this.collection(GRANT_RTYPE);
       const id = g.id ?? uuid();
+      const had = col.replica.raw(id) as GrantDoc | undefined;
+      const key = g.key ?? (had?.grantee === g.grantee ? had.key : undefined);
       const doc = Object.fromEntries(
-        Object.entries({ ...g, id, issuer: this.id }).filter(
+        Object.entries({ ...g, id, issuer: this.id, key }).filter(
           ([, v]) => v !== undefined
         )
       ) as GrantDoc;
@@ -1059,7 +1062,10 @@ export class MeshPeer implements PeerCore {
       if (why) throw new Error(`grant '${id}': ${why}`);
       if (deepEqual(col.replica.raw(id), doc)) return id;
       col.set(id, '', doc, { undo: false });
-      if (!deepEqual(col.replica.raw(id), doc))
+      // (It may have got its key already: pinKeys.)
+      const now = col.replica.raw(id) as GrantDoc | undefined;
+      if (doc.key === undefined && now?.key !== undefined) doc.key = now.key;
+      if (!deepEqual(now, doc))
         throw new Error(`grant '${id}' could not be written`);
       return id;
     },
@@ -3594,10 +3600,20 @@ export class MeshPeer implements PeerCore {
     if (had && (!want || !same)) had.handle.unsubscribe();
   }
 
-  /** Why this peer can't issue `g`, if it can't. */
-  private grantRefusal(g: Partial<Record<keyof Grant, unknown>>) {
+  /** Why this peer can't issue `g`, if it can't. `was`: the grant it changes,
+   *  which may name types the app has dropped since. */
+  private grantRefusal(
+    g: Partial<Record<keyof Grant, unknown>>,
+    was?: GrantDoc
+  ) {
     if (this.grantStore.isDerived(String(g.id))) return 'the id is the mesh\'s';
-    return grantProblem(g, (t) => this.collections.has(t));
+    return grantProblem(
+      g,
+      (t) =>
+        this.collections.has(t) ||
+        t === was?.root.rtype ||
+        !!was?.types.includes(t)
+    );
   }
 
   /** PeerCore: grant document `id` was written, or went. The ones of this
@@ -3857,7 +3873,10 @@ export class MeshPeer implements PeerCore {
     const candidate = this.composeCandidate(col, op, id, path, data, cur);
     if (candidate === undefined) return undefined;
     if (col.rtype === GRANT_RTYPE && base.decides && !base.hydrate) {
-      const why = this.grantRefusal(candidate as Partial<GrantDoc>);
+      const why = this.grantRefusal(
+        candidate as Partial<GrantDoc>,
+        cur as GrantDoc | undefined
+      );
       if (why) throw new Error(why);
     }
     const validated = col.validateDoc(
@@ -4455,6 +4474,27 @@ export class MeshPeer implements PeerCore {
     ];
   }
 
+  /** Write the key a server shows on its link into the grants for it that name
+   *  none: from its first direct link on, it is known by that key. One that
+   *  another grant for it contradicts isn't taken. */
+  private pinKeys(): void {
+    for (const g of this.grantStore.list()) {
+      const { grantee } = g;
+      if (
+        g.key !== undefined ||
+        this.grantStore.isDerived(g.id) ||
+        grantee === this.upstream ||
+        isClientParticipant(grantee) ||
+        !this.links.has(grantee)
+      )
+        continue;
+      const key = this.keyRing.shownBy(grantee);
+      const named = this.namedKeys(grantee);
+      if (key === undefined || (named.length && !named.includes(key))) continue;
+      this.collection(GRANT_RTYPE).set(g.id, 'key', key, { undo: false });
+    }
+  }
+
   /** State which key our tab `tab` has, if that is due: it is new, or the last
    *  statement is half over. Returns whether it did. */
   private stateKey(tab: string): boolean {
@@ -4555,6 +4595,7 @@ export class MeshPeer implements PeerCore {
       while (this.grantsDue) {
         // Which `via:` grants there are depends on the others.
         this.renarrowForTabs();
+        this.pinKeys();
         this.grantsDue = false;
         for (const peer of this.links.keys()) this.deliverGrants(peer);
         this.sendKeys();
@@ -5263,8 +5304,21 @@ export class MeshPeer implements PeerCore {
     this.notifyStatus();
   }
 
+  /** Say so when `peer` shows another key than our grants for it name: what it
+   *  writes here will be refused. */
+  private warnOtherKey(peer: string): void {
+    const key = this.keyRing.shownBy(peer);
+    const named = this.namedKeys(peer);
+    if (named.length && !named.includes(key ?? ''))
+      console.warn(
+        `[mesh] ${peer} shows another key than its grants name: its writes are refused (a server keeps its key pair in identity.keys)`
+      );
+  }
+
   private openLink(peerId: string, link: PeerLink): void {
     this.links.set(peerId, link);
+    this.batchGrants(() => this.pinKeys());
+    this.warnOtherKey(peerId);
     this.startClockSync(peerId);
     this.keysSent.delete(peerId);
     if (this.isOwnParticipant(peerId)) this.stateKey(peerId);

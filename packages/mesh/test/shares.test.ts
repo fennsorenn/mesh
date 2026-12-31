@@ -42,6 +42,7 @@ describe('share documents from grant delivery', () => {
             types: ['doc'],
             rights: ALL,
             offer: { name: 'space', kind: 'scene' },
+            key: x.s.keys.public,
           },
         ],
         offer: { name: 'space', kind: 'scene' },

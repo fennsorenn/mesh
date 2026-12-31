@@ -1850,9 +1850,21 @@ state, snapshots) signed by it, and whether lossy values are.
   made new for each instance, which is right for a tab. A server others name by
   key stores its pair and passes it in.
 - **Whose key is whose.** A grant names its grantee's (`Grant.key`), and that
-  one alone counts. Without one it is the key the grantee showed in the version
-  message of its link, so who it is rests on the transport (*inferred*). A server
-  uses the key each of its tabs showed.
+  one alone counts. Issued to a server without one, it gets the key that server
+  shows on its first direct link (`pinKeys`; **decided**, user, 2026-12-31:
+  trust on first use), at once if it is linked already. The key is written into
+  the grant document, so it is stored with it. Nothing passed on by others pins:
+  only the version message of a direct link does, and not if another grant for
+  the same server names a different key. From then on what is signed with another
+  key is refused (`bad-signature`), and the issuer warns when a link shows one.
+  So **a server that gets grants from others has to store its key pair** and
+  pass it in (`identity.keys`): with a new pair after a restart its writes are
+  refused until the issuer takes the old key off (writing the grant document
+  without it; the next key shown is pinned). `grants.grant` with the id of an
+  issued grant keeps the key while the grantee is the same. *Inferred*: grants
+  to a tab aren't pinned (its server states its key, a new one per start), and
+  one to `'*'` can't be: a server that only such a grant covers counts by the key
+  it shows. A server uses the key each of its tabs showed.
 - **Statements** (`KeyStatement`, message `keys`). For everyone else, a tab's
   server signs "this tab has this key", with the time of issue and an end one
   hour on, renewed at half of that while the tab is linked. A peer takes one from
