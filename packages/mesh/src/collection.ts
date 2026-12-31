@@ -304,6 +304,8 @@ export interface PeerCore {
   /** A stamped change to (rtype, id) was applied here (see
    *  `MeshPeer` OutSub.touched). */
   noteTouched(rtype: string, id: string): void;
+  /** Document `change.id` changed here, and its observers hear of it now. */
+  noteChanged(rtype: string, change: AppliedChange<any>): void;
   indexUpsert(rtype: string, id: string, place: Place): void;
   /** Before document (rtype, id) goes to `place`: when that changes its
    *  parent here, what to call once it is there. */
@@ -1055,6 +1057,7 @@ export class Collection<T extends object> {
   /** @internal Notify observers of a (possibly restored) change. `preChain`:
    *  `id` and its ancestors before the change, when it changed them. */
   notify(change: AppliedChange<T>, preChain?: string[]): void {
+    this.peer.noteChanged(this.rtype, change);
     if (this.asInstances && change.doc !== undefined)
       change = { ...change, doc: this.out(change.doc) };
     for (const col of [this, ...this.bases]) col.tell(change, preChain);

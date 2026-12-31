@@ -888,6 +888,10 @@ export class MeshPeer implements PeerCore {
         // (see egress), so it may fetch what they reference too.
         canRead: (p, rtype, id) =>
           this.grantorOfWrite(p, rtype, id) || this.readable(p, rtype, id),
+        keeps: (p, rtype, id) => {
+          const home = this.homeKey(rtype, id);
+          return home !== undefined && this.speaksFor(p, home);
+        },
         now: () => this.now(),
         uuid,
       },
@@ -4924,6 +4928,7 @@ export class MeshPeer implements PeerCore {
     const col = this.collections.get(rtype);
     col?.replica.forget(id, { origin: this.id, channel: col.baseOf(id) });
     this.indexRemove(id, rtype);
+    this.blobService.noteUnloaded(id);
     if (rtype === MAILBOX_RTYPE) this.mail.unloaded(id);
   }
 
@@ -6483,6 +6488,7 @@ export class MeshPeer implements PeerCore {
     this.reconcileInterests();
     this.linkChanged(peerId);
     this.mailLink(peerId, true);
+    this.blobService.peerLinked(peerId);
     this.notifyStatus();
   }
 
@@ -10603,6 +10609,16 @@ export class MeshPeer implements PeerCore {
       else mail.changed();
     });
     return mail;
+  }
+
+  /** PeerCore: keeps the blobs that saved documents of our home refer to. */
+  noteChanged(rtype: string, c: AppliedChange<any>): void {
+    const col = this.collections.get(rtype);
+    if (!col?.stores || c.op === 'layer') return;
+    const ref = { rtype, id: c.id };
+    const saved = col.replica.has(c.id) && col.isSaved(c.id);
+    if (saved && this.homeKey(col.rtype, c.id) !== this.id) return;
+    this.blobService.noteDoc(ref, saved ? col.replica.raw(c.id) : undefined);
   }
 
   /** Where a message to or from a mailbox goes next: between two tabs, always
