@@ -25,6 +25,10 @@ a layer of a document. See [Channels and layers](#channels-and-layers).
 a package of their own, and what the core tells and asks them. See [Storage
 adapters](#storage-adapters).
 
+**0.4, phase M11 (WIP, on `feature/mesh-0.4-converge`):** linked peers compare what
+they hold and repair what differs. Nothing is built yet. See [Repair by
+comparison](#repair-by-comparison-wip).
+
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
 whitelist grants checked per document at one egress point, and an ack lifecycle
@@ -2892,7 +2896,7 @@ B#t in one batch: n23 below n14, s24 after n14; A removes n14; B#t creates s24 a
 With layers, about 1 run in 160 at 15 to 60 steps ends with one peer missing or
 keeping one layer value or non-saved document until the next write or snapshot,
 and with links that drop about 1 in 8. `divergences.test.ts` holds the known
-ones as scripts that are expected to fail, for 0.4 M11 (repair on reconnect).
+ones as scripts that are expected to fail, for 0.4 M11 ([repair by comparison](#repair-by-comparison-wip)).
 
 **Known gap** (seed 94016 with 15 steps and `TWO_FUZZ_DROPS=ab`; 1 of 480 seeds
 run with link drops): B's tab creates a document without an ack below a node
@@ -2927,6 +2931,44 @@ been done: `expirePending` doesn't call `replayRefused`.
 home that is already on its way when the last mount of its share goes stays in this
 server's memory until a restart. A todo in `divergences.test.ts`. It is the first limit
 named under [Dropping a subtree](#dropping-a-subtree-formerly-meshpeerevict).
+
+### Repair by comparison (WIP)
+
+0.4, phase M11. Nothing is built yet; this is what is **decided** (supervising
+session, 2027-01-01). The phase is to close the known gaps above.
+
+- **When.** Two linked peers compare what they hold on reconnect, again once a server
+  has itself caught up with the home, and on a live link once it was quiet after
+  changes (default about 2 s, configurable). Nothing is sent while nothing changes.
+- **How.** One hash per subscription. If it differs, a list of document ids with a
+  short hash each. Then only the documents that differ.
+- **Cost.** The short hash per document is kept and updated on write. The hashes are
+  combined independently of order, so a quiet check doesn't rehash every document.
+  What a receiver may see under partial grants is a filter over them.
+- **What the hash covers.** Stamps, not values: of the document, its fields, its place
+  and its layers, plus parent, order and base channel.
+- **Quiet is judged per document.** One that is still changing (a runtime value that
+  streams) is left out of the comparison and doesn't keep the others from it.
+- **Unsaved values** (`preview` and `runtime` layers). A peer sends again the values and
+  clears that it wrote itself and still holds, if they are newer by stamp. The home
+  checks grants as usual and passes them on. What it refuses is dropped at the writer.
+- **Saved writes** keep their ack and timeout rules, and the home decides.
+- **Repairs stay visible.** Every comparison that finds a difference is counted,
+  reported at debug level and exposed for tests. The tests of the known divergences
+  assert both that the state heals and that the cause is recorded.
+- **Not differences between peers**, so they need fixes of their own: the `id-in-use`
+  throw in the ack handler, the redo step an undo keeps when it times out, and
+  documents left below a parent that is gone.
+
+Measured before the phase: of 600 random two-server runs with dropped links (60 steps),
+about 50 end in disagreement:
+
+| Runs | What happens |
+|---|---|
+| 18 | heals on any re-link |
+| 14 | a server answers its tab before it has caught up with the home |
+| 13 | mostly unsaved values that nobody else got |
+| 5 | mostly documents left below a parent that is gone |
 
 ## Data shapes
 
