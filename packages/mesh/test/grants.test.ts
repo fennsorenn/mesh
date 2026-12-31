@@ -19,7 +19,7 @@ import {
 } from '../src/grants.js';
 import { home, RUCD, placed, placedModels } from './grantShapes.js';
 
-const MODELS = placedModels({ node: {}, presence: {} });
+const MODELS = placedModels({ node: {}, presence: {}, mark: {} });
 
 /** Tree: home A ⊃ root ⊃ kid; other sits elsewhere. */
 const parents: Record<string, string> = { root: 'A', kid: 'root' };

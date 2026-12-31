@@ -17,9 +17,6 @@ const parents = ['home', 'node'];
 const MODELS = {
   node: { parents },
   cmd: { channels: ['control'], parents },
-};
-const FRAMES = {
-  node: { parents },
   frame: { channels: ['preview'], parents },
 };
 const node = (id: string) => ({ rtype: 'node', id });
@@ -71,7 +68,7 @@ describe('commands in a subtree', () => {
   });
 
   it('refuses one whose id another type’s document uses, here and off the wire', async () => {
-    const models = declare(FRAMES);
+    const models = declare(MODELS);
     const a = createMeshPeer({ identity: { peerId: 'A' }, models });
     const b = createMeshPeer({ identity: { peerId: 'B' }, models });
     const lb = createLoopbackPair('A', 'B');

@@ -42,10 +42,26 @@ import {
   applyChains,
   GrantStore,
   grantOverlapsSubscription,
+  grantWithin,
 } from './grants.js';
 import { ChannelRegistry, type ChannelProps } from './channels.js';
 import { HlcClock } from './clock.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from './home.js';
+import {
+  KeyRing,
+  Signer,
+  STATEMENT_MS,
+  type KeyPair,
+  type KeyStatement,
+  type SignatureScheme,
+} from './signing.js';
+import {
+  GRANT_MODEL,
+  GRANT_RTYPE,
+  grantOf,
+  grantProblem,
+  type GrantDoc,
+} from './grant.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from './share.js';
 import {
   Collection,
@@ -129,7 +145,18 @@ import {
 } from './blobs.js';
 
 export interface MeshPeerConfig {
-  identity: { peerId: string; displayName?: string };
+  identity: {
+    peerId: string;
+    displayName?: string;
+    /** What this peer signs its writes with (signing.ts). Default: a new pair
+     *  for each instance. That is right for a tab; a server that others name
+     *  in grants by its key stores one (`peer.keys`) and gives it here. */
+    keys?: KeyPair;
+  };
+  /** Signature algorithms: one with the name of a built-in one (`ed25519`)
+   *  replaces it, e.g. by node:crypto's; another is known beside it. The first
+   *  makes this peer's keys when it isn't given any. */
+  signatures?: readonly SignatureScheme[];
   /** The document types, declared once and shared by every peer (typically
    *  from app-wide shared code): classes decorated with `@model` (model.ts).
    *  All of them are open from the start; there are no others. What only
@@ -527,6 +554,14 @@ const CLOCK_WINDOW = 8;
 
 const uuid = (): string => randomUUID();
 
+/** Since when a document mounts share `share`; `was`: what it mounted before
+ *  that, for a write that is taken back. */
+interface MountTime {
+  share: string;
+  at: number;
+  was?: { share: string; at: number };
+}
+
 /** Does `g` let its grantee write document (rtype, id) in any way? The
  *  grantor checks the right a write needs itself; this only says whether
  *  writes to the document are its to decide. */
@@ -592,6 +627,16 @@ export class MeshPeer implements PeerCore {
       isClientParticipant(id) ? participantServer(id) : undefined,
   });
   private readonly grantStore: GrantStore;
+  private readonly signer: Signer;
+  private readonly keyRing: KeyRing;
+  /** On a server: what it states about its tabs' keys, by tab; those of tabs
+   *  that are gone until they end. */
+  private readonly keyStated = new Map<string, KeyStatement>();
+  /** Which statements each linked peer was sent, by signature. */
+  private readonly keysSent = new Map<string, Set<string>>();
+  private keyTimer: ReturnType<typeof setInterval> | undefined;
+  /** A write passed on toward its home → as its writer signed it. */
+  private readonly asSent = new WeakMap<OpEnvelope, OpEnvelope>();
   /** Removed id → [id, ...ancestors] as they were at removal. The containment
    *  index forgets a removed entity; grants scoped to a subtree still need to
    *  know whether a tombstone falls inside it. */
@@ -720,6 +765,9 @@ export class MeshPeer implements PeerCore {
   private readonly warnedShares = new Set<string>();
   /** On a server: mount document (`rtype\0id`) → the share it mounts. */
   private readonly mountShare = new Map<string, string>();
+  /** On a server: mount document (`rtype\0id`) → when it started to mount
+   *  that share. */
+  private readonly mountTimes = new Map<string, MountTime>();
   /** On a server: share id → the mount documents of its own home pointing
    *  at it. */
   private readonly mountsByShare = new Map<string, Set<string>>();
@@ -737,7 +785,21 @@ export class MeshPeer implements PeerCore {
     this.now = cfg.now ?? (() => Date.now());
     this.undoDepth = cfg.undo?.depth ?? 100;
     this.undoPolicy = cfg.undo?.policy ?? 'guarded';
-    this.grantStore = new GrantStore(this.id, () => this.grantsChanged(), uuid);
+    this.grantStore = new GrantStore(
+      this.id,
+      () => {
+        this.grantsDue = true;
+        this.flushGrants();
+      },
+      uuid
+    );
+    this.signer = new Signer(cfg.identity.keys, cfg.signatures);
+    this.keyRing = new KeyRing(
+      this.id,
+      this.signer,
+      (peer) => this.namedKeys(peer),
+      () => this.now()
+    );
     this.blobService = new BlobService(
       {
         id: this.id,
@@ -765,7 +827,7 @@ export class MeshPeer implements PeerCore {
     // any transport starts, so nothing is sent.
     this.models = compileModels(cfg.models);
     this.channels = new ChannelRegistry(
-      [HOME_MODEL, SHARE_MODEL, ...this.models.values()].flatMap(
+      [HOME_MODEL, SHARE_MODEL, GRANT_MODEL, ...this.models.values()].flatMap(
         (m) => m.channels ?? []
       )
     );
@@ -786,7 +848,7 @@ export class MeshPeer implements PeerCore {
       { loader: cfg.loader, unloadIdleMs: cfg.unloadIdleMs },
       [...this.models.values()].some((m) => m.load !== undefined)
     );
-    for (const builtin of [HOME_RTYPE, SHARE_RTYPE])
+    for (const builtin of [HOME_RTYPE, SHARE_RTYPE, GRANT_RTYPE])
       if (this.models.has(builtin))
         throw new Error(`'${builtin}' is a built-in mesh type`);
     this.modelsHash = declarationHash(
@@ -845,6 +907,12 @@ export class MeshPeer implements PeerCore {
     return this.id;
   }
 
+  /** What this peer signs its writes with. `keys.public` is what others name in
+   *  the grants they issue it (`Grant.key`). */
+  get keys(): KeyPair {
+    return this.signer.keys;
+  }
+
   /** This peer's home document (see home.ts). */
   home(): HomeDoc {
     return this.collection(HOME_RTYPE).get(this.id)!;
@@ -892,10 +960,11 @@ export class MeshPeer implements PeerCore {
 
   /** The collection of a model: its documents, and those of the models that
    *  extend it. Typed by the class; by name, of untyped documents. The types
-   *  are the declared ones (`MeshPeerConfig.models`) and the mesh's own `home`
-   *  and `share`; any other throws. */
+   *  are the declared ones (`MeshPeerConfig.models`) and the mesh's own `home`,
+   *  `share` and `grant`; any other throws. */
   collection(rtype: typeof HOME_RTYPE): Collection<HomeDoc>;
   collection(rtype: typeof SHARE_RTYPE): Collection<ShareDoc>;
+  collection(rtype: typeof GRANT_RTYPE): Collection<GrantDoc>;
   collection(rtype: string): Collection<Record<string, unknown>>;
   collection<C extends ModelClass>(model: C): Collection<ModelRead<C>>;
   collection(which: string | ModelClass): Collection<any> {
@@ -910,9 +979,11 @@ export class MeshPeer implements PeerCore {
   /** Open every declared type, before anything can arrive for it. */
   private openCollections(): void {
     const all: [string, ModelDecl<any>][] = [
-      // The mesh's own types, never app models (see home.ts, share.ts).
+      // The mesh's own types, never app models (see home.ts, share.ts,
+      // grant.ts).
       [HOME_RTYPE, HOME_MODEL],
       [SHARE_RTYPE, SHARE_MODEL],
+      [GRANT_RTYPE, GRANT_MODEL],
       ...this.models,
     ];
     for (const [rtype, decl] of all)
@@ -946,7 +1017,7 @@ export class MeshPeer implements PeerCore {
     const up = this.upstream;
     if (!up) return;
     const types = [...this.collections]
-      .filter(([, c]) => c.stores)
+      .filter(([rtype, c]) => c.stores && rtype !== GRANT_RTYPE)
       .map(([rtype]) => rtype);
     this.grantStore.add({
       id: MeshPeer.homeGrantId(this.id),
@@ -969,22 +1040,53 @@ export class MeshPeer implements PeerCore {
   }
 
   /** The whitelist. Nothing is readable or writable by another participant
-   *  without a grant (principle 9). */
+   *  without a grant (principle 9). The grants issued here are documents
+   *  (grant.ts): writing one through `collection('grant')` does the same. */
   readonly grants = {
-    /** Issue a grant (issuer: this peer). A grant with the id of one already
-     *  issued replaces it. Returns the id. */
+    /** Issue a grant (issuer: this peer): writes its document. A grant with
+     *  the id of one already issued replaces it; one that says the same
+     *  writes nothing. Returns the id. Throws if it is no valid grant (a type
+     *  nobody declared, say). */
     grant: (g: GrantInput): string => {
-      let id = '';
-      this.batchGrants(() => {
-        id = this.grantStore.add(g);
-        this.renarrowForTabs();
-      });
+      const col = this.collection(GRANT_RTYPE);
+      const id = g.id ?? uuid();
+      const doc = Object.fromEntries(
+        Object.entries({ ...g, id, issuer: this.id }).filter(
+          ([, v]) => v !== undefined
+        )
+      ) as GrantDoc;
+      const why = this.grantRefusal(doc);
+      if (why) throw new Error(`grant '${id}': ${why}`);
+      if (deepEqual(col.replica.raw(id), doc)) return id;
+      col.set(id, '', doc, { undo: false });
+      if (!deepEqual(col.replica.raw(id), doc))
+        throw new Error(`grant '${id}' could not be written`);
       return id;
     },
+    /** Take back a grant this peer issued: removes its document. */
     revoke: (id: string): void => {
-      this.batchGrants(() => {
-        if (this.grantStore.remove(id)) this.renarrowForTabs();
-      });
+      if (this.grantStore.isDerived(id)) this.grantStore.remove(id);
+      else if (this.grantStore.list().some((g) => g.id === id))
+        this.collection(GRANT_RTYPE).remove(id, { undo: false });
+    },
+    /** The types to name in a grant that is to cover `models` with all that
+     *  extend them, or, without any, every type the app declares: a grant
+     *  covers exactly the types it lists, so the list is made when it is
+     *  issued, and a type declared later isn't in it. */
+    types: (...models: readonly (ModelClass | string)[]): string[] => {
+      const of = models.map((m) => this.collection(m as string).rtype);
+      return [...this.models]
+        .filter(([rtype, m]) => {
+          if (m.abstract) return false;
+          for (
+            let t: string | undefined = rtype;
+            t !== undefined;
+            t = this.models.get(t)?.base
+          )
+            if (!of.length || of.includes(t)) return true;
+          return false;
+        })
+        .map(([rtype]) => rtype);
     },
     /** Issue and revoke several grants as one change: peers hear the
      *  result once, after `fn`, and subscriptions are revalidated once (no
@@ -1409,6 +1511,7 @@ export class MeshPeer implements PeerCore {
       });
     } finally {
       for (const f of after) this.runAfter(f);
+      this.flushGrants();
       this.flushShares();
     }
   }
@@ -1520,6 +1623,7 @@ export class MeshPeer implements PeerCore {
       }
     }
     if (col.cfg.mountOf) this.noteMount(col.rtype, id, doc);
+    if (col.rtype === GRANT_RTYPE) this.noteGrant(id);
   }
 
   /** Where a removed `id` sits now (see TombPlace). */
@@ -1562,6 +1666,9 @@ export class MeshPeer implements PeerCore {
       return fn();
     } finally {
       this.txOut = null;
+      // Signed as they go out: what is one message is one signature.
+      for (const [peer, ops] of out)
+        this.signMine(ops, peer);
       for (const [peer, ops] of out)
         if (ops.length > 1) this.transmit(peer, { t: 'tx', ops });
         else for (const op of ops) this.transmit(peer, op);
@@ -2071,6 +2178,7 @@ export class MeshPeer implements PeerCore {
   close(): void {
     this.lazyState.close();
     clearInterval(this.siblingTimer);
+    clearInterval(this.keyTimer);
     clearInterval(this.beat);
     for (const t of this.transports) t.stop();
     for (const p of this.pendingAcks.values()) clearTimeout(p.timer);
@@ -3371,7 +3479,7 @@ export class MeshPeer implements PeerCore {
   /** PeerCore: a document of a type with `mountOf` changed. On a server,
    *  one of its own home that mounts a subtree of another home counts for
    *  that subtree's share (see reconcileShare). */
-  noteMount(rtype: string, id: string, doc: unknown): void {
+  noteMount(rtype: string, id: string, doc: unknown, at?: number): void {
     if (this.upstream) return;
     const key = `${rtype}\0${id}`;
     let next: string | undefined;
@@ -3388,6 +3496,14 @@ export class MeshPeer implements PeerCore {
         next = shareIdFor(m.home, m.root.id);
     }
     const prev = this.mountShare.get(key);
+    const time = this.mountTimes.get(key);
+    const was = time && { share: time.share, at: time.at };
+    if (next !== undefined && time?.share !== next) {
+      // Without a time it is a write taken back: what it mounted before it.
+      if (at !== undefined) this.mountTimes.set(key, { share: next, at, was });
+      else if (time?.was?.share === next) this.mountTimes.set(key, time.was);
+    } else if (at !== undefined && next !== undefined && prev === undefined)
+      this.mountTimes.set(key, { share: next, at, was });
     if (prev === next) return;
     if (prev !== undefined) {
       const set = this.mountsByShare.get(prev);
@@ -3402,6 +3518,14 @@ export class MeshPeer implements PeerCore {
       set.add(key);
       this.shareDue(next);
     } else this.mountShare.delete(key);
+  }
+
+  /** PeerCore: since when a document of this peer's home mounts what it
+   *  mounts (see `mountOf`), if known. */
+  mountedAt(rtype: string, id: string): number | undefined {
+    const key = `${rtype}\0${id}`;
+    const time = this.mountTimes.get(key);
+    return time?.share === this.mountShare.get(key) ? time?.at : undefined;
   }
 
   /** Bring share `id` in line (see reconcileShare) — now, or once the set
@@ -3468,6 +3592,39 @@ export class MeshPeer implements PeerCore {
       this.reconcileInterest(interest);
     } else if (!want) this.shareInterests.delete(id);
     if (had && (!want || !same)) had.handle.unsubscribe();
+  }
+
+  /** Why this peer can't issue `g`, if it can't. */
+  private grantRefusal(g: Partial<Record<keyof Grant, unknown>>) {
+    if (this.grantStore.isDerived(String(g.id))) return 'the id is the mesh\'s';
+    return grantProblem(g, (t) => this.collections.has(t));
+  }
+
+  /** PeerCore: grant document `id` was written, or went. The ones of this
+   *  peer's home are the grants it issued. */
+  noteGrant(id: string): void {
+    const d = this.collections.get(GRANT_RTYPE)!.replica.raw(id) as
+      | GrantDoc
+      | undefined;
+    this.grantStore.put(id, d?.issuer === this.id ? grantOf(d) : undefined);
+  }
+
+  /** May `who`, a participant of this peer, change a grant this peer issued
+   *  from `was` to `next` (undefined: none)? Who issues one grants only what
+   *  it holds, and takes back only that. Narrowing what another server
+   *  granted us decides for all of our participants: this peer's own. */
+  private mayIssue(
+    who: string,
+    was: GrantDoc | undefined,
+    next: GrantDoc | undefined
+  ): boolean {
+    const held = this.grantsFor(who);
+    return [was, next].every(
+      (g) =>
+        !g ||
+        (g.narrows === undefined &&
+          grantWithin(g, held, (h) => this.descFor(h)))
+    );
   }
 
   /** Offers: the grants another server issued us ('yours', to us or to
@@ -3699,6 +3856,10 @@ export class MeshPeer implements PeerCore {
     const cur = base.doc;
     const candidate = this.composeCandidate(col, op, id, path, data, cur);
     if (candidate === undefined) return undefined;
+    if (col.rtype === GRANT_RTYPE && base.decides && !base.hydrate) {
+      const why = this.grantRefusal(candidate as Partial<GrantDoc>);
+      if (why) throw new Error(why);
+    }
     const validated = col.validateDoc(
       candidate,
       origin,
@@ -3726,25 +3887,27 @@ export class MeshPeer implements PeerCore {
     col: AnyCollection,
     path: string | undefined,
     data: unknown,
-    senderId: string
+    senderId: string,
+    /** Puts them on the sender's clock first (`OpEnvelope.skew`). */
+    skew = 0
   ): unknown {
     const fields = col.cfg.clockFields;
     if (!fields?.length || data === null || typeof data !== 'object') {
       if (fields?.includes(path ?? '') && typeof data === 'number')
-        return Math.round(this.toLocalTime(senderId, data));
+        return Math.round(this.toLocalTime(senderId, data + skew));
       return data;
     }
     if (path) return data; // a nested branch: clock fields are top-level
     if (Array.isArray(data)) // op 'fields'
       return data.map((w: FieldWrite) => ({
         ...w,
-        value: this.localizeClocks(col, w.path, w.value, senderId),
+        value: this.localizeClocks(col, w.path, w.value, senderId, skew),
       }));
     let out = data as Record<string, unknown>;
     for (const f of fields) {
       const v = out[f];
       if (typeof v === 'number')
-        out = { ...out, [f]: Math.round(this.toLocalTime(senderId, v)) };
+        out = { ...out, [f]: Math.round(this.toLocalTime(senderId, v + skew)) };
     }
     return out;
   }
@@ -4269,38 +4432,153 @@ export class MeshPeer implements PeerCore {
     this.transmit(peer, { t: 'grants', grants: this.grantsDeliveredTo(peer) });
   }
 
-  /** While set, a change to our grants waits (see `batchGrants`). */
-  private grantBatch: { changed: boolean } | null = null;
+  // --- keys -------------------------------------------------------------------------
+  //
+  // What proves who wrote something (signing.ts). A server states which keys
+  // its tabs have; statements go ahead of what the tabs write, over the same
+  // links.
+
+  /** The keys the grants for `peer` name: those issued here, and on a tab its
+   *  server's. */
+  private namedKeys(peer: string): string[] {
+    const delegated = this.upstream
+      ? (this.received.get(this.upstream) ?? []).filter(
+          (g) => g.kind === 'delegated'
+        )
+      : [];
+    return [
+      ...new Set(
+        [...this.grantStore.list(), ...delegated].flatMap((g) =>
+          g.grantee === peer && g.key !== undefined ? [g.key] : []
+        )
+      ),
+    ];
+  }
+
+  /** State which key our tab `tab` has, if that is due: it is new, or the last
+   *  statement is half over. Returns whether it did. */
+  private stateKey(tab: string): boolean {
+    const key = this.keyRing.shownBy(tab);
+    if (key === undefined) return false;
+    const from = this.now();
+    const had = this.keyStated.get(tab);
+    if (had?.key === key && had.until - from > STATEMENT_MS / 2)
+      return false;
+    this.keyStated.set(
+      tab,
+      this.signer.state({ who: tab, key, from, until: from + STATEMENT_MS })
+    );
+    if (this.keyTimer === undefined) {
+      this.keyTimer = setInterval(
+        () => this.renewKeys(),
+        STATEMENT_MS / 4
+      );
+      (this.keyTimer as { unref?: () => void }).unref?.();
+    }
+    return true;
+  }
+
+  private renewKeys(): void {
+    for (const tab of this.ownParticipants()) this.stateKey(tab);
+    this.sendKeys();
+  }
+
+  /** Tell each linked peer the statements it needs and hasn't had. */
+  private sendKeys(): void {
+    const now = this.now();
+    for (const [tab, s] of this.keyStated)
+      if (s.until < now) this.keyStated.delete(tab);
+    const mine = [...this.keyStated.values()];
+    let all: KeyStatement[] | undefined;
+    for (const peer of this.links.keys()) {
+      if (peer === this.upstream) continue;
+      let due: KeyStatement[];
+      if (this.upstream)
+        due = (all ??= this.keyRing.statements()).filter(
+          (s) => s.who === this.id
+        );
+      else if (this.isOwnParticipant(peer))
+        due = [...mine, ...(all ??= this.keyRing.statements())];
+      else due = this.sharesWith(peer) ? mine : [];
+      let sent = this.keysSent.get(peer);
+      if (!sent) this.keysSent.set(peer, (sent = new Set()));
+      const keys = due.filter((s) => !sent.has(s.sig));
+      if (!keys.length) continue;
+      for (const s of keys) sent.add(s.sig);
+      this.transmit(peer, { t: 'keys', keys });
+    }
+  }
+
+  private handleKeys(keys: KeyStatement[]): void {
+    if (!Array.isArray(keys)) return;
+    let news = false;
+    for (const s of keys) if (this.keyRing.take(s)) news = true;
+    if (news) this.sendKeys();
+  }
+
+  /** Why the writes `ops` of an incoming set can't be from whom they say, if
+   *  so: this peer, their home, checks each one's signature with a key it
+   *  knows of its writer. */
+  private unproven(ops: readonly OpEnvelope[]): string | undefined {
+    const sets = new Map<string, OpEnvelope[]>();
+    for (const op of ops) {
+      if (typeof op.sig !== 'string') return 'unsigned';
+      const set = sets.get(op.sig);
+      if (set) set.push(op);
+      else sets.set(op.sig, [op]);
+    }
+    for (const set of sets.values()) {
+      const { origin } = set[0];
+      if (set.some((op) => op.origin !== origin)) return 'bad-signature';
+      const last = Math.max(...set.map((op) => op.v!.t));
+      const keys = this.keyRing.of(origin, last);
+      if (!keys.length) return `unknown-key: '${origin}'`;
+      if (!this.signer.verifyWrites(set, keys)) return 'bad-signature';
+    }
+    return undefined;
+  }
+
+  /** How many `batchGrants` are open: a change to our grants waits. */
+  private grantBatches = 0;
+  /** Our grants changed and nobody has been told. */
+  private grantsDue = false;
+  private flushingGrants = false;
 
   /** Our grants changed: tell everyone it concerns, admit what is now covered,
-   *  drop what no longer is. */
-  private grantsChanged(): void {
-    if (this.grantBatch) {
-      this.grantBatch.changed = true;
-      return;
+   *  drop what no longer is — now, or once the set or batch that changes them
+   *  is in. */
+  private flushGrants(): void {
+    if (this.flushingGrants || this.grantBatches) return;
+    if (this.currentSet || this.heldNotes) return;
+    this.flushingGrants = true;
+    try {
+      while (this.grantsDue) {
+        // Which `via:` grants there are depends on the others.
+        this.renarrowForTabs();
+        this.grantsDue = false;
+        for (const peer of this.links.keys()) this.deliverGrants(peer);
+        this.sendKeys();
+        this.sendRosters();
+        this.admitPending();
+        this.revalidateInSubs();
+      }
+    } finally {
+      this.flushingGrants = false;
     }
-    for (const peer of this.links.keys()) this.deliverGrants(peer);
-    this.sendRosters();
-    this.admitPending();
-    this.revalidateInSubs();
   }
 
   /** Run `fn`, handling the grant changes it makes once at the end. Returns
    *  whether there were any. */
   private batchGrants(fn: () => void): boolean {
-    if (this.grantBatch) {
-      fn();
-      return false;
-    }
-    const batch = { changed: false };
-    this.grantBatch = batch;
+    this.grantBatches++;
     try {
       fn();
     } finally {
-      this.grantBatch = null;
+      this.grantBatches--;
     }
-    if (batch.changed) this.grantsChanged();
-    return batch.changed;
+    const due = this.grantsDue;
+    this.flushGrants();
+    return due;
   }
 
   /** The id of the grant a server issues its own tabs under a grant `g`
@@ -4365,6 +4643,9 @@ export class MeshPeer implements PeerCore {
     const lost = this.lostReads(this.received.get(senderId) ?? [], grants);
     const before = lost.length ? this.heldReadableBy(lost) : [];
     this.received.set(senderId, grants);
+    // It may have learned our key only now (`Grant.key`).
+    this.keysSent.delete(senderId);
+    this.sendKeys();
     // A change of our own grants (the narrowing ones) is told to everyone,
     // `senderId` and our own participants included.
     const changed = this.batchGrants(() =>
@@ -4741,9 +5022,14 @@ export class MeshPeer implements PeerCore {
     }
 
     if (guarded && decider !== 'self') {
+      const had = col.replica.has(w.id);
       if (!this.hopToward(decider)) return reject('authority-offline');
       // Nobody let us make this write: it would never leave this peer.
-      if (!this.grantorOfWrite(decider, col.rtype, w.id))
+      // (Who issues a grant of our server, it decides by what we hold.)
+      if (
+        !this.grantorOfWrite(decider, col.rtype, w.id) &&
+        !(col.rtype === GRANT_RTYPE && !had && decider === this.upstream)
+      )
         return reject('denied', col.get(w.id));
     }
 
@@ -4790,13 +5076,17 @@ export class MeshPeer implements PeerCore {
     // the write still replicates, persists and acks like any other.
     const loggable =
       w.undo !== false &&
+      // Undoing a revoke would grant again, unseen.
+      col.rtype !== GRANT_RTYPE &&
       !w.partOf &&
       this.replayMode === 'none' &&
       guarded;
     // Saving a document creates it, as far as undo goes.
     const before =
       loggable && !promotes ? col.replica.raw(w.id) : undefined;
-    const wasUnsaved = promotes
+    // Undone, it is unsaved again; one that was only shown until a commit took
+    // its place (a preview) goes, like any created document.
+    const wasUnsaved = promotes && !this.channels.get(base!)?.clearedByBase
       ? {
           base,
           by: col.replica.creatorOf(w.id)?.by ?? this.id,
@@ -4924,6 +5214,7 @@ export class MeshPeer implements PeerCore {
       t: 'version',
       protocol: MESH_PROTOCOL,
       models: this.modelsHash,
+      key: this.signer.keys.public,
     };
     link.send(mine);
     const early = this.earlyVersion.get(peerId);
@@ -4956,6 +5247,7 @@ export class MeshPeer implements PeerCore {
       });
       return;
     }
+    this.keyRing.show(peerId, msg.key);
     this.openLink(peerId, link);
   }
 
@@ -4974,6 +5266,9 @@ export class MeshPeer implements PeerCore {
   private openLink(peerId: string, link: PeerLink): void {
     this.links.set(peerId, link);
     this.startClockSync(peerId);
+    this.keysSent.delete(peerId);
+    if (this.isOwnParticipant(peerId)) this.stateKey(peerId);
+    this.sendKeys();
     this.deliverGrants(peerId);
     this.rosterSent.delete(peerId);
     this.sendRosters();
@@ -5073,6 +5368,8 @@ export class MeshPeer implements PeerCore {
         return;
       case 'grants':
         return this.handleGrants(senderId, msg.grants);
+      case 'keys':
+        return this.handleKeys(msg.keys);
       case 'roster':
         return this.handleRoster(senderId, msg);
       case 'signal':
@@ -5537,6 +5834,7 @@ export class MeshPeer implements PeerCore {
       this.heldNotes = outerNotes;
       for (const note of notes) this.notifyLater(note);
       for (const f of after) this.runAfter(f);
+      this.flushGrants();
       this.flushShares();
     }
   }
@@ -5558,6 +5856,7 @@ export class MeshPeer implements PeerCore {
         const col = this.collections.get(env.rtype);
         const ch = this.channels.get(env.ch);
         if (!col || !ch) return [];
+        const arrived = env;
         const back = kept(env);
         if (back) env = { ...env, at: this.placeAt(env.id, back.spot) };
         // Saved here since its writer moved or removed it.
@@ -5569,7 +5868,7 @@ export class MeshPeer implements PeerCore {
             ch,
             env,
             /** As it arrived. */
-            sent: env,
+            arrived,
             data: env.data,
             corrected: false,
             provisional: false,
@@ -5683,7 +5982,7 @@ export class MeshPeer implements PeerCore {
       // can't take of it must not cost us the rest.
       if (items.length > 1 && !items.some((it) => it.guarded)) {
         for (const id of provisional) this.indexRemove(id);
-        return items.flatMap((it) => this.applyTx(senderId, [it.sent]));
+        return items.flatMap((it) => this.applyTx(senderId, [it.arrived]));
       }
       for (const it of items) place(it);
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
@@ -5738,6 +6037,26 @@ export class MeshPeer implements PeerCore {
       else if (decider !== it.decider) return refuse('cross-home');
     }
     const decides = decider === 'self';
+    if (decides) {
+      const why = this.unproven(
+        items.filter((it) => it.guarded).map((it) => it.arrived)
+      );
+      if (why !== undefined) return refuse(why);
+    }
+
+    // What is saved in our home changes by signed writes only. One without an
+    // ack: its writer moved or removed what wasn't saved where it was.
+    for (const it of items) {
+      if (
+        it.guarded ||
+        it.decider !== 'self' ||
+        !this.channels.get(it.env.ch)!.persisted ||
+        this.homeKey(it.env.rtype, it.env.id) !== this.id
+      )
+        continue;
+      const why = this.unproven([it.arrived]);
+      if (why !== undefined) return refuse(why);
+    }
 
     for (const it of items) {
       const { col } = it;
@@ -5769,7 +6088,8 @@ export class MeshPeer implements PeerCore {
                 col,
                 undefined,
                 env.data.writes,
-                senderId
+                senderId,
+                env.skew
               ) as FieldWrite[])
             : env.data.writes,
         };
@@ -5837,7 +6157,13 @@ export class MeshPeer implements PeerCore {
       if (col.cfg.clockFields && env.data !== undefined)
         env = {
           ...env,
-          data: this.localizeClocks(col, env.path, env.data, senderId),
+          data: this.localizeClocks(
+            col,
+            env.path,
+            env.data,
+            senderId,
+            env.skew
+          ),
         };
       const cur = staged.has(key) ? staged.get(key) : col.replica.raw(env.id);
       let data = env.data;
@@ -5881,7 +6207,16 @@ export class MeshPeer implements PeerCore {
       }
       it.env = env;
       it.data = data;
+      const issues = (next: unknown): boolean =>
+        env.rtype !== GRANT_RTYPE ||
+        it.decider !== 'self' ||
+        this.mayIssue(
+          env.origin,
+          cur as GrantDoc | undefined,
+          next as GrantDoc | undefined
+        );
       if (env.op === 'remove') {
+        if (!issues(undefined)) return refuse('denied');
         staged.set(key, undefined);
         // With everything below it, as the set's earlier moves leave that.
         for (const d of belowNow(env.id)) staged.set(d.key, undefined);
@@ -5901,6 +6236,7 @@ export class MeshPeer implements PeerCore {
           return refuse(`removed: ${env.rtype} '${env.id}'`);
         if (next === undefined && it.guarded && it.decider === 'self')
           return refuse(`not-found: ${env.rtype} '${env.id}'`);
+        if (!issues(next)) return refuse('denied');
         if (next !== undefined && !late) staged.set(key, next);
       }
     }
@@ -6098,6 +6434,8 @@ export class MeshPeer implements PeerCore {
       if (it.fresh) this.firm.add(fwd);
       // An unguarded op of the set (runtime) still goes on toward its own
       // decider.
+      if (!it.guarded && it.decider !== 'self' && it.arrived.sig)
+        this.passAsSent(senderId, col, fwd, it.arrived);
       this.relay(
         col,
         fwd,
@@ -6121,6 +6459,7 @@ export class MeshPeer implements PeerCore {
     it: {
       col: AnyCollection;
       env: OpEnvelope;
+      arrived: OpEnvelope;
       data: unknown;
       guarded: boolean;
       decider: string;
@@ -6138,6 +6477,7 @@ export class MeshPeer implements PeerCore {
     const hop =
       it.decider === 'self' ? undefined : this.hopToward(it.decider, senderId);
     if (it.guarded && hop) return this.passOn(senderId, it, hop);
+    if (hop && it.arrived.sig) this.passAsSent(senderId, col, env, it.arrived);
     if (env.op === 'restore') {
       // Only the home knows what comes back: it sends us the documents.
       if (it.provisional) this.indexRemove(env.id);
@@ -6218,6 +6558,7 @@ export class MeshPeer implements PeerCore {
     // no-op for patch/remove.
     const fwd = { ...env, data };
     if (fresh) this.firm.add(fwd);
+    if (hop && it.arrived.sig) this.passAsSent(senderId, col, fwd, it.arrived);
     this.relay(col, fwd, senderId, preRecipients, it.decider);
     if (env.op === 'upsert') this.layersAfter(col, env.id);
     // Writes that came before the document count now, and nobody else has
@@ -6242,6 +6583,7 @@ export class MeshPeer implements PeerCore {
     it: {
       col: AnyCollection;
       env: OpEnvelope;
+      arrived: OpEnvelope;
       data: unknown;
       decider: string;
       provisional: boolean;
@@ -6270,6 +6612,7 @@ export class MeshPeer implements PeerCore {
       write: { op: env.op, path: env.path, data: env.data, place: env.at, meta },
     };
     this.towardDecider.set(env, hop);
+    this.passAsSent(senderId, col, env, it.arrived);
     if (
       env.op === 'restore' ||
       env.op === 'unsave' ||
@@ -6328,6 +6671,26 @@ export class MeshPeer implements PeerCore {
     if (env.op === 'upsert') this.layersAfter(col, env.id);
   }
 
+  /** Its home gets the write `env` as it was signed (`arrived`): what this
+   *  peer makes of it (a correction, times on its own clock) is for its other
+   *  subscribers. */
+  private passAsSent(
+    senderId: string,
+    col: AnyCollection,
+    env: OpEnvelope,
+    arrived: OpEnvelope
+  ): void {
+    // (After a sleep, the timer that renews it may not have run yet.)
+    if (this.isOwnParticipant(env.origin) && this.stateKey(env.origin))
+      this.sendKeys();
+    this.asSent.set(env, {
+      ...arrived,
+      skew: col.cfg.clockFields
+        ? this.toLocalTime(senderId, arrived.skew ?? 0)
+        : undefined,
+    });
+  }
+
   /** Could document `id` sit at `place` in the tree as it is here? */
   private standsHere(col: AnyCollection, id: string, place: Place): boolean {
     const p = place.parent;
@@ -6370,11 +6733,25 @@ export class MeshPeer implements PeerCore {
           this.isSourceFor(senderId, env.rtype, env.id, parent)))
     )
       return true;
-    // It counts by the rights of who wrote it: not one of our own
-    // participants, whose writes come from them. (Any other origin is taken
-    // at its word until writes are signed, 0.4 M4.)
-    if (senderId !== env.origin && this.isOwnParticipant(env.origin))
+    // It counts by the rights of who wrote it. A write we decide with an ack
+    // was signed by them (unproven). Any other is taken at its word until
+    // those are signed too (0.4 M8), except what claims to be from one of our
+    // own participants and came from elsewhere.
+    if (
+      senderId !== env.origin &&
+      this.isOwnParticipant(env.origin) &&
+      !(env.ack && this.deciderFor(col, env.id) === 'self')
+    )
       return false;
+    // Grants: only its own participants issue for a home, and by what they hold
+    // (applyTx, once what the write leaves is known).
+    if (env.rtype === GRANT_RTYPE) {
+      const at = exists ? this.homeKey(env.rtype, env.id) : parent?.id;
+      if (at !== this.id || participantServer(env.origin) !== this.id)
+        return false;
+      if (env.op === 'restore' || env.op === 'unsave') return false;
+      if (env.op === 'upsert' && !env.path && !exists) return true;
+    }
     const grants = this.grantsFor(env.origin);
     const can = (need: Right, channel?: string): boolean =>
       this.allows(grants, env.rtype, env.id, need, channel);
@@ -7593,6 +7970,7 @@ export class MeshPeer implements PeerCore {
     col.notify(restored, preChain);
     moved?.(restored);
     if (!col.replica.has(id)) this.yieldMovesInto(id);
+    this.flushGrants();
     this.flushShares();
   }
 
@@ -8595,8 +8973,28 @@ export class MeshPeer implements PeerCore {
         const list = this.txOut.get(t);
         if (list) list.push(env);
         else this.txOut.set(t, [env]);
-      } else this.transmit(t, env, lossy);
+      } else {
+        this.signMine([env], t);
+        this.transmit(t, env, lossy);
+      }
     }
+  }
+
+  /** Sign those of `ops` that are writes of ours `peer` takes to their home:
+   *  the ones that want an ack as one, for they count as one. A move or removal
+   *  that wants none (of what isn't saved here) may meet a saved document
+   *  there; each is signed alone, since each may be passed on alone. */
+  private signMine(ops: readonly OpEnvelope[], peer: string): void {
+    const mine = ops.filter(
+      (op) =>
+        op.origin === this.id &&
+        op.sig === undefined &&
+        this.towardDecider.get(op) === peer
+    );
+    this.signer.signWrites(mine.filter((op) => op.ack !== undefined));
+    for (const op of mine)
+      if (!op.ack && op.v && (op.op === 'move' || op.op === 'remove'))
+        this.signer.signWrites([op]);
   }
 
   // --- egress ---------------------------------------------------------------------------------
@@ -8638,9 +9036,11 @@ export class MeshPeer implements PeerCore {
         // A write goes to whoever let us make it (or on toward whoever
         // decides it, see towardDecider); everything else to those who may
         // read the document.
-        if (this.towardDecider.get(msg) === peerId) return msg;
-        // Only the decider is asked for a verdict.
-        if (msg.ack) msg = { ...msg, ack: undefined };
+        if (this.towardDecider.get(msg) === peerId)
+          return this.asSent.get(msg) ?? msg;
+        // Only the decider is asked for a verdict, and checks who asks.
+        if (msg.ack || msg.sig)
+          msg = { ...msg, ack: undefined, sig: undefined, skew: undefined };
         {
           const layer = msg.op === 'layer' ? msg.ch : undefined;
           return this.grantorOfWrite(peerId, msg.rtype, msg.id, layer) ||

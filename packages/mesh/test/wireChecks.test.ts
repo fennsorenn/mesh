@@ -3,9 +3,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
-import { MESH_PROTOCOL } from '../src/wire.js';
 import { atNode, home, RUCD } from './grantShapes.js';
-import { colOf, declare, hashOf } from './declare.js';
+import { colOf, declare } from './declare.js';
+import { rawSigner } from './raw.js';
 
 const MODELS = {
   folder: { parents: ['home', 'folder'] },
@@ -28,11 +28,12 @@ async function setup() {
     transports: [l.a],
   });
   const got: any[] = [];
+  const raw = rawSigner(declare(MODELS));
   let send!: (m: any) => void;
   l.b.start({
     peerConnected: (_id: string, link: any) => {
-      send = (m) => link.send(m);
-      send({ t: 'version', protocol: MESH_PROTOCOL, models: hashOf(declare(MODELS)) });
+      send = (m) => link.send(raw.signed(m));
+      send(raw.version);
     },
     peerDisconnected: () => {},
     message: (_from: string, m: any) => {
@@ -196,7 +197,7 @@ describe('stamps and keys off the wire', () => {
     const x = await setup();
     await x.grant(RUCD);
     const v = { t: Date.now() + 5000, c: 0, n: 'E' };
-    await x.say(x.op({ id: 'n', data: { id: 'n' }, at: at('R', 'V', v) }));
+    await x.say(x.op({ id: 'n', data: { id: 'n' }, at: at('R', 'V', v), ack: '1' }));
     x.notes.move('n', { parent: home('S') });
     expect(x.s.tree.parentOf('n')?.id).toBe('S');
   });
@@ -345,7 +346,10 @@ describe('who a write says it is from', () => {
 
   it.each(['S', 'S#t'])('not from the receiver: %s', async (origin) => {
     const x = await forged(origin, { ack: '1' });
-    expect(x.acks()).toEqual([['rejected', 'denied']]);
+    // (Of a tab's writes, S knows the signature, and it isn't theirs.)
+    expect(x.acks()).toEqual([
+      ['rejected', origin === 'S' ? 'denied' : "unknown-key: 'S#t'"],
+    ]);
     expect(x.notes.get('n')).toBeUndefined();
     // It refuses the set it is in.
     const y = await setup();
@@ -357,9 +361,10 @@ describe('who a write says it is from', () => {
         y.op({ id: 'b', data: { id: 'b' }, at: at('R'), ack: '2', origin }),
       ],
     });
+    const why = origin === 'S' ? 'denied' : 'bad-signature';
     expect(y.acks()).toEqual([
-      ['rejected', 'denied'],
-      ['rejected', 'denied'],
+      ['rejected', why],
+      ['rejected', why],
     ]);
     expect(y.notes.get('a')).toBeUndefined();
     // Nor without an ack.

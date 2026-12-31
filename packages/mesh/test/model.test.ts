@@ -279,7 +279,8 @@ describe('types nobody declared', () => {
     const flush = async () => {
       for (let i = 0; i < 6; i++) await lb.flush();
     };
-    s.grants.grant(atHome('S', 'S', ['project', 'odd'], RUCD));
+    const known = who === 'S' ? ['project', 'odd'] : ['project'];
+    s.grants.grant(atHome('S', 'S', known, RUCD));
     await flush();
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     onTestFinished(() => {

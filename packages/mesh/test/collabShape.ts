@@ -86,6 +86,7 @@ export async function linked(opts: { mount?: boolean; withC?: boolean } = {}) {
   const atA: MeshMessage[] = [];
   const atT: MeshMessage[] = [];
   const models = declare({
+    note: {},
     doc: { mountOf, parents: ['home', 'doc', 'scene'] },
   });
   const a = createMeshPeer({

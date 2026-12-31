@@ -16,7 +16,7 @@ import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { AppliedChange } from '../src/replica.js';
 import type { Rights } from '../src/sync.js';
 import type { MeshTransport } from '../src/transport.js';
-import type { MeshMessage } from '../src/wire.js';
+import type { MeshMessage, OpEnvelope } from '../src/wire.js';
 import { declare, colOf, type Decls } from './declare.js';
 import { home, RUCD } from './grantShapes.js';
 
@@ -456,6 +456,21 @@ describe('layers: undoing a save (decision 50)', () => {
     }
   );
 
+  it.each(['a', 'b'] as const)(
+    'one that was a preview is removed (saved by %s)',
+    async (who) => {
+      const w = await savedBy(who, 'preview');
+      w[who].peer.undo();
+      await w.flush();
+      expect(held(w.all, 'v')).toEqual([false, false, false, false]);
+      expect(w.stored).toEqual(['upsert', 'remove']);
+      w[who].peer.redo();
+      await w.flush();
+      expect(bases(w)).toEqual(Array(4).fill('committed'));
+      for (const p of w.all) expect(p.nodes.get('v')).toEqual({ id: 'v', x: 2, y: 1 });
+    }
+  );
+
   it('what was put on it since stays, and so do unsaved documents below', async () => {
     const w = await savedBy('b');
     w.b.nodes.set('v', 'z', 7, { channel: 'preview' });
@@ -892,7 +907,8 @@ describe('layers: previews (decisions 20, 21)', () => {
 
 describe('layers: when the document comes and goes', () => {
   it('of one created again, only what was written after its removal counts', () => {
-    const at = (c: number) => ({ t: Date.now(), c, n: 'X' });
+    const t = Date.now() + 1000;
+    const at = (c: number) => ({ t, c, n: 'X' });
     const ops = {
       old: (n: Collection<Doc>) =>
         n.applyLayer('n', 'runtime', [{ path: 'a', value: 1 }], at(1), { origin: 'X' }),
@@ -1260,15 +1276,19 @@ describe('layers: rights by channel (decision 15)', () => {
     const s = w.s.peer as unknown as {
       onMessage(from: string, m: unknown): void;
     };
+    const signed = (op: object) => {
+      if ('ack' in op) w.a.peer['signer'].signWrites([op as OpEnvelope]);
+      return op;
+    };
     const say = (m: object) =>
-      s.onMessage('S#a', {
+      s.onMessage('S#a', signed({
         t: 'op',
         rtype: 'node',
         id: 'n',
         v: { ...w.a.peer.clock.tick(), t: Date.now() + 5 },
         origin: 'S#a',
         ...m,
-      });
+      }));
     say({ op: 'patch', path: 'x', data: 2, ch: 'committed', ack: 'one' });
     say({ op: 'layer', data: [{ path: 'y', value: 3 }], ch: 'runtime' });
     say({ op: 'remove', ch: 'committed', ack: 'two' });

@@ -24,6 +24,8 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Class-based models (`@model`, `@field`; optional instances) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#model-classes) |
 | Declared types (0.4, M2): classes only, all open at creation, unknown types refused with an error; models that extend each other, abstract models | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#models-that-extend-each-other) |
 | Channels as layers (0.4, M3): a base channel per document and a patch per other channel, values that end with their writer, rights by channel, removing keys | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#channels-and-layers) |
+| Grants as documents (0.4, M4): built-in `grant` type, tabs issue by what they hold, `grants.types()`, mount times | `@fennsorenn/mesh` | implemented (on `feature/mesh-0.4-grants`, unreleased) | [modules/mesh.md](modules/mesh.md#grants) |
+| Signed writes: key pairs, statements of tabs' keys, the home checks writes that want an ack (0.4, M4); signatures to subscribers and by the home planned for M8 | `@fennsorenn/mesh` | WIP | [modules/mesh.md](modules/mesh.md#signed-writes) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
@@ -47,7 +49,11 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   from the home replaces it, and what nothing covers is dropped.
 - Access is whitelist grants on (root, types, rights), checked per document at
   one egress point (`MeshPeer.egress`). A grant from another server becomes a
-  `share` document on the receiver; a mount document subscribes to it.
+  `share` document on the receiver; a mount document subscribes to it. The
+  grants a peer issues are `grant` documents in its home.
+- Peers in between only pass writes on. A write that wants an ack carries its
+  writer's signature, which its home checks against the key the writer's grant
+  names, or, for a tab, the one its server vouches for.
 - Durable peers persist through `onCommitted` taps and hydrate with `put` /
   `putTombstone` — storage is always app-side.
 - A channel is a layer of a document. The one it was created on is its base;

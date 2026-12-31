@@ -6,6 +6,7 @@
 import type { Place } from './containment.js';
 import type { FieldWrite } from './paths.js';
 import type { LayerWrite } from './replica.js';
+import type { KeyStatement } from './signing.js';
 import type { Grant, HLC, NodeRef, Subscription } from './sync.js';
 
 export type DocOp =
@@ -59,6 +60,12 @@ export interface OpEnvelope {
   ch: string;
   /** opId — present when the writer wants the authority's ack. */
   ack?: string;
+  /** Its writer's signature (signing.ts): over all writes with an `ack` it sent
+   *  together, on each of them; a move or removal without one has its own. Whoever passes one on leaves it as it came. */
+  sig?: string;
+  /** With `sig`: what to add to its clock fields (`ModelDecl.clockFields`) to
+   *  have them on the sender's clock, since they still are on the writer's. */
+  skew?: number;
   /** Unstamped ops only: the origin's instance epoch and a per-instance
    *  sequence number. Receivers drop an (origin, epoch, seq) they have already
    *  seen, so a message that reaches them over two paths applies once. */
@@ -184,6 +191,14 @@ export type DeliveredGrant = Grant & { kind: 'yours' | 'delegated' | 'chain' };
 export interface GrantsMsg {
   t: 'grants';
   grants: DeliveredGrant[];
+}
+
+/** Which keys tabs have, as their servers state it (signing.ts). A server
+ *  sends those of its tabs to the servers it shares with, and its tabs all it
+ *  knows; a tab shows its own on a direct link. */
+export interface KeysMsg {
+  t: 'keys';
+  keys: KeyStatement[];
 }
 
 export interface UnsubMsg {
@@ -362,6 +377,8 @@ export interface VersionMsg {
   /** The hash of the sender's declarations: its document types and channels,
    *  and `MeshPeerConfig.modelsVersion` (see `declarationHash`). */
   models: string;
+  /** The sender's public key (signing.ts). */
+  key: string;
 }
 
 /** Version of the wire protocol. Bump it with any change to the messages or
@@ -381,6 +398,7 @@ export type MeshMessage =
   | SignalMsg
   | LinksMsg
   | GrantsMsg
+  | KeysMsg
   | SubWaitMsg
   | OpEnvelope
   | SubscribeMsg

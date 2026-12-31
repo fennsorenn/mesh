@@ -77,6 +77,11 @@ export interface AppliedChange<T> {
    *  their own stamp), on every change that leaves a committed document. A
    *  durable peer stores it and gives it back to `put`. */
   place?: Place;
+  /** On the peer whose home a mount document sits in (`mountOf`): when it
+   *  started to mount what it mounts (ms). The mesh keeps it beside the
+   *  document and compares nothing with it; a durable peer stores it and
+   *  gives it back to `put`. */
+  mountedAt?: number;
   origin: string;
   channel: string;
   hydrate?: boolean;

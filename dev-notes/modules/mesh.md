@@ -224,7 +224,8 @@ documents.
   layers](#channels-and-layers).
 - `GrantStore`, subscription overlap and delegation chains (`grants.ts`) — see
   [Grants](#grants).
-- Built-in document types: `home` (`home.ts`) and `share` (`share.ts`).
+- Built-in document types: `home` (`home.ts`), `share` (`share.ts`) and
+  `grant` (`grant.ts`).
 - Blob service (`blobs.ts`) — see [Blobs](#blobs).
 - Core sync model (`sync.ts`): `HLC` / `compareHLC`, participant ids
   (`makeClientParticipantId`, `isClientParticipant`, `participantServer`),
@@ -600,6 +601,12 @@ share may be mounted in several places. (vspark's `scene_node` reads
 `components.remoteRef`: a kind `'scene'` node is a mounted collab scene, a
 `remote_object` node a placed object.)
 
+**When it was mounted** (**decided**, user, 2026-12-30): the peer whose home the
+mount sits in keeps since when it mounts what it mounts, beside the document and
+compared with nothing: `peer.mountedAt(rtype, id)` (ms, the stamp of the write
+that made it point there), `AppliedChange.mountedAt` for storing it,
+`put(doc, { v, mountedAt })` to give it back.
+
 **Lazy subscription.** On a server, `noteMount` (called from
 `Collection.applyOp`, `forgetLocal` and after rollbacks) counts the mounts of
 its own home per share. A share subscribes only while it is held and at least
@@ -784,7 +791,7 @@ Who decides writes is not config: it is the home of the document's tree (see
 config at all: it is grants (see [Grants](#grants)).
 
 Peer-wide config (`MeshPeerConfig` in `peer.ts`): `identity { peerId,
-displayName? }`, `models`, `transports`, `modelsVersion` (see
+displayName?, keys? }` and `signatures` (see [Signed writes](#signed-writes)), `models`, `transports`, `modelsVersion` (see
 [Compatibility check](#compatibility-check-version-message)), `ackTimeoutMs`,
 `subscribeTimeoutMs`, `clockHandshakeTimeoutMs` (see [Clock
 fields](#clock-fields)), `now` (the wall-clock source; it drives both the
@@ -980,7 +987,9 @@ changes `id`.
   it, stay. If that channel ends with the writer and the creator is gone (its
   link dropped since, and it isn't the one undoing), the document is removed
   instead. Every peer keeps what a saved document was (`Replica.formerOf`)
-  until the creator's link drops. The undo is an `unsave` request
+  until the creator's link drops. A document that was a preview
+  (`clearedByBase`) isn't shown again: undoing its save removes it. The undo is
+  an `unsave` request
   (`UnsaveRequest`) to the home, not shown before the answer. The home needs
   `delete` for it, like for undoing a create, and refuses it (`parent-ends`)
   while saved documents lie below. A durable peer gets a `dropped` removal in
@@ -1157,7 +1166,8 @@ peers.
 How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 `packages/mesh/test/compat.test.ts`):
 
-- **Wire.** `VersionMsg { t: 'version', protocol: number, models: string }`.
+- **Wire.** `VersionMsg { t: 'version', protocol: number, models: string,
+  key: string }` (`key`: the sender's [public key](#signed-writes)).
   `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
   `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
@@ -1626,7 +1636,7 @@ Implements principle 9's whitelist (`packages/mesh/src/grants.ts`, wired in
 `mesh-home-tree.md` phase 2.
 
 **Shape.** A `Grant` (`sync.ts`) is `{ id, issuer, grantee, root, types,
-rights, narrows?, offer? }`: `grantee` may do `rights` (`read` / `update` /
+rights, key?, narrows?, offer? }`: `grantee` may do `rights` (`read` / `update` /
 `create` / `delete`) on documents of `types` at or below the node `root`.
 `read` and `update` are `true` or a list of channels, `create` and `delete` booleans (**decided**, user, 2026-12-31). The
 root may be any node of the tree, a [home](#homes-and-the-tree) included;
@@ -1643,16 +1653,51 @@ chains. *Inferred* (open question for the user): phase 2 keeps it as it was;
 whether it stays, or becomes per-contact grants, is not decided. There are no
 deny rules.
 
-API: `peer.grants.grant(input) → id` (`GrantInput`: the grant without
-`issuer`, id optional), `revoke(id)` (re-checks admitted subscriptions and
-drops those no grant overlaps any more), `list()`, `observe(cb)`, and
-`batch(fn)`: the grants issued and revoked inside `fn` reach peers as one
-change, and admitted subscriptions are re-checked once after it, so a revoke
-followed by a grant covering the same documents never drops the subscriber's
-copy in between (nested calls join the outer one; `observe` still hears each
-change). Grants reach
+**A grant is a document** (`grant.ts`; **decided**, user, 2026-12-30): of the
+built-in type `grant`, under its issuer's home, the counterpart of the
+receiver's [share](#shares-and-mounts). Writing one issues it, changing it
+narrows or widens it, removing it revokes it, with every way of writing there
+is. It follows the ordinary rules except for these:
+
+- **Who writes one.** The home itself, and its own tabs by the issuing rule
+  (`MeshPeer.mayIssue`, `grantWithin`): a tab grants only what it holds, each
+  type and right (and channel) by some grant of its own whose root covers the
+  new one's. It needs no `create` right on `grant`. Changing or removing one
+  needs the ordinary right on the `grant` type and, by the same rule, all the
+  grant gives before and after. A tab writes none that `narrows`. Another
+  server and its tabs write none here, whatever they hold: there is no
+  re-sharing. *Inferred* (M4): the own-tabs limit, the right to change, and
+  `narrows`.
+- **Who sees one**: whoever has a grant that names the type `grant`, a contact
+  too. Nothing else covers them (a tab's grant on its own home leaves them out).
+- **Undo**: never on the undo stack, also as part of a batch: undoing a revoke
+  would grant again unseen.
+- **Loading**: always in memory on the issuer. A durable peer stores them like
+  any document and `put`s them back before it adds a transport; nobody issues
+  again. A stored one that names a type dropped since still counts for the rest.
+- **Ids** are the issuer's choice and, like every document's, used once in the
+  whole mesh. Several grants on one root count together.
+- A set that writes grants takes effect once it is in (`flushGrants`); of a
+  refused one nobody hears.
+
+Fields an app adds stay on the document and aren't sent to the grantee. A grant
+that names a type nobody declared is refused (`unknown-type`), also as its root.
+The grants the mesh derives (`home:<tab>`, `via:<issuer>:<id>`) are no
+documents: they follow from others and are made again. `grants.list()` has both.
+
+API: `peer.collection('grant')`, or `peer.grants.grant(input) → id` (`GrantInput`:
+the grant without `issuer`, id optional; throws for an invalid one, writes
+nothing if it says what is there), `revoke(id)`, `list()`, `observe(cb)`, and
+`batch(fn)`: the grants issued and revoked inside `fn` reach peers as one change
+(a `peer.batch` does the same, and refuses them together). Grants reach
 the participants they concern by [grant
 delivery](#subscriptions-and-grant-delivery).
+
+**Types are exact** (**decided**, user, 2026-12-30): a grant on a base class
+covers the documents created as that class only, and there is no "all types".
+`grants.types(...models)` lists the given classes with all that extend them, or
+every declared type, as they are when it is called; abstract ones and the
+mesh's own types are left out.
 
 ```ts
 server.grants.grant({
@@ -1726,10 +1771,10 @@ root and below". A write that gives a document a new parent also needs
 `create` at the new parent, as for a new child, so a grantee can't move a
 document out of its root, nor the root itself (vspark 18dffb28). A refused
 guarded write is nacked with `reason: 'denied'`. A write that claims to come
-from the receiving peer or one of its own participants, sent by someone else, is
-refused whatever the grants. Other claimed origins are taken at their word:
-**decided** (user, 2026-12-30), forwards are dumb and trust doesn't depend on
-the path, so proof of origin comes with signed writes (0.4 M4/M8). A write that
+from the receiving peer is refused whatever the grants. Who wrote one that wants
+an ack is proven by its [signature](#signed-writes). The others are taken at
+their word until 0.4 M8, except one that claims to be from the receiver's own
+participant and comes from elsewhere. A write that
 would leave something other than an object as the document is refused
 (`malformed`). Replies to requests are
 handled before admission: they never touch the replica, and the requester
@@ -1747,7 +1792,8 @@ server, its grantee covers the participant, the grant it names is one this
 peer applies for the participant, and it is at or inside that grant in root,
 types and rights, their channels included (`grantNarrows`). The grant to the
 server is then replaced, for that participant, by the valid chain grants naming it; invalid ones are
-ignored. Trust comes from the connection: there are no signatures. There is no
+ignored. What a server delivers of its chain grants is trusted by the
+connection; what its tabs write is [signed](#signed-writes). There is no
 re-sharing (**Decided**, user, design point 7): a chain grant to a participant
 of another server is ignored, and coverage through a share document counts
 only for a grant to the share's holder (see [Shares and
@@ -1788,6 +1834,51 @@ nobody (*inferred*). Only documents of this peer's own home get a
 lasting tombstone (see [Caches follow their
 subscriptions](#caches-follow-their-subscriptions)), so ancestry matters for
 the tombstones a peer sends of its own home's documents.
+
+<a id="signed-writes"></a>
+### Signed writes
+
+Code: `signing.ts` (`Signer`, `KeyRing`), `// --- keys` in `peer.ts`. Tests:
+`signing.test.ts`. **Decided** (user, 2026-12-30): forwards are dumb and trust
+doesn't depend on the path, so a write proves itself who wrote it. In the code
+since M4: every write that can change what is saved, checked by its home. Planned for M8:
+signatures carried through to subscribers, what a home says (acks, refusals,
+state, snapshots) signed by it, and whether lossy values are.
+
+- **Keys.** Every peer has a pair (`peer.keys`), as text that names its
+  algorithm: `ed25519:<base64url of the raw key>`. Given in `identity.keys`, or
+  made new for each instance, which is right for a tab. A server others name by
+  key stores its pair and passes it in.
+- **Whose key is whose.** A grant names its grantee's (`Grant.key`), and that
+  one alone counts. Without one it is the key the grantee showed in the version
+  message of its link, so who it is rests on the transport (*inferred*). A server
+  uses the key each of its tabs showed.
+- **Statements** (`KeyStatement`, message `keys`). For everyone else, a tab's
+  server signs "this tab has this key", with the time of issue and an end one
+  hour on, renewed at half of that while the tab is linked. A peer takes one from
+  anybody, but only about a tab in the namespace of the server that signed it,
+  checked with that server's key. A write stamped before the end stays valid
+  after it. A server sends its own to the servers it shares with, all it knows
+  to its tabs, ahead of the tabs' writes; a tab shows its own on a direct link.
+  **Decided** (supervising session, 2026-12-31).
+- **What is signed**: all fields of the op as its writer sent it, except the ack
+  id, as JSON with sorted keys. The writes one message carries have one signature,
+  repeated on each, so a set that lost, gained or reordered a write proves
+  nothing (`Signer.signWrites`). Moves and removals of unsaved documents want no
+  ack and are signed one by one: the document may have been saved at the home
+  meanwhile. The home refuses any other write to a saved document that is not
+  signed, whether it asks for an ack or not.
+- **Passing on.** A server sends a write toward its home as it came (`asSent`),
+  not as it understood it: corrections are made by the home again, and clock
+  fields stay on the writer's clock, with `OpEnvelope.skew` saying what to add.
+  Its other subscribers get its own version, without the signature.
+- **Refusals**: `unsigned`, `unknown-key: '<writer>'`, `bad-signature`; the whole
+  set, like for any refusal.
+- **Algorithms.** `MeshPeerConfig.signatures` adds one, or replaces the built-in
+  Ed25519 (`@noble/curves`; browser WebCrypto is asynchronous and missing on
+  plain HTTP). A Node host should pass node:crypto's, as
+  `test/nodeEd25519.ts` does: measured on 400 bytes, sign 0.03 ms and verify
+  0.09 ms instead of 0.29 and 1.2 ms.
 
 Blob access is not a stored grant: it is derived from the documents that
 reference the blob, at egress — see [Blobs](#blobs).
@@ -2646,7 +2737,7 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 - `packages/mesh/src/replica.ts` — LWW storage, layers, `forget`.
 - `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
   `applyChains`.
-- `packages/mesh/src/home.ts`, `share.ts` — the built-in `home` and `share`
+- `packages/mesh/src/home.ts`, `share.ts`, `grant.ts` — the built-in `home`, `share` and `grant`
   document types.
 - `packages/mesh/src/channels.ts` — `defineChannel`, the built-in channels,
   `LayerOrder`.
