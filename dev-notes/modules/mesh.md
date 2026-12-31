@@ -12,7 +12,7 @@ with a fake `RTCPeerConnection`, binary pacing).
 subtrees](#moving-and-removing-subtrees) and [How peers agree
 again](#how-peers-agree-again-after-refused-and-racing-writes).
 
-**0.4, phase M8 (on `feature/mesh-0.4-wire`, not on `dev` yet):** signed writes
+**0.4, phase M8 (on `dev`):** signed writes
 checked at the home, hidden parents, blob lifetime, and values as binary frames. See
 [Signed writes](#signed-writes), [Parents the subscriber isn't
 shown](#parents-the-subscriber-isnt-shown), [Blobs](#blobs) and [Wire
@@ -2038,10 +2038,15 @@ it. At the home itself a signed write counts whoever brings it.
   algorithm, like every other) and ignored now, so it needs no protocol break.
 - **Direct links**: a peer takes from a writer directly that writer's own values
   that nobody saves.
-- **Home not known**: the source is taken at its word only for documents already
-  here, or being recovered, whose parent is gone. Of a parent the peer isn't
-  shown, the source [says whose it is](#parents-the-subscriber-isnt-shown). A new
-  document below a parent nobody told of isn't admitted, as no grant covers it.
+- **Home not known** (**decided**, supervising session, 2026-12-31): nobody is
+  believed, except a tab's own server; the peer keeps what it has until it knows
+  whose it is. It seldom comes to that: a peer remembers whose the last 10,000
+  documents were that went without a tombstone (`lastHomes`), so what is left below
+  one still has a home. Of a parent the peer isn't shown, the source [says whose it
+  is](#parents-the-subscriber-isnt-shown). A home document is its own home.
+  What remains: after a restart, or past those 10,000, a document whose parent is
+  gone can't be dropped even by its home, as it can't be told from another server.
+  It stays, unchanged and below nothing, until what it was in is here again.
 
 Blob access is not a stored grant: it is derived from the documents that
 reference the blob — see [Blobs](#blobs).

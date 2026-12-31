@@ -354,6 +354,9 @@ interface SetEntry {
   shown?: string[];
 }
 
+/** How many documents' homes `lastHomes` holds. */
+const MAX_LAST_HOMES = 10_000;
+
 /** A removed document's recorded place (`tombChains`, `tombHomes`), kept
  *  with a write that may bring it back: applying the write clears it, and a
  *  rollback to the tombstone puts it back. */
@@ -761,6 +764,9 @@ export class MeshPeer implements PeerCore {
   /** Removed id → the home its tree ended at when it was removed (see
    *  homeKey), beside `tombChains`. */
   private readonly tombHomes = new Map<string, string | undefined>();
+  /** Whose the documents were that are gone without a tombstone (see
+   *  `noteHome`), the last ones. */
+  private readonly lastHomes = new Map<string, string>();
   /** Documents that came back from a removal here, or had a move without an
    *  ack refused → when. A writer below one may have let go of what it writes
    *  to (see answerUnacked). */
@@ -4327,6 +4333,23 @@ export class MeshPeer implements PeerCore {
   indexRemove(id: string, only?: string): void {
     const rtype = this.index.rtypeOf(id);
     if (only !== undefined && rtype !== undefined && rtype !== only) return;
+    if (rtype !== undefined) this.noteHome(id, this.homeKey(rtype, id) ?? this.lastHome(id));
+    this.unplace(id);
+  }
+
+  /** Remember whose `id` was, now that it goes: what is still here below it
+   *  is theirs. */
+  private noteHome(id: string, home: string | undefined): void {
+    if (home === undefined) return;
+    this.lastHomes.delete(id);
+    this.lastHomes.set(id, home);
+    if (this.lastHomes.size > MAX_LAST_HOMES)
+      this.lastHomes.delete(this.lastHomes.keys().next().value!);
+  }
+
+  /** Take `id` out of the index. */
+  private unplace(id: string): void {
+    const rtype = this.index.rtypeOf(id);
     if (rtype !== undefined) this.unitsShift(id);
     this.index.remove(id);
     if (rtype === SHARE_RTYPE) this.shareGone(id);
@@ -4676,15 +4699,19 @@ export class MeshPeer implements PeerCore {
     )
       return true;
     const home =
-      this.homeKey(rtype, id) ??
-      (parent?.rtype === HOME_RTYPE
-        ? parent.id
-        : parent
-          ? this.homeKey(parent.rtype, parent.id)
-          : undefined);
-    return (
-      home === undefined || home === this.id || this.speaksFor(sender, home)
-    );
+      rtype === HOME_RTYPE
+        ? id
+        : (this.homeKey(rtype, id) ??
+          (parent?.rtype === HOME_RTYPE
+            ? parent.id
+            : parent
+              ? this.homeKey(parent.rtype, parent.id)
+              : undefined) ??
+          this.lastHome(id) ??
+          (parent ? this.lastHome(parent.id) : undefined));
+    // Nobody knows: a tab believes its own server, others nobody.
+    if (home === undefined) return sender === this.upstream;
+    return home === this.id || this.speaksFor(sender, home);
   }
 
   /** Does its writer sign `env`? All but the values of a channel that says
@@ -4837,6 +4864,17 @@ export class MeshPeer implements PeerCore {
       if (t !== undefined) return this.homeOf(t, a);
     }
     return ancestors[ancestors.length - 1];
+  }
+
+  /** Whose `id` was, by the nearest above it that is gone (see `noteHome`). */
+  private lastHome(id: string): string | undefined {
+    const seen = new Set<string>();
+    let up: string | null | undefined = id;
+    while (up && this.index.has(up) && !seen.has(up)) {
+      seen.add(up);
+      up = this.index.parentRefOf(up)?.id;
+    }
+    return up ? this.lastHomes.get(up) : undefined;
   }
 
   /** Is `peer` one of this server's own participants? */
@@ -7169,14 +7207,14 @@ export class MeshPeer implements PeerCore {
       // Nobody awaits a verdict: news of what was decided elsewhere. What we
       // can't take of it must not cost us the rest.
       if (items.length > 1 && !items.some((it) => it.guarded)) {
-        for (const id of provisional) this.indexRemove(id);
+        for (const id of provisional) this.unplace(id);
         return items.flatMap((it) => this.applyTx(senderId, [it.arrived]));
       }
       for (const it of items) this.missedInUnit(senderId, it.env);
       for (const it of items) place(it);
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
       for (const { col, env } of items) this.layersAgain(col, env.id, senderId);
-      for (const id of provisional) this.indexRemove(id);
+      for (const id of provisional) this.unplace(id);
       const told = new Set<string>();
       for (const { col, env, decider: d } of items) {
         if (!env.ack && !cameFrom(senderId, env)) continue;
@@ -7483,7 +7521,7 @@ export class MeshPeer implements PeerCore {
           if (env.at?.v) this.clock.observe(env.at.v);
           if (env.op === 'restore') {
             // Its place is taken by the documents themselves.
-            if (it.provisional) this.indexRemove(env.id);
+            if (it.provisional) this.unplace(env.id);
             it.provisional = false;
             const { docs, spot } = kept(env)!;
             // Beside its siblings as the set's earlier ops left them.
@@ -7600,7 +7638,7 @@ export class MeshPeer implements PeerCore {
             : {}),
         });
       if (!change) {
-        if (it.provisional) this.indexRemove(env.id);
+        if (it.provisional) this.unplace(env.id);
         if (env.op === 'remove')
           this.layersBefore(senderId, col, env, it.preRecipients);
         else if (env.op === 'upsert') this.layersAgain(col, env.id, senderId);
@@ -7668,7 +7706,7 @@ export class MeshPeer implements PeerCore {
     if (hop && it.arrived.sig) this.passAsSent(senderId, col, env, it.arrived);
     if (env.op === 'restore') {
       // Only the home knows what comes back: it sends us the documents.
-      if (it.provisional) this.indexRemove(env.id);
+      if (it.provisional) this.unplace(env.id);
       return;
     }
     if (env.state) {
@@ -7683,7 +7721,7 @@ export class MeshPeer implements PeerCore {
       });
       this.owedDrops.delete(`${env.rtype}\0${env.id}`);
       // An unanswered removal of ours still hides it.
-      if (it.provisional && !col.replica.has(env.id)) this.indexRemove(env.id);
+      if (it.provisional && !col.replica.has(env.id)) this.unplace(env.id);
       return this.restate(col, env.id, had, senderId);
     }
     if (
@@ -7703,7 +7741,7 @@ export class MeshPeer implements PeerCore {
     const anew = !it.guarded && col.replica.isTombstoned(env.id);
     const fresh = env.op === 'upsert' && !col.replica.has(env.id);
     if (fresh && this.isStray(senderId, env)) {
-      if (it.provisional) this.indexRemove(env.id);
+      if (it.provisional) this.unplace(env.id);
       return;
     }
     const wasUnder = this.index.parentRefOf(env.id);
@@ -7718,7 +7756,7 @@ export class MeshPeer implements PeerCore {
     );
     if (change) this.startBeat();
     if (!change) {
-      if (it.provisional) this.indexRemove(env.id);
+      if (it.provisional) this.unplace(env.id);
       if (env.op === 'remove') this.layersBefore(senderId, col, env, preRecipients);
       if (env.op === 'move') this.movedInUnheld(senderId, env);
       // Its writer moved it on meanwhile, and still has to hear (noteSettled).
@@ -7823,7 +7861,7 @@ export class MeshPeer implements PeerCore {
         !this.standsHere(col, env.id, env.at!))
     ) {
       w.yielded = env.op !== 'restore';
-      if (it.provisional) this.indexRemove(env.id);
+      if (it.provisional) this.unplace(env.id);
       this.forwardAck(env.ack!, w);
       return this.deliver(env, new Set([hop]));
     }
@@ -7865,7 +7903,7 @@ export class MeshPeer implements PeerCore {
     w.shown = [...(before ?? []), ...this.holders(col, env.id)];
     this.forwardAck(env.ack!, w);
     if (!change) {
-      if (it.provisional) this.indexRemove(env.id);
+      if (it.provisional) this.unplace(env.id);
       return this.deliver(env, new Set([hop]));
     }
     this.safeTaps(col, change);
@@ -8752,6 +8790,7 @@ export class MeshPeer implements PeerCore {
         origin: opts.origin ?? this.id,
         channel: col.baseOf(id),
       });
+      this.noteHome(id, this.tombHomes.get(id));
       this.tombChains.delete(id);
       this.tombHomes.delete(id);
     }
