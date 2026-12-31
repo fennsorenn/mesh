@@ -623,3 +623,63 @@ describe('found by random edits, with a link that drops', () => {
     { ackMs: 60 }
   );
 });
+
+describe('undoing a save, while others write to the document', () => {
+  const on = (channel: string) => ({ channel });
+  const unsaved = (p: 'A' | 'B#u', id: string, channel: string) =>
+    make(p, id, { ...under('R'), ...on(channel) });
+  const undo = (p: 'A#a' | 'B' | 'B#u'): Step => ({ p, m: 'undo' });
+  run(
+    [
+      ['a tab saves it, undoes that and goes on previewing', [], [
+        unsaved('A', 'n6', 'preview'),
+        flush(),
+        again('B#u', 'n6', 6),
+        flush(),
+        undo('B#u'),
+        edit('B#u', 'set', 'n6', 'o.x', 34, on('preview')),
+      ]],
+      ['a refused field write beside it, and a preview after both', ['n0'], [
+        unsaved('A', 's3', 'preview'),
+        flush(),
+        edit('B', 'save', 's3'),
+        flush(),
+        edit('B#u', 'set', 's3', 'w', 6),
+        undo('B'),
+        edit('B#t', 'set', 's3', 'v', 13, on('preview')),
+      ]],
+      ['another tab moves it meanwhile', ['n2'], [
+        unsaved('A', 'n5', 'preview'),
+        flush(),
+        again('B#u', 'n5', 2),
+        flush(),
+        undo('B#u'),
+        edit('B#t', 'move', 'n5', under('n2')),
+      ]],
+      ['a preview from before it is kept or dropped by all', [], [
+        unsaved('B#u', 'n1', 'runtime'),
+        flush(),
+        edit('A#a', 'save', 'n1'),
+        flush(),
+        edit('B#t', 'set', 'n1', 'w', 89, on('preview')),
+        tick,
+        undo('A#a'),
+        flush('aa'),
+      ]],
+    ],
+    { layers: true }
+  );
+  run(
+    [
+      ['what a refused set wrote to an unsaved document goes with it', [], [
+        unsaved('B#u', 'p4', 'runtime'),
+        batch(
+          make('B#u', 'n5'),
+          edit('B#u', 'set', 'p4', 'v', 4, on('runtime'))
+        ),
+        { m: 'drop', l: 'ab' },
+      ]],
+    ],
+    { layers: true, ackMs: 60 }
+  );
+});

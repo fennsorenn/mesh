@@ -38,6 +38,10 @@ export interface ChannelProps {
   /** Backstop: a value its writer hasn't renewed for this long goes. The
    *  writer renews what it still holds. Null: no limit. */
   timeoutMs: number | null;
+  /** Its values are checked by the model's `validate`: a document based on it,
+   *  and a layer of it as the document it makes. Turn it off for a stream that
+   *  can't afford it. */
+  validated: boolean;
   /** Where the layer lies, before the order in the model's list: a higher one
    *  lies on top. Default 0. */
   priority: number;
@@ -53,6 +57,7 @@ const COMMITTED: ChannelProps = {
   clearedByBase: false,
   endsWithWriter: false,
   timeoutMs: null,
+  validated: true,
   priority: 0,
   message: false,
 };
@@ -116,9 +121,12 @@ export function defineChannel(
       props.message ||
       props.clearedByBase ||
       props.endsWithWriter ||
+      !props.validated ||
       props.timeoutMs !== null)
   )
-    bad('what is persisted is sent reliably and stays until it is removed');
+    bad(
+      'what is persisted is sent reliably, checked, and stays until it is removed'
+    );
   if (props.timeoutMs !== null && !(props.timeoutMs > 0))
     bad('timeoutMs is a number of milliseconds, or null');
   return Object.freeze({ name, props: Object.freeze(props) });

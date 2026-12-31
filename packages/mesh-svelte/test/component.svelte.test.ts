@@ -35,4 +35,31 @@ describe('in a component tree', () => {
     await tick();
     expect(observerCount(notes)).toBe(0);
   });
+
+  it('an edit that is open when its component goes, or shows another document, is given up', async () => {
+    const { peer, notes } = solo();
+    for (const id of ['a', 'b']) notes.create({ id, title: id });
+    const target = document.createElement('div');
+    const props = $state({ peer, id: 'a' });
+    const app = mount(Provider, { target, props });
+    flushSync();
+    const type = (value: string) => {
+      const input = target.querySelector('input')!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    };
+    type('aa');
+    expect(notes.get('a')?.title).toBe('aa');
+    props.id = 'b';
+    flushSync();
+    expect(notes.get('a')?.title).toBe('a');
+    expect(target.querySelector('input')!.value).toBe('b');
+    type('bb');
+    expect(notes.get('b')?.title).toBe('bb');
+    unmount(app);
+    await tick();
+    expect(notes.get('b')?.title).toBe('b');
+    expect(notes.isLive('b')).toBe(false);
+  });
 });
