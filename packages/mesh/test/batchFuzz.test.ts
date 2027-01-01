@@ -62,6 +62,7 @@ async function run(seed: number, taps = false): Promise<void> {
       identity: { peerId: id },
       transports,
       now: () => ms,
+      compareAfterMs: 6,
     });
     open.push(p);
     return p;
@@ -138,6 +139,12 @@ async function run(seed: number, taps = false): Promise<void> {
       const ok = done.filter((d) => d.home === h).map((d) => d.o.status !== 'rejected');
       expect(new Set(ok).size, `one set of ${h}`).toBeLessThan(2);
     }
+  // What crossed a refusal they find by comparing (repair.ts).
+  for (let calm = 0, n = 0; calm < 3 && n < 300; n++) {
+    await new Promise((r) => setTimeout(r, 7));
+    await flush();
+    calm = peers.some((p) => p.comparisons.due) ? 0 : calm + 1;
+  }
   for (const p of peers)
     expect(
       colOf<Doc>(p, 'node').all().filter((d) => d.x === 112),
@@ -157,9 +164,16 @@ async function run(seed: number, taps = false): Promise<void> {
     );
 }
 
-it.each(Array.from({ length: SEEDS }, (_, i) => FROM + i))('seed %i', (seed) => run(seed), 20_000);
-it.each(Array.from({ length: SEEDS }, (_, i) => FROM + i))(
-  'with taps: seed %i',
-  (seed) => run(seed, true),
-  20_000
-);
+/** Seeds that ended with a difference before the peers compared what they hold:
+ *  a write that crossed the refusal of what it is below. */
+const KNOWN = process.env.BATCH_FUZZ_FROM
+  ? []
+  : [88, 228, 230, 263, 281, 286, 1077, 1219, 3028, 3101, 3110];
+const KNOWN_TAPS = process.env.BATCH_FUZZ_FROM ? [] : [2, 1036, 2011, 3158];
+const seeds = (known: number[]) => [
+  ...known,
+  ...Array.from({ length: SEEDS }, (_, i) => FROM + i),
+];
+
+it.each(seeds(KNOWN))('seed %i', (seed) => run(seed), 20_000);
+it.each(seeds(KNOWN_TAPS))('with taps: seed %i', (seed) => run(seed, true), 20_000);

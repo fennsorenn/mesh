@@ -45,6 +45,9 @@ import type { Place } from './containment.js';
 import type { DocOp } from './wire.js';
 
 export interface ApplyMeta {
+  /** A layer's values as they are at who answers for the document: they
+   *  count whatever its base was written since. */
+  asIs?: boolean;
   origin: string;
   channel: string;
   /** The peer it came from; undefined for what this peer writes itself. */
@@ -292,6 +295,59 @@ export class Replica<T extends object> {
    *  (React's useSyncExternalStore requires stable snapshots). Invalidated on
    *  every mutation of the id. */
   private readonly composed = new Map<string, T>();
+  /** id → the hash of its stamps (`digest`), until its next change. */
+  private readonly digests = new Map<string, Digest>();
+  /** Told of every document that changed in any way (repair.ts). */
+  onTouch?: (id: string) => void;
+
+  private touch(id: string): void {
+    this.composed.delete(id);
+    this.digests.delete(id);
+    this.onTouch?.(id);
+  }
+
+  /** What says whether two peers hold the same of `id`: hashes over all
+   *  stamps, which stand for the values. Kept until the document changes. */
+  digest(id: string): Digest | undefined {
+    if (!this.docs.has(id)) return undefined;
+    let d = this.digests.get(id);
+    if (!d) this.digests.set(id, (d = this.freshDigest(id)));
+    return d;
+  }
+
+  /** `digest`, worked out anew. */
+  freshDigest(id: string): Digest {
+    const at = this.places.get(id);
+    const parts = [
+      this.rtype,
+      id,
+      this.bases.get(id),
+      stampKey(this.rootStamps.get(id)),
+      at?.parent?.id,
+      at?.order,
+      stampKey(at?.v),
+      ...[...(this.pathStamps.get(id) ?? [])]
+        .map(([p, v]) => `${p}\0${stampKey(v)}`)
+        .sort(),
+    ];
+    const layers = new Map<string, number>();
+    for (const [ch, l] of this.layers.get(id) ?? []) {
+      // What was cleared leaves a mark that isn't the same everywhere.
+      const live = [...l].filter(([, e]) => !e.gone);
+      if (live.length)
+        layers.set(
+          ch,
+          hash52(
+            [
+              id,
+              ch,
+              ...live.map(([p, e]) => `${p}\0${stampKey(e.v)}`).sort(),
+            ].join('\u0001')
+          )
+        );
+    }
+    return { doc: hash52(parts.join('\u0001')), layers };
+  }
 
   // --- reads -----------------------------------------------------------------
 
@@ -468,7 +524,7 @@ export class Replica<T extends object> {
     }
 
     this.docs.set(id, next);
-    this.composed.delete(id);
+    this.touch(id);
     this.rootStamps.set(id, v);
     return this.placed(id, v, meta, place);
   }
@@ -487,6 +543,7 @@ export class Replica<T extends object> {
     this.noteBase(id, meta.channel);
     const by = meta.by ?? meta.origin;
     this.bases.set(id, meta.channel);
+    this.touch(id);
     if (this.order.persisted(meta.channel)) this.creators.delete(id);
     // Whoever replaces it later is not its creator.
     else if (had && !meta.by && had.by !== by) had.at = this.now();
@@ -543,7 +600,7 @@ export class Replica<T extends object> {
             : { path, gone: true, v: pv }
         );
     this.docs.set(id, doc);
-    this.composed.delete(id);
+    this.touch(id);
     this.rootStamps.set(id, v);
     this.pathStamps.delete(id);
     const change = this.placed(id, v, meta, place);
@@ -706,7 +763,7 @@ export class Replica<T extends object> {
       ...(place?.v ? [{ path: '', value: undefined, v: place.v, place }] : []),
     ].filter((p) => compareHLC(p.v, v) > 0);
     this.docs.delete(id);
-    this.composed.delete(id);
+    this.touch(id);
     this.rootStamps.delete(id);
     this.pathStamps.delete(id);
     this.places.delete(id);
@@ -760,7 +817,7 @@ export class Replica<T extends object> {
   forget(id: string, meta: ApplyMeta): AppliedChange<T> | null {
     const had = this.docs.has(id);
     this.docs.delete(id);
-    this.composed.delete(id);
+    this.touch(id);
     this.rootStamps.delete(id);
     this.pathStamps.delete(id);
     this.places.delete(id);
@@ -785,6 +842,7 @@ export class Replica<T extends object> {
       if (p !== '' && compareHLC(v, root) > 0) m.set(p, v);
     if (m.size) this.pathStamps.set(id, m);
     else this.pathStamps.delete(id);
+    this.touch(id);
   }
 
   /** Forget `id`'s stamps (root, fields) but keep its value, so the next
@@ -796,6 +854,7 @@ export class Replica<T extends object> {
     this.pathStamps.delete(id);
     const at = this.places.get(id);
     if (at) this.places.set(id, { parent: at.parent, order: at.order });
+    this.touch(id);
   }
 
   // --- layers ------------------------------------------------------------------
@@ -832,7 +891,7 @@ export class Replica<T extends object> {
       // Based on it here: its creator, or whoever saves it, is ahead of us.
       return this.fields(id, writes, v, meta);
     }
-    const paths = this.writeLayer(id, channel, writes, v, meta.via);
+    const paths = this.writeLayer(id, channel, writes, v, meta.via, meta.asIs);
     return paths.length ? this.layerChange(id, paths, meta, v) : null;
   }
 
@@ -859,7 +918,8 @@ export class Replica<T extends object> {
     channel: string,
     writes: readonly LayerWrite[],
     stamp: HLC,
-    via: string | undefined
+    via: string | undefined,
+    asIs?: boolean
   ): string[] {
     const props = this.order.props(channel)!;
     let all = this.layers.get(id);
@@ -868,8 +928,8 @@ export class Replica<T extends object> {
     const out: string[] = [];
     for (const { path, value, gone, v = stamp } of writes) {
       if (path === 'id' || path.startsWith('id.')) continue;
-      if (removed && compareHLC(v, removed) <= 0) continue;
-      const base = props.clearedByBase && this.effectiveStamp(id, path);
+      if (!asIs && removed && compareHLC(v, removed) <= 0) continue;
+      const base = !asIs && props.clearedByBase && this.effectiveStamp(id, path);
       if (base && compareHLC(v, base) <= 0) continue;
       if (
         l &&
@@ -889,7 +949,7 @@ export class Replica<T extends object> {
       l.set(path, e);
       out.push(path);
     }
-    if (out.length) this.composed.delete(id);
+    if (out.length) this.touch(id);
     return out;
   }
 
@@ -958,7 +1018,7 @@ export class Replica<T extends object> {
       if (paths.length) gone.push([ch, paths]);
     }
     if (!all.size) this.layers.delete(id);
-    this.composed.delete(id);
+    this.touch(id);
     return gone.map(([channel, paths]) =>
       this.layerChange(id, paths, { ...meta, channel })
     );
@@ -974,6 +1034,7 @@ export class Replica<T extends object> {
       e.at = this.now();
       out.push({ path, value: e.value });
     }
+    if (out.length) this.touch(id);
     return out;
   }
 
@@ -984,6 +1045,7 @@ export class Replica<T extends object> {
     c.at = this.now();
     this.rootStamps.set(id, v);
     this.pathStamps.delete(id);
+    this.touch(id);
     return this.docs.get(id);
   }
 
@@ -1020,7 +1082,7 @@ export class Replica<T extends object> {
       if (!l.size) all.delete(ch);
     }
     if (!all.size) this.layers.delete(id);
-    this.composed.delete(id);
+    this.touch(id);
   }
 
   /** The save of `id` is undone: it is based on `was.base` again, with
@@ -1091,7 +1153,7 @@ export class Replica<T extends object> {
     meta: ApplyMeta,
     exact = false
   ): AppliedChange<T> {
-    this.composed.delete(id);
+    this.touch(id);
     const had = this.docs.has(id);
     if (s.doc === undefined) {
       this.docs.delete(id);
@@ -1140,6 +1202,7 @@ export class Replica<T extends object> {
     else this.places.delete(id);
     if (s.tomb) this.tombs.set(id, { ...s.tomb });
     else this.tombs.delete(id);
+    this.touch(id);
     return s.doc === undefined
       ? { op: 'remove', id, ...this.about(meta), restored: true }
       : {
@@ -1195,7 +1258,10 @@ export class Replica<T extends object> {
     for (const [id, stamps] of [...this.pathStamps]) {
       const doc = this.docs.get(id);
       for (const [p, v] of [...stamps])
-        if (v.t < cutoff && !hasPath(doc, p)) stamps.delete(p);
+        if (v.t < cutoff && !hasPath(doc, p)) {
+          stamps.delete(p);
+          this.digests.delete(id);
+        }
       if (!stamps.size) this.pathStamps.delete(id);
     }
     for (const [id, all] of [...this.layers]) {
@@ -1216,6 +1282,7 @@ export class Replica<T extends object> {
     const cur = this.places.get(id)?.v;
     if (cur && compareHLC(at, cur) <= 0) return false;
     this.places.set(id, { parent: place.parent, order: place.order, v: at });
+    this.touch(id);
     return true;
   }
 
@@ -1230,7 +1297,7 @@ export class Replica<T extends object> {
     if (eff && compareHLC(v, eff) <= 0) return false;
     const doc = this.docs.get(id) as T;
     let next = gone ? deletePath(doc, path) : setPath(doc, path, value);
-    this.composed.delete(id);
+    this.touch(id);
     let stamps = this.pathStamps.get(id);
     if (!stamps) this.pathStamps.set(id, (stamps = new Map()));
     // This write covers descendants with older stamps; newer ones stand.
@@ -1296,6 +1363,37 @@ export class Replica<T extends object> {
       else this.applyLeaf(id, p.path, p.value, p.v, p.gone);
     }
   }
+}
+
+/** See {@link Replica.digest}. */
+export interface Digest {
+  /** The document on its base channel, and its place. */
+  doc: number;
+  /** channel → the values on it. */
+  layers: ReadonlyMap<string, number>;
+}
+
+function stampKey(v: HLC | undefined): string {
+  return v ? `${v.t}.${v.c}.${v.n}` : '';
+}
+
+/** 52 bits: two of them add up exactly (see `addHash`). (cyrb53) */
+function hash52(s: string): number {
+  let a = 0xdeadbeef;
+  let b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return 2 ** 32 * (b & 0xfffff) + (a >>> 0);
+}
+
+/** Combine hashes, in any order. */
+export function addHash(a: number, b: number): number {
+  return (a + b) % 2 ** 52;
 }
 
 function copyLayers(

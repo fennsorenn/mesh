@@ -70,10 +70,7 @@ async function whole(p: MeshPeer) {
       });
       parents.set(id, p.tree.parentOf(id)!.id);
     }
-    // (Known, for M11: what was on its way as the last mount went stays in
-    // memory, see divergences.test.ts of the core.)
-    if (p.mountsOf(SHARE).length)
-      for (const { id, ...rest } of cachedOf(p, t)) docs.set(id, rest);
+    for (const { id, ...rest } of cachedOf(p, t)) docs.set(id, rest);
     // (Of another home's, none is kept.)
     for (const id of made)
       if (replica.isTombstoned(id) && p.isOwnHome(t, id)) tombs.push(id);

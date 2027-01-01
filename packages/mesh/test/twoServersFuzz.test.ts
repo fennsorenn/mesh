@@ -26,7 +26,7 @@ describe.each(LAYERS ? [LAYERS === '1'] : [false, true])(
   (layers) => {
     for (let seed = FROM; seed < FROM + SEEDS; seed++)
       it(`seed ${seed}`, async () => {
-        const { steps, difference } = await playRandom(seed, STEPS, {
+        const { steps, difference, repaired } = await playRandom(seed, STEPS, {
           drops: DROPS,
           ackMs: DROPS.length ? 100 : undefined,
           outside: seed % 3 === 0,
@@ -35,7 +35,7 @@ describe.each(LAYERS ? [LAYERS === '1'] : [false, true])(
         });
         if (difference)
           expect.fail(
-            `${difference}\n${steps.map((s) => JSON.stringify(s)).join('\n')}`
+            `${difference}\nrepaired: ${repaired.join('; ')}\n${steps.map((s) => JSON.stringify(s)).join('\n')}`
           );
       });
   }

@@ -1,15 +1,24 @@
 /**
- * Known divergences: scripts after which two peers disagree until the next
- * write or full snapshot, cut down from random runs (twoServersFuzz.test.ts;
- * the number is the seed). `it.fails`: a test here breaks when its script starts
- * to agree. Then it is a plain test from there on. Phase M11 (repair on
- * reconnect) is to turn all of them.
- *
- * With links that drop, the outcome depends on real time, so those are listed
- * by seed: TWO_FUZZ_STEPS=60 TWO_FUZZ_DROPS=ab,bt,aa, from 3000 on, 100 seeds.
+ * Known divergences: scripts that leave two peers with different documents,
+ * since a value crossed a refusal or a removal, cut down from random runs
+ * (twoServersFuzz.test.ts; the number is the seed). The peers find and repair
+ * them by comparing (repair.ts); each has to be on record with what differed,
+ * so that it isn't mistaken for a script that no longer diverges. (Those that
+ * need a dropped link are in droppedLinks.test.ts, those of batches in
+ * batchFuzz.test.ts.)
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { play, type Step, type WorldOptions } from './twoServers.js';
+import {
+  batch,
+  edit,
+  flush,
+  make,
+  play,
+  twoServers,
+  under,
+  type Step,
+  type WorldOptions,
+} from './twoServers.js';
 
 beforeAll(() => void vi.spyOn(console, 'error').mockImplementation(() => {}));
 afterAll(() => void vi.restoreAllMocks());
@@ -183,26 +192,39 @@ const KNOWN: [seed: number, name: string, opts: WorldOptions, steps: Step[]][] =
   ],
 ];
 
-describe('known divergences (for M11)', () => {
-  it.fails.each(KNOWN)('%i: %s', async (_seed, _name, opts, steps) => {
-    expect((await play(steps, opts)).difference).toBeUndefined();
+describe('known divergences', () => {
+  it.each(KNOWN)('%i: %s', async (_seed, _name, opts, steps) => {
+    // Whether the writes cross hangs on when the links deliver, so a busy
+    // computer may need more than one go.
+    let found: string[] = [];
+    for (let i = 0; i < 10 && !found.length; i++) {
+      const { difference, repaired } = await play(steps, opts);
+      expect(difference).toBeUndefined();
+      found = repaired;
+    }
+    // Not there by itself: it was found, and says what it was.
+    expect(found).not.toEqual([]);
   });
 
-  it.todo(
-    'with dropped links, layers: 3019 3025 3032 3064 3067 3093, 13% of 3000–3399'
-  );
-  it.todo('with dropped links, no layers: 3030 3040 3049 3053 3055 3060 3083');
-  it.todo(
-    'batchFuzz: 88 228 230 263 281 286 1077 1219 3028 3101 3110, with taps 2 1036 2011 3158, about 1 of 100: ' +
-      'a write that crosses the refusal of what it is below'
-  );
-  it.todo(
-    'the id of a removed document used for another type in another home, the removal refused: acks hang'
-  );
-  it.todo('an undo that times out keeps its redo step');
-  it.todo(
-    'a write from a home on its way as the last mount of its share goes: it stays in memory here ' +
-      '(mesh-storage fuzz.test.ts, seed 115)'
-  );
-  it.todo('seed 94016, 15 steps, drops ab: a document below a node that is gone');
+  it('an unsaved document removed in a batch that is refused takes what is below it along (seed 3230)', async () => {
+    const w = await twoServers({ layers: true });
+    try {
+      const at = (id: string, channel: string) => ({ ...under(id), channel });
+      await w.step(make('A', 'n1', at('R', 'runtime')));
+      await w.step(make('A', 'n2', at('n1', 'preview')));
+      await w.step(make('A', 'n3'));
+      await w.step(flush());
+      // A saved document can't go below an unsaved one.
+      await w.step(
+        batch(edit('A', 'move', 'n3', under('n1')), edit('A', 'remove', 'n1'))
+      );
+      expect(w.writes.at(-2)!.edit.m).toBe('move');
+      expect(w.holds(w.peers.A, 'n1')).toBe(false);
+      expect(w.holds(w.peers.A, 'n2')).toBe(false);
+      expect(await w.difference()).toBeUndefined();
+      expect(w.repaired()).toEqual([]);
+    } finally {
+      w.close();
+    }
+  });
 });

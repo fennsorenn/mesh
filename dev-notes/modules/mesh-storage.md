@@ -346,10 +346,10 @@ FUZZ_PG=postgres://… FUZZ_PG_MODULE=/abs/path/file.js pnpm exec vitest run fuz
   `pg-pool`, which breaks. Bundle `pg` into one CommonJS file first, e.g. with esbuild,
   and have `require('pg')` find that.
 
-**Known gap** (seed 115, for 0.4 M11): a write that is on its way as the last mount of
-its share goes stays in the server's memory. It is the core's, see [Known
-gap](mesh.md#known-gap-late-write-after-unmount); the fuzz test leaves copies out while
-nothing mounts the share.
+The test compares a server's copies of other homes as well, also while nothing mounts the
+share: what was on its way as the last mount went is forgotten by the core (seed 115
+showed it; see [A late write after an
+unsubscribe](mesh.md#known-gap-late-write-after-unmount)).
 
 ## Extending
 

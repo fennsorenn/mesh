@@ -106,6 +106,38 @@ export interface SubscribeMsg {
   t: 'sub';
   subId: string;
   sub: SubscriptionRequest;
+  /** The sender still holds documents of it, from before the link: a `sum`
+   *  may do as the answer (repair.ts). */
+  have?: true;
+}
+
+/** From the source of a subscription: one hash over the documents it gives by
+ *  it inside `complete` (repair.ts). */
+export interface SumMsg {
+  t: 'sum';
+  subId: string;
+  hash: string;
+  complete: SnapshotScope[];
+  /** Ids left out: they changed just now. */
+  except?: string[];
+}
+
+/** To the source: its hash isn't ours. Every document held there, with its
+ *  hash; '' for one to be sent in any case. */
+export interface SumsMsg {
+  t: 'sums';
+  subId: string;
+  docs: Record<string, string>;
+  /** As in the `sum` it answers. */
+  except?: string[];
+}
+
+/** To the source: compare (it answers with a `sum`). */
+export interface SumAskMsg {
+  t: 'sum_ask';
+  subId: string;
+  /** Leave these out: a write of ours to them is on its way. */
+  except?: string[];
 }
 
 export interface SnapshotDoc {
@@ -177,6 +209,9 @@ export interface SubOkMsg {
   /** The subscriber already gets that unit, by this subscription of its:
    *  `docs` is empty. (This one itself: only what is `above` changed.) */
   same?: string;
+  /** Only the documents that a comparison found to differ (repair.ts): what
+   *  is neither in `docs` nor `gone` is the same on both sides. */
+  compared?: { gone: string[] };
 }
 
 /** What documents sit below that the receiver isn't shown, but has documents
@@ -528,6 +563,9 @@ export type MeshMessage =
   | SubWaitMsg
   | OpEnvelope
   | SubscribeMsg
+  | SumMsg
+  | SumsMsg
+  | SumAskMsg
   | SubOkMsg
   | AboveMsg
   | SubErrMsg
