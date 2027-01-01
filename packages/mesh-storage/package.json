@@ -1,0 +1,50 @@
+{
+  "name": "@fennsorenn/mesh-storage",
+  "version": "0.4.0",
+  "description": "Storage adapters for @fennsorenn/mesh: one table of JSON documents, or a table per type.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fennsorenn/mesh.git",
+    "directory": "packages/mesh-storage"
+  },
+  "exports": {
+    "./json": {
+      "source": "./src/json.ts",
+      "types": "./dist/json.d.ts",
+      "import": "./dist/json.js"
+    },
+    "./typed": {
+      "source": "./src/typed.ts",
+      "types": "./dist/typed.d.ts",
+      "import": "./dist/typed.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm run build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fennsorenn/mesh": "workspace:^"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}
