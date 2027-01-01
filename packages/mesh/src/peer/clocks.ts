@@ -2,7 +2,13 @@ import type { FieldWrite } from '../paths.js';
 import type { PongMsg } from '../wire.js';
 import type { Core } from './core.js';
 import type { AnyCollection, ClockState } from './types.js';
-import { CLOCK_BURST, CLOCK_BURST_MS, CLOCK_HANDSHAKE_TIMEOUT_MS, CLOCK_INTERVAL_MS, CLOCK_WINDOW } from './util.js';
+import {
+  CLOCK_BURST,
+  CLOCK_BURST_MS,
+  CLOCK_HANDSHAKE_TIMEOUT_MS,
+  CLOCK_INTERVAL_MS,
+  CLOCK_WINDOW,
+} from './util.js';
 
 /** How far the clocks of linked peers are off, and values told in their time. */
 export class PeerClocks {
@@ -75,7 +81,11 @@ export class PeerClocks {
 
   ping(peerId: string, state: ClockState): number {
     const seq = ++state.seq;
-    this.core.routing.sendTo(peerId, { t: 'ping', seq, tSent: this.core.now() });
+    this.core.routing.sendTo(peerId, {
+      t: 'ping',
+      seq,
+      tSent: this.core.now(),
+    });
     return seq;
   }
 
@@ -116,7 +126,7 @@ export class PeerClocks {
   }
 
   /** The handshake's clock step is done for a link: subscribe over it. */
-  clockReady(peerId: string, state: ClockState): void {
+  private clockReady(peerId: string, state: ClockState): void {
     if (state.ready || this.clocks.get(peerId) !== state) return;
     state.ready = true;
     this.core.subs.reconcileInterests();

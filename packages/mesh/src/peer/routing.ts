@@ -37,7 +37,7 @@ export class Routing {
    *  a move those of `pre` whose interest still covers the document (who
    *  gains or loses it hears otherwise, see serveMoved); else whose interest
    *  covers it now. */
-  targetsOf(
+  private targetsOf(
     col: AnyCollection,
     env: OpEnvelope,
     pre: string[] | undefined
@@ -160,7 +160,7 @@ export class Routing {
   }
 
   /** What `peerId` may receive of `msg`, or null for nothing. */
-  egress(peerId: string, msg: MeshMessage): MeshMessage | null {
+  private egress(peerId: string, msg: MeshMessage): MeshMessage | null {
     if (this.core.routes.isSibling(peerId)) {
       const m = this.core.linking.directOnly(msg);
       if (!m) return null;

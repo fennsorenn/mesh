@@ -1,8 +1,21 @@
 import type { ChannelProps } from '../channels.js';
-import type { Collection, LocalWrite, ValidateContext, WriteHandle, WriteOutcome } from '../collection.js';
+import type {
+  Collection,
+  LocalWrite,
+  ValidateContext,
+  WriteHandle,
+  WriteOutcome,
+} from '../collection.js';
 import type { Place } from '../containment.js';
 import { GRANT_RTYPE, type GrantDoc } from '../grant.js';
-import { deepEqual, deletePath, type FieldWrite, fieldWrites, flattenToLeaves, setPath } from '../paths.js';
+import {
+  deepEqual,
+  deletePath,
+  type FieldWrite,
+  fieldWrites,
+  flattenToLeaves,
+  setPath,
+} from '../paths.js';
 import type { AppliedChange } from '../replica.js';
 import { roundFloats } from '../shapes.js';
 import { SHARE_RTYPE } from '../share.js';
@@ -10,7 +23,15 @@ import type { HLC } from '../sync.js';
 import type { DocOp, UnsaveRequest } from '../wire.js';
 import type { Core } from './core.js';
 import type { AnyCollection, OpenSet, SetEntry } from './types.js';
-import { CLOSED, done, errMsg, isObject, makeUndoEntry, uuid, wholeWrites } from './util.js';
+import {
+  CLOSED,
+  done,
+  errMsg,
+  isObject,
+  makeUndoEntry,
+  uuid,
+  wholeWrites,
+} from './util.js';
 
 /** Writes made on this peer. */
 export class Writes {
@@ -31,7 +52,7 @@ export class Writes {
 
   /** An `unsave` this peer issues (undo of a save). Its home says what
    *  becomes of the document; until then it stays as it is. */
-  writeUnsave(
+  private writeUnsave(
     col: AnyCollection,
     w: LocalWrite,
     set: OpenSet,
@@ -169,7 +190,7 @@ export class Writes {
 
   /** `id` isn't saved any more, but still here: a durable peer deletes what
    *  it stored. */
-  unstored(
+  private unstored(
     col: AnyCollection,
     id: string,
     channel: string,
@@ -313,7 +334,7 @@ export class Writes {
     return out;
   }
 
-  write(col: AnyCollection, w: LocalWrite): WriteHandle {
+  private write(col: AnyCollection, w: LocalWrite): WriteHandle {
     let ch = this.core.channels.get(w.channel);
     if (!ch) throw new Error(`unknown channel '${w.channel}'`);
     if (!w.hydrateV) {
@@ -422,7 +443,7 @@ export class Writes {
 
   /** The write to `id` that `ack` is the end of waits for something: later ones
    *  about the document go behind it. */
-  waits(id: string, ack: Promise<WriteOutcome>): WriteHandle {
+  private waits(id: string, ack: Promise<WriteOutcome>): WriteHandle {
     const over = ack.then(
       () => {},
       () => {}
@@ -437,7 +458,7 @@ export class Writes {
 
   /** A stamped local write (see localWrite); a guarded one inside the open
    *  batch, in the set of its home. */
-  writeStamped(
+  private writeStamped(
     col: AnyCollection,
     ch: ChannelProps,
     w: LocalWrite,
@@ -467,7 +488,7 @@ export class Writes {
     }
   }
 
-  writeInSet(
+  private writeInSet(
     col: AnyCollection,
     ch: ChannelProps,
     w: LocalWrite,

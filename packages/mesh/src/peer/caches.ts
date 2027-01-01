@@ -173,7 +173,8 @@ export class Caches {
         )
         .map(({ col, id }) => ({ rtype: col.rtype, id }));
       for (const { id } of out) this.core.incoming.shake(id);
-      if (out.length) this.core.routing.transmit(peer, { t: 'drop', docs: out });
+      if (out.length)
+        this.core.routing.transmit(peer, { t: 'drop', docs: out });
     }
   }
 

@@ -40,7 +40,7 @@ export class Incoming {
   /** Documents that came back from a removal here, or had a move without an
    *  ack refused → when. A writer below one may have let go of what it writes
    *  to (see answerUnacked). */
-  readonly shaken = new Map<string, number>();
+  private readonly shaken = new Map<string, number>();
 
   handleOp(senderId: string, env: OpEnvelope): void {
     if (this.refuseUnknown(senderId, [env])) return;
@@ -70,7 +70,7 @@ export class Incoming {
   /** Refuse one incoming committed op: nack its writer with what stands, and
    *  — when we decide it and a forwarder may already hold it — restate that
    *  to everyone. */
-  refuseOp(
+  private refuseOp(
     senderId: string,
     col: AnyCollection,
     env: OpEnvelope,
@@ -106,7 +106,7 @@ export class Incoming {
    *  that still held it, and so where it sat there. Another move, or a
    *  refusal of that one, may have it elsewhere at some peer: say where it
    *  is. */
-  placeAnew(col: AnyCollection, id: string): void {
+  private placeAnew(col: AnyCollection, id: string): void {
     const at = col.replica.placeOf(id);
     const v = col.replica.rootStamp(id);
     if (!at?.v || !v || compareHLC(at.v, v) === 0) return;
@@ -138,7 +138,7 @@ export class Incoming {
     this.shaken.set(id, this.core.now());
   }
 
-  shakenSince(): number {
+  private shakenSince(): number {
     return this.core.now() - (this.core.cfg.ackTimeoutMs ?? 4000) * 2;
   }
 
@@ -151,7 +151,7 @@ export class Incoming {
    *  on its way, the writer has let go of the document, and of this write with
    *  it: it gets the document back as it is here. If there is none, it is told
    *  so. */
-  answerUnacked(
+  private answerUnacked(
     peer: string,
     {
       col,
@@ -256,13 +256,13 @@ export class Incoming {
 
   /** Our own writes, coming back, are dropped (loop suppression); one that asks
    *  us to decide it isn't ours, and refuses its set. */
-  refuseOwn(senderId: string, ops: OpEnvelope[]): boolean {
+  private refuseOwn(senderId: string, ops: OpEnvelope[]): boolean {
     if (!ops.some((e) => e.origin === this.core.id && e.ack)) return false;
     this.refuseAll(senderId, ops, 'denied');
     return true;
   }
 
-  refuseAll(senderId: string, ops: OpEnvelope[], reason: string): void {
+  private refuseAll(senderId: string, ops: OpEnvelope[], reason: string): void {
     for (const { ack, rtype, id } of ops)
       if (ack)
         this.core.routing.sendTo(senderId, {
@@ -279,7 +279,7 @@ export class Incoming {
    *  `ops`? Peers that talk declare the same (see declarationHash), so this
    *  is an error of the sender: said here and to it, and none of the set is
    *  taken. */
-  refuseUnknown(senderId: string, ops: OpEnvelope[]): boolean {
+  private refuseUnknown(senderId: string, ops: OpEnvelope[]): boolean {
     const bad = ops.find(
       (e) =>
         !this.core.collections.get(e.rtype)?.stores ||
@@ -299,7 +299,7 @@ export class Incoming {
   /** Apply an incoming set with observer notifications held until all of it
    *  is in and what we pass on bundled per recipient; then its `afterCommit`
    *  callbacks. */
-  applySet(senderId: string, ops: OpEnvelope[], loaded = false): void {
+  private applySet(senderId: string, ops: OpEnvelope[], loaded = false): void {
     if (this.refuseOwn(senderId, ops)) return;
     // Sets this peer decides wait for what they need loaded (lazy.ts); a
     // sender's later sets wait behind them, so its writes keep their order.
@@ -361,7 +361,7 @@ export class Incoming {
 
   /** Check and apply one incoming set (see above). Returns the `afterCommit`
    *  callbacks to run once it is out. */
-  applyTx(senderId: string, ops: OpEnvelope[]): (() => void)[] {
+  private applyTx(senderId: string, ops: OpEnvelope[]): (() => void)[] {
     // Where a restore puts its root is the home's to say, not the sender's.
     const kept = (env: OpEnvelope) => {
       const k =
@@ -1012,7 +1012,7 @@ export class Incoming {
 
   /** Apply one op of a set this peer doesn't decide: optimistically, its
    *  ack carried back from the decider, passed on toward it. */
-  applyOptimistic(
+  private applyOptimistic(
     senderId: string,
     it: {
       col: AnyCollection;
@@ -1175,7 +1175,7 @@ export class Incoming {
    *  and to our other subscribers meanwhile, as its writer does: until the
    *  answer (passAck). One that can't stand on what is here (its parent is
    *  gone, a loop) is only passed on. */
-  passOn(
+  private passOn(
     senderId: string,
     it: {
       col: AnyCollection;
@@ -1299,7 +1299,7 @@ export class Incoming {
   }
 
   /** Could document `id` sit at `place` in the tree as it is here? */
-  standsHere(col: AnyCollection, id: string, place: Place): boolean {
+  private standsHere(col: AnyCollection, id: string, place: Place): boolean {
     const p = place.parent;
     return (
       (!p || p.rtype === HOME_RTYPE || this.core.index.has(p.id)) &&
@@ -1415,7 +1415,7 @@ export class Incoming {
   }
 
   /** Does the document sit where another write than `env` put it? */
-  placedSince(col: AnyCollection, env: OpEnvelope): boolean {
+  private placedSince(col: AnyCollection, env: OpEnvelope): boolean {
     const cur = col.replica.placeOf(env.id)?.v;
     const v = env.at?.v ?? env.v;
     return !!cur && !!v && compareHLC(cur, v) !== 0;
@@ -1425,7 +1425,7 @@ export class Incoming {
    *  another one: its id. Undefined when the write leaves it where it is.
    *  Compared with where its writer placed it: a shared root sits under its
    *  share document in the index. */
-  movedTo(
+  private movedTo(
     col: AnyCollection,
     env: OpEnvelope,
     places?: ReadonlyMap<string, Place>
@@ -1438,7 +1438,7 @@ export class Incoming {
   /** Restate what stands for `id` after refusing a write others may already
    *  hold (one that came through a forwarder): the current document — or its
    *  removal — re-issued under a fresh stamp to every subscriber. */
-  issueCanonical(col: AnyCollection, id: string): void {
+  private issueCanonical(col: AnyCollection, id: string): void {
     if (!col.stores) return;
     const ch = col.baseOf(id);
     const doc = col.replica.raw(id);

@@ -113,8 +113,10 @@ export class Places {
   }
 
   /** Take an unanswered move back for now, at our subscribers too. */
-  yieldMove(p: Waiting): void {
-    const had = this.core.upstream ? [] : this.core.routing.holders(p.col, p.id);
+  private yieldMove(p: Waiting): void {
+    const had = this.core.upstream
+      ? []
+      : this.core.routing.holders(p.col, p.id);
     p.yielded = true;
     this.core.acks.revertPending(p);
     this.core.acks.restate(p.col, p.id, had);

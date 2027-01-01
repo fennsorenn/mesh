@@ -1,7 +1,18 @@
 import { isClientParticipant, participantServer } from '../sync.js';
-import type { OpEnvelope, SnapshotScope, SubOkMsg, SubScope, SubscriptionRequest } from '../wire.js';
+import type {
+  OpEnvelope,
+  SnapshotScope,
+  SubOkMsg,
+  SubScope,
+  SubscriptionRequest,
+} from '../wire.js';
 import type { Core } from './core.js';
-import type { AnyCollection, Interest, MeshSubscription, OutSub } from './types.js';
+import type {
+  AnyCollection,
+  Interest,
+  MeshSubscription,
+  OutSub,
+} from './types.js';
 import { fieldAt, isPlace, NO_UNIT_YET, parentsFirst, uuid } from './util.js';
 
 /** Subscriptions of this peer: their sources, and the snapshots that come. */
@@ -205,7 +216,8 @@ export class Subscribing {
     const out = this.core.comparing
       .loose(sub)
       .filter(
-        ({ col, id }) => !this.core.caches.isKept(col, id) && !covered(col.rtype, id)
+        ({ col, id }) =>
+          !this.core.caches.isKept(col, id) && !covered(col.rtype, id)
       )
       .map(({ col, id }) => ({ rtype: col.rtype, id }));
     if (out.length) this.core.caches.forgetDocs(out);
@@ -219,7 +231,7 @@ export class Subscribing {
    *  issued us (on its home) serves only the interest in that home
    *  (`tabHome`). `sub` null: a unit nobody has placed yet, which anybody may
    *  have that granted us any of what can be in one. */
-  sourcesFor(sub: SubScope | null, tabHome?: string): Set<string> {
+  private sourcesFor(sub: SubScope | null, tabHome?: string): Set<string> {
     const out = new Set<string>();
     const ownServer = participantServer(this.core.id);
     // A root we don't hold yet can't be placed here: see subCovered.
@@ -254,7 +266,7 @@ export class Subscribing {
 
   /** Has a source that may have the unit said whether it does? A participant
    *  speaks for its own home only: that it hasn't got it says nothing. */
-  isAnswered(interest: Interest): boolean {
+  private isAnswered(interest: Interest): boolean {
     const legs = [...interest.legs.values()].filter(
       (l) => !this.core.routes.isSibling(l.peer)
     );
@@ -294,7 +306,9 @@ export class Subscribing {
     const touched = entry.touched;
     entry.touched = new Set();
     const pending = this.core.caches.pendingKeys();
-    const movedIn = scopes.length ? this.core.caches.movedInto(entry.sub, scopes) : [];
+    const movedIn = scopes.length
+      ? this.core.caches.movedInto(entry.sub, scopes)
+      : [];
     const inside = (col: AnyCollection, id: string): boolean =>
       scopes.length > 0 &&
       this.core.inScopes(col.rtype, id, scopes) &&
@@ -419,7 +433,13 @@ export class Subscribing {
           tomb: undefined,
           ...this.core.layering.baseFrom(col, d.id, senderId, d.ch, d.by),
         });
-        this.core.layering.takeLayers(senderId, col, d, entry, wholly(col, d.id));
+        this.core.layering.takeLayers(
+          senderId,
+          col,
+          d,
+          entry,
+          wholly(col, d.id)
+        );
         this.core.acks.restate(col, d.id, had, senderId);
         for (const f of after) this.core.sets.runAfter(f);
         continue;
@@ -475,12 +495,21 @@ export class Subscribing {
         this.core.routing.relay(col, env, senderId, pre, decider);
       };
       applied(col.applyOp('upsert', d.id, undefined, data, v, meta, at), {
-        ...this.core.routing.snapshotEnv(col, 'upsert', d.id, data, v, senderId),
+        ...this.core.routing.snapshotEnv(
+          col,
+          'upsert',
+          d.id,
+          data,
+          v,
+          senderId
+        ),
         at,
       });
       // It may have moved since its root was written.
       if (at.v) {
-        const pre = col.replica.has(d.id) ? this.core.routing.holders(col, d.id) : [];
+        const pre = col.replica.has(d.id)
+          ? this.core.routing.holders(col, d.id)
+          : [];
         applied(
           col.applyOp('move', d.id, undefined, undefined, at.v, meta, at),
           {
@@ -504,7 +533,14 @@ export class Subscribing {
         // A stamp with no value: the key was removed.
         const w = fieldAt(data, path);
         applied(col.applyOp('fields', d.id, undefined, w, pv, meta), {
-          ...this.core.routing.snapshotEnv(col, 'fields', d.id, w, pv, senderId),
+          ...this.core.routing.snapshotEnv(
+            col,
+            'fields',
+            d.id,
+            w,
+            pv,
+            senderId
+          ),
         });
       }
       this.core.layering.takeLayers(senderId, col, d, entry, wholly(col, d.id));
@@ -545,7 +581,14 @@ export class Subscribing {
         }
         this.core.routing.relay(
           col,
-          this.core.routing.snapshotEnv(col, 'remove', t.id, undefined, t.v, senderId),
+          this.core.routing.snapshotEnv(
+            col,
+            'remove',
+            t.id,
+            undefined,
+            t.v,
+            senderId
+          ),
           senderId,
           preRecipients,
           decider
@@ -571,7 +614,9 @@ export class Subscribing {
         absent.push({ rtype: col.rtype, id });
         if (part) this.core.repair.took(senderId, id, ['extra'], !wasActive);
       });
-      for (const { col, id } of part ? this.core.comparing.loose(entry.sub) : [])
+      for (const { col, id } of part
+        ? this.core.comparing.loose(entry.sub)
+        : [])
         if (
           goneThere!.has(id) &&
           !absent.some((d) => d.id === id) &&
@@ -584,12 +629,18 @@ export class Subscribing {
       const gone = new Set(absent.map((d) => d.id));
       for (const { id } of [...absent])
         for (const d of this.core.removals.below(id))
-          if (!gone.has(d.id) && this.core.endings.outlives(d.col, d.id, senderId)) {
+          if (
+            !gone.has(d.id) &&
+            this.core.endings.outlives(d.col, d.id, senderId)
+          ) {
             gone.add(d.id);
             absent.push({ rtype: d.col.rtype, id: d.id });
           }
       if (absent.length)
-        this.core.caches.forgetDocs(absent, { except: senderId, origin: senderId });
+        this.core.caches.forgetDocs(absent, {
+          except: senderId,
+          origin: senderId,
+        });
       this.core.comparing.forgetLeftBelow(absent, senderId);
       for (const { col, id } of waitedOn) {
         const had = this.core.routing.holders(col, id);

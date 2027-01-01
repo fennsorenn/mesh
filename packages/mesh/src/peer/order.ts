@@ -7,7 +7,13 @@ import { SHARE_RTYPE } from '../share.js';
 import { compareHLC, type NodeRef } from '../sync.js';
 import type { OpEnvelope } from '../wire.js';
 import type { Core } from './core.js';
-import type { AnyCollection, OpenSet, Spot, UndoEntry, UndoStep } from './types.js';
+import type {
+  AnyCollection,
+  OpenSet,
+  Spot,
+  UndoEntry,
+  UndoStep,
+} from './types.js';
 import { besideKey, isSettled, MAX_ORDER_KEY, settledStamp } from './util.js';
 
 /** Where a document goes among its siblings. */
@@ -60,7 +66,12 @@ export class Ordering {
 
   /** The order key for `id` at position `where` among the children of
    *  `parentId`: `key`, if it sorts there, else a new one. */
-  orderAt(parentId: string, id: string, where: Position, key?: string): string {
+  private orderAt(
+    parentId: string,
+    id: string,
+    where: Position,
+    key?: string
+  ): string {
     const stored = this.storedBeside(parentId, id, where);
     const keyOf = (sib: string | undefined): string | null =>
       (sib !== undefined &&
@@ -114,7 +125,11 @@ export class Ordering {
   /** The siblings next to `where` below `parentId` that are in storage only,
    *  as far as they are known now: told by the loader at once, or looked up
    *  before the write was decided (`findBeside`). */
-  storedBeside(parentId: string, id: string, where: Position): StoredSibling[] {
+  private storedBeside(
+    parentId: string,
+    id: string,
+    where: Position
+  ): StoredSibling[] {
     const found = this.lookBeside(parentId, id, where);
     const list = Array.isArray(found)
       ? found
@@ -130,9 +145,9 @@ export class Ordering {
   }
 
   /** What `findBeside` found, for the write that waited for it. */
-  readonly beside = new Map<string, StoredSibling[]>();
+  private readonly beside = new Map<string, StoredSibling[]>();
 
-  lookBeside(
+  private lookBeside(
     parentId: string,
     id: string,
     where: Position
@@ -151,7 +166,7 @@ export class Ordering {
   }
 
   /** Can a document of `rtype` have children that aren't in memory? */
-  mayHideChildren(rtype: string): boolean {
+  private mayHideChildren(rtype: string): boolean {
     for (const [t, m] of this.core.models)
       if (
         (m.parents ?? [HOME_RTYPE]).includes(rtype) &&
@@ -258,7 +273,8 @@ export class Ordering {
       ...this.core.history.redoStack,
     ])
       g.entries.forEach(fix);
-    for (const p of this.core.acks.pendingAcks.values()) if (p.undo) fix(p.undo);
+    for (const p of this.core.acks.pendingAcks.values())
+      if (p.undo) fix(p.undo);
   }
 
   /** Where (rtype, id) sits, by its neighbours too (see Spot). */
@@ -312,7 +328,7 @@ export class Ordering {
     for (const p of due) set.after.push(() => this.rebalance(p));
   }
 
-  crowded(id: string): boolean {
+  private crowded(id: string): boolean {
     const key = this.core.index.orderOf(id);
     if (!key) return false;
     if (key.length > MAX_ORDER_KEY) return true;
@@ -327,7 +343,7 @@ export class Ordering {
    *  it, so appends still on their way, keyed after it, stay last. A key grown
    *  long: all get short, even keys. Not anybody's action: off the undo
    *  stack. */
-  rebalance(parentId: string): void {
+  private rebalance(parentId: string): void {
     // Keys of siblings that are only in storage can't be seen.
     if (this.core.lazyState.active && !this.core.lazyState.isComplete(parentId))
       return;

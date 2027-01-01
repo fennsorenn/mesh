@@ -25,7 +25,7 @@ export class Endings {
 
   /** The creator of a document that goes with it, or, once saved, went with
    *  it before. */
-  creatorThere(col: AnyCollection, id: string): Creator | undefined {
+  private creatorThere(col: AnyCollection, id: string): Creator | undefined {
     const r = col.replica;
     const former = r.formerOf(id);
     const base = former?.base ?? r.baseOf(id);
@@ -176,7 +176,7 @@ export class Endings {
    *  want: that goes. */
   readonly sentOnce = new Map<string, Set<string>>();
 
-  once(
+  private once(
     col: AnyCollection,
     id: string,
     ch: string,
@@ -303,7 +303,14 @@ export class Endings {
         });
         for (const [p, v] of Object.entries(r.pathStampsOf(id) ?? {}))
           send(
-            this.core.routing.snapshotEnv(col, 'fields', id, fieldAt(doc, p), v, c.by)
+            this.core.routing.snapshotEnv(
+              col,
+              'fields',
+              id,
+              fieldAt(doc, p),
+              v,
+              c.by
+            )
           );
       }
       for (const [ch, l] of r.layersOf(id)) {
@@ -353,7 +360,7 @@ export class Endings {
   }
 
   /** What is held on channels with a time limit. */
-  *timed(): Generator<{
+  private *timed(): Generator<{
     col: AnyCollection;
     id: string;
     ch: string;
@@ -403,7 +410,14 @@ export class Endings {
           const v = this.core.clock.tick();
           const doc = r.renewBase(id, v);
           const env = {
-            ...this.core.routing.snapshotEnv(col, 'upsert', id, doc, v, this.core.id),
+            ...this.core.routing.snapshotEnv(
+              col,
+              'upsert',
+              id,
+              doc,
+              v,
+              this.core.id
+            ),
             at: r.placeOf(id),
           };
           this.core.layering.firm.add(env);

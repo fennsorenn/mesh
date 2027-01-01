@@ -12,14 +12,27 @@ import { GrantStore } from '../grants.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from '../home.js';
 import { Lazy } from '../lazy.js';
 import { MAILBOX_RTYPE, type Mailboxes, mailboxModel } from '../mailbox.js';
-import { compileModels, declarationHash, type ModelClass, modelOf, type ModelRead, sameModel } from '../model.js';
+import {
+  compileModels,
+  declarationHash,
+  type ModelClass,
+  modelOf,
+  type ModelRead,
+  sameModel,
+} from '../model.js';
 import { deepEqual } from '../paths.js';
 import type { Repair } from '../repair.js';
 import { Shapes } from '../shapes.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from '../share.js';
 import { DirectRoutes, SIBLING_DEFAULTS, SiblingPairs } from '../siblings.js';
 import { type KeyPair, KeyRing, Signer } from '../signing.js';
-import { type Grant, type GrantInput, isClientParticipant, participantServer, subscriptionMatches } from '../sync.js';
+import {
+  type Grant,
+  type GrantInput,
+  isClientParticipant,
+  participantServer,
+  subscriptionMatches,
+} from '../sync.js';
 import type { MeshTransport, PeerLink } from '../transport.js';
 import { UNIT_IDLE_MS, Units } from '../units.js';
 import type { SnapshotScope, SubScope } from '../wire.js';
@@ -47,7 +60,12 @@ import { Serving } from './serving.js';
 import { WriteSets } from './sets.js';
 import { Shares } from './shares.js';
 import { Subscribing } from './subscribing.js';
-import type { AnyCollection, Interest, MeshPeerConfig, MeshStatus } from './types.js';
+import type {
+  AnyCollection,
+  Interest,
+  MeshPeerConfig,
+  MeshStatus,
+} from './types.js';
 import { UndoLog } from './undo.js';
 import { UnitLegs } from './unitLegs.js';
 import { NO_UNIT_YET, SIBLING_TICK_MS, uuid } from './util.js';
@@ -62,10 +80,10 @@ export class Core {
 
   readonly cfg: MeshPeerConfig;
   readonly collections = new Map<string, AnyCollection>();
-  /** The declared models by type, from `MeshPeerConfig.models` in either
-   *  form. */
   /** Of our declarations: what a peer we talk to must have too. */
   readonly modelsHash: string;
+  /** The declared models by type, from `MeshPeerConfig.models` in either
+   *  form. */
   readonly models: Map<string, ModelDecl<any>>;
   /** Lazy loading state (lazy.ts); inert without a loader or model load. */
   readonly lazyState: Lazy;
@@ -74,7 +92,8 @@ export class Core {
   readonly index = new ContainmentIndex({
     outerParent: (id) =>
       this.sharing.shareByRoot?.get(id) ??
-      (this.unitLegs.unitsAbove?.get(id) ?? this.unitLegs.hiddenAbove?.get(id))?.id ??
+      (this.unitLegs.unitsAbove?.get(id) ?? this.unitLegs.hiddenAbove?.get(id))
+        ?.id ??
       (isClientParticipant(id) ? participantServer(id) : undefined),
   });
   readonly grantStore: GrantStore;
@@ -95,6 +114,8 @@ export class Core {
   /** Both ends of mailboxes (mailbox.ts), and what passes through here. */
   readonly mail: Mailboxes;
   readonly blobService: BlobService;
+
+  // The parts. Each keeps its own state; they reach each other through here.
   readonly timing: PeerClocks;
   readonly mailing: MailLinks;
   readonly history: UndoLog;
@@ -127,6 +148,7 @@ export class Core {
     this.id = cfg.identity.peerId;
     this.clock = new HlcClock(this.id, () => this.now());
     this.now = cfg.now ?? (() => Date.now());
+    // (They find the rest of this only once they are used.)
     this.timing = new PeerClocks(this);
     this.mailing = new MailLinks(this);
     this.history = new UndoLog(this);
@@ -188,7 +210,8 @@ export class Core {
         // A peer that granted us a write on the document gets our writes whole
         // (see egress), so it may fetch what they reference too.
         canRead: (p, rtype, id) =>
-          this.access.grantorOfWrite(p, rtype, id) || this.access.readable(p, rtype, id),
+          this.access.grantorOfWrite(p, rtype, id) ||
+          this.access.readable(p, rtype, id),
         keeps: (p, rtype, id) => {
           const home = this.homes.homeKey(rtype, id);
           return home !== undefined && this.access.speaksFor(p, home);
@@ -232,7 +255,10 @@ export class Core {
       {
         now: () => this.now(),
         open: (ref, as) => {
-          const i = this.subs.newInterest({ unit: ref, ...(as.length ? { as } : {}) });
+          const i = this.subs.newInterest({
+            unit: ref,
+            ...(as.length ? { as } : {}),
+          });
           i.auto = true;
           this.subs.interests.set(i.id, i);
           this.subs.reconcileInterest(i);
@@ -327,7 +353,8 @@ export class Core {
   addTransport(t: MeshTransport): void {
     this.transports.push(t);
     t.start({
-      peerConnected: (peerId, link) => this.linking.onPeerConnected(peerId, link),
+      peerConnected: (peerId, link) =>
+        this.linking.onPeerConnected(peerId, link),
       peerDisconnected: (peerId) => this.linking.onPeerDisconnected(peerId),
       message: (peerId, msg) => this.linking.onMessage(peerId, msg),
       binary: (peerId, frame) => {
@@ -336,8 +363,6 @@ export class Core {
       directory: this.linking.directory,
     });
   }
-
-  // --- public API ----------------------------------------------------------------
 
   /** Content-addressed bytes on the mesh links (see blobs.ts). */
   get blobs(): MeshBlobs {
@@ -366,7 +391,9 @@ export class Core {
 
   /** The declared types that have documents, built-in ones included. */
   types(): string[] {
-    return [...this.collections.values()].filter((c) => c.stores).map((c) => c.rtype);
+    return [...this.collections.values()]
+      .filter((c) => c.stores)
+      .map((c) => c.rtype);
   }
 
   /** Open every declared type, before anything can arrive for it. */
@@ -511,11 +538,9 @@ export class Core {
     for (const [rtype, col] of this.collections) {
       if (!sub.types.includes(rtype)) continue;
       for (const id of col.replica.ids())
-        if (this.selects(sub, rtype, id))
-          fn(col, id, false);
+        if (this.selects(sub, rtype, id)) fn(col, id, false);
       for (const t of col.replica.tombstones())
-        if (this.selects(sub, rtype, t.id, true))
-          fn(col, t.id, true);
+        if (this.selects(sub, rtype, t.id, true)) fn(col, t.id, true);
     }
   }
 
@@ -560,11 +585,10 @@ export class Core {
     for (const e of this.acks.expiredAcks.values()) clearTimeout(e.timer);
     this.acks.expiredAcks.clear();
     this.mail.close();
-    for (const peerId of [...this.timing.clocks.keys()]) this.timing.stopClockSync(peerId);
+    for (const peerId of [...this.timing.clocks.keys()])
+      this.timing.stopClockSync(peerId);
     this.blobService.close();
   }
-
-  // --- PeerCore (collection-facing) -------------------------------------------------
 
   connected(peerId: string): boolean {
     return this.links.has(peerId);
@@ -580,7 +604,6 @@ export class Core {
         leg.touched.add(key);
   }
 
-  // --- grant knowledge ------------------------------------------------------------------
   //
   // A peer knows the grants it issued (`grantStore`) and the grants delivered
   // to it (`received`), each with its issuer and how it concerns us (`kind`):
@@ -600,12 +623,7 @@ export class Core {
 
   /** Does `sub` select document (rtype, id), as it sits or, with `was`, as it
    *  sat before it was removed? */
-  selects(
-    sub: SubScope,
-    rtype: string,
-    id: string,
-    was = false
-  ): boolean {
+  selects(sub: SubScope, rtype: string, id: string, was = false): boolean {
     return (
       subscriptionMatches(
         sub,
@@ -663,7 +681,6 @@ export class Core {
     return false;
   }
 
-  // --- egress ---------------------------------------------------------------------------------
   //
   // THE choke point: every message this peer sends goes through `transmit`,
   // which filters it through the recipient's grants. Per document: a

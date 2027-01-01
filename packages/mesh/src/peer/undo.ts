@@ -1,8 +1,26 @@
-import { deepEqual, deletePath, fieldWrites, getPath, setPath } from '../paths.js';
+import {
+  deepEqual,
+  deletePath,
+  fieldWrites,
+  getPath,
+  setPath,
+} from '../paths.js';
 import type { NodeRef } from '../sync.js';
 import type { UnsaveRequest } from '../wire.js';
 import type { Core } from './core.js';
-import type { AnyCollection, OpenBatch, OpenSet, Replayed, Resolved, Spot, UndoEntry, UndoGroup, UndoPolicy, UndoStatus, UndoStep } from './types.js';
+import type {
+  AnyCollection,
+  OpenBatch,
+  OpenSet,
+  Replayed,
+  Resolved,
+  Spot,
+  UndoEntry,
+  UndoGroup,
+  UndoPolicy,
+  UndoStatus,
+  UndoStep,
+} from './types.js';
 import { errMsg, removalKey, resolveEntry } from './util.js';
 
 /** Undo and redo of what this peer wrote. */
@@ -15,14 +33,14 @@ export class UndoLog {
   /** Per-peer undo/redo log (committed writes only), one entry per action. */
   readonly undoStack: UndoGroup[] = [];
   readonly redoStack: UndoGroup[] = [];
-  readonly undoDepth: number;
-  readonly undoPolicy: UndoPolicy;
+  private readonly undoDepth: number;
+  private readonly undoPolicy: UndoPolicy;
   /** While replaying an inverse (undo) or forward (redo), local committed
    *  writes are NOT recorded — the stacks are moved explicitly instead. */
   replayMode: 'none' | 'undo' | 'redo' = 'none';
   /** The action being undone or redone. */
   replaying: { group: UndoGroup; entry?: UndoEntry } | undefined;
-  readonly undoObservers: ((s: UndoStatus) => void)[] = [];
+  private readonly undoObservers: ((s: UndoStatus) => void)[] = [];
 
   /** Log a step that isn't a document write (see {@link UndoStep}) into the
    *  open batch's action, or as an action of its own. */
@@ -58,7 +76,7 @@ export class UndoLog {
     return this.step('redo');
   }
 
-  step(mode: 'undo' | 'redo'): boolean {
+  private step(mode: 'undo' | 'redo'): boolean {
     const [stack, other] =
       mode === 'undo'
         ? [this.undoStack, this.redoStack]
@@ -85,9 +103,9 @@ export class UndoLog {
   }
 
   /** Undos and redos that wait for documents to come in. */
-  readonly steps: { mode: 'undo' | 'redo'; group: UndoGroup }[] = [];
+  private readonly steps: { mode: 'undo' | 'redo'; group: UndoGroup }[] = [];
 
-  async runSteps(): Promise<void> {
+  private async runSteps(): Promise<void> {
     for (let next = this.steps[0]; next; next = this.steps[0]) {
       const { mode, group } = next;
       let why = await this.bringIn([
@@ -115,7 +133,7 @@ export class UndoLog {
 
   /** An undo (redo) that waited came to nothing before it wrote anything: told
    *  as the first write it would have made. */
-  reportStep(
+  private reportStep(
     mode: 'undo' | 'redo',
     { entries }: UndoGroup,
     reason: string
@@ -145,7 +163,7 @@ export class UndoLog {
 
   /** What undoing (redoing) `group` needs here and isn't: documents of units
    *  let go since, or unloaded. */
-  awayFor(mode: 'undo' | 'redo', group: UndoGroup): NodeRef[] {
+  private awayFor(mode: 'undo' | 'redo', group: UndoGroup): NodeRef[] {
     const out = new Map<string, NodeRef>();
     const need = (ref: NodeRef | null | undefined): void => {
       if (!ref || this.core.index.has(ref.id)) return;
@@ -170,18 +188,19 @@ export class UndoLog {
 
   /** The removals undoing `group` takes back of which only this peer's storage
    *  has everything. */
-  recallFor(mode: 'undo' | 'redo', group: UndoGroup): UndoEntry[] {
+  private recallFor(mode: 'undo' | 'redo', group: UndoGroup): UndoEntry[] {
     if (mode === 'redo' || !this.core.cfg.loader?.removed) return [];
     return group.entries.filter(
       (e): e is UndoEntry =>
         'rtype' in e &&
         e.op === 'removed' &&
-        !!this.core.removals.removedTrees.get(removalKey(e.id, e.removal))?.partial
+        !!this.core.removals.removedTrees.get(removalKey(e.id, e.removal))
+          ?.partial
     );
   }
 
   /** Wait for `loads`. Why not, if one fails. */
-  async bringIn(
+  private async bringIn(
     loads: (Promise<void> | undefined)[]
   ): Promise<string | undefined> {
     if (!loads.length) return undefined;
@@ -206,7 +225,7 @@ export class UndoLog {
   /** The policy is checked on the action's net effect, not on every write: one
    *  that touched a document twice leaves only its final value there. (Mirrored
    *  for redo: the value before it is the first entry's.) */
-  stepAllowed(mode: 'undo' | 'redo', group: UndoGroup): boolean {
+  private stepAllowed(mode: 'undo' | 'redo', group: UndoGroup): boolean {
     return this.groupPolicyAllows(
       group.entries.map(resolveEntry(this.core.collections)),
       mode === 'undo' ? 'last' : 'first'
@@ -261,7 +280,7 @@ export class UndoLog {
    *  partly applied action would leave a state nobody made (half a subtree
    *  restored). Why not, if none was accepted here; what a home refuses comes
    *  later (replayRefused). */
-  replay(mode: 'undo' | 'redo', group: UndoGroup): string | undefined {
+  private replay(mode: 'undo' | 'redo', group: UndoGroup): string | undefined {
     const resolved = group.entries.map(resolveEntry(this.core.collections));
     // Children were removed before their parent, which has to be back first.
     if (mode === 'undo') resolved.reverse();
@@ -296,12 +315,12 @@ export class UndoLog {
     if (!group.entries.some((e) => !('undo' in e))) this.dropStep(group);
   }
 
-  forgetReplayed(group: UndoGroup, { replayed }: OpenSet): void {
+  private forgetReplayed(group: UndoGroup, { replayed }: OpenSet): void {
     group.entries = group.entries.filter((e) => !replayed.has(e as UndoEntry));
   }
 
   /** Take `group` off the history. What had put it there? */
-  dropStep(group: UndoGroup): 'undo' | 'redo' | undefined {
+  private dropStep(group: UndoGroup): 'undo' | 'redo' | undefined {
     for (const [stack, what] of [
       [this.redoStack, 'undo'],
       [this.undoStack, 'redo'],
@@ -316,7 +335,7 @@ export class UndoLog {
   }
 
   /** created → remove; removed/modified → restore the prior committed doc. */
-  applyInverse(col: AnyCollection, e: UndoEntry): void {
+  private applyInverse(col: AnyCollection, e: UndoEntry): void {
     if (e.op === 'created' && e.unsaved) this.undoSave(col, e, e.unsaved);
     else if (e.op === 'created') col.remove(e.id);
     else if (e.op === 'removed')
@@ -332,7 +351,7 @@ export class UndoLog {
   }
 
   /** A saved document goes back to what it was before (see unsave). */
-  undoSave(
+  private undoSave(
     col: AnyCollection,
     e: UndoEntry,
     { base, by, doc }: NonNullable<UndoEntry['unsaved']>
@@ -360,7 +379,7 @@ export class UndoLog {
   }
 
   /** created/modified → re-apply the new doc; removed → remove again. */
-  applyForward(col: AnyCollection, e: UndoEntry): void {
+  private applyForward(col: AnyCollection, e: UndoEntry): void {
     if (e.op === 'removed') {
       e.docs = this.core.removals.removedDocs(col, e.id);
       col.remove(e.id);
@@ -394,7 +413,7 @@ export class UndoLog {
   /** Turn what the replayed write changed back (or forward again): only the
    *  fields it wrote, and the place if it moved the document (`cur` is where
    *  it left it). What others wrote since stays. */
-  putBack(
+  private putBack(
     col: AnyCollection,
     id: string,
     from: unknown,
@@ -425,7 +444,10 @@ export class UndoLog {
    *  'last' (undo: as the action left it) or 'first' (redo: as it was before
    *  the action) — so the states it passed through never count. 'naive'
    *  always applies. */
-  groupPolicyAllows(resolved: Resolved[], edge: 'first' | 'last'): boolean {
+  private groupPolicyAllows(
+    resolved: Resolved[],
+    edge: 'first' | 'last'
+  ): boolean {
     const byDoc = new Map<string, UndoEntry[]>();
     const keyOf = (d: NodeRef) => `${d.rtype}\0${d.id}`;
     const touched = new Set(resolved.flatMap(({ e }) => (e ? [keyOf(e)] : [])));
@@ -483,7 +505,7 @@ export class UndoLog {
   }
 
   /** Did another participant put persisted documents below `id`? */
-  othersBelow(id: string, mine: ReadonlySet<string>): boolean {
+  private othersBelow(id: string, mine: ReadonlySet<string>): boolean {
     return this.core.removals
       .below(id)
       .some(
@@ -494,7 +516,7 @@ export class UndoLog {
       );
   }
 
-  notifyUndoObservers(): void {
+  private notifyUndoObservers(): void {
     const s = this.undoStatus();
     for (const cb of [...this.undoObservers]) cb(s);
   }

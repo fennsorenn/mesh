@@ -1,7 +1,15 @@
 import { applyChains } from '../grants.js';
 import { HOME_RTYPE } from '../home.js';
 import { SHARE_RTYPE } from '../share.js';
-import { type Grant, grantAllows, granteeCandidates, type IsDescendant, type NodeRef, participantServer, type Right } from '../sync.js';
+import {
+  type Grant,
+  grantAllows,
+  granteeCandidates,
+  type IsDescendant,
+  type NodeRef,
+  participantServer,
+  type Right,
+} from '../sync.js';
 import type { DeliveredGrant, OpEnvelope } from '../wire.js';
 import type { Core } from './core.js';
 import { writesEntity } from './util.js';
@@ -82,7 +90,8 @@ export class Access {
    *  its own participants. What was shared with a server is not shared on
    *  (Decided: no re-sharing). */
   descFor(g: Grant): IsDescendant {
-    if (!this.core.sharing.shareRoots.size) return this.core.homes.isDescendantOrWas;
+    if (!this.core.sharing.shareRoots.size)
+      return this.core.homes.isDescendantOrWas;
     return (rtype, childId, ancestorId) =>
       this.core.homes.isDescendantOrWas(rtype, childId, ancestorId) &&
       this.sharesBetween(childId, ancestorId).every(
@@ -93,7 +102,7 @@ export class Access {
   /** The holders of the share documents strictly between `childId` and its
    *  ancestor `ancestorId`, walking the index (a removed id by its recorded
    *  chain). */
-  sharesBetween(childId: string, ancestorId: string): string[] {
+  private sharesBetween(childId: string, ancestorId: string): string[] {
     const out: string[] = [];
     const seen = new Set<string>([childId]);
     const visit = (a: string): boolean => {
@@ -107,7 +116,9 @@ export class Access {
     };
     let cur = childId;
     for (;;) {
-      const p = this.core.index.parentOf(cur) ?? this.core.unitLegs.aboveUnheld(cur)?.id;
+      const p =
+        this.core.index.parentOf(cur) ??
+        this.core.unitLegs.aboveUnheld(cur)?.id;
       if (p === undefined) {
         for (const a of (this.core.homes.tombChains.get(cur) ?? []).slice(1))
           if (!visit(a)) break;

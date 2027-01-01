@@ -32,19 +32,19 @@ export class WriteSets {
    *  recipient, in issue order. */
   txOut: Map<string, OpEnvelope[]> | null = null;
   /** What runs once it is closed (see `afterTx`). */
-  readonly txThen: (() => void)[] = [];
+  private readonly txThen: (() => void)[] = [];
   /** While a tx is being applied: observer notifications, held until all of
    *  it is in (see `notifyLater`). */
   heldNotes: (() => void)[] | null = null;
   /** The set being written or committed on this peer (see OpenSet). */
   currentSet: OpenSet | null = null;
   /** A tap runs for a write this peer decides. */
-  inTap = false;
+  private inTap = false;
   /** The sets of the open tx scope: each goes out as a message of its own. */
-  txParts: OpenSet[] = [];
+  private txParts: OpenSet[] = [];
   /** Batches whose function has returned a promise that isn't settled. */
-  readonly unfinished = new Set<object>();
-  readonly outcomeObservers = new Set<
+  private readonly unfinished = new Set<object>();
+  private readonly outcomeObservers = new Set<
     (outcome: ReportedOutcome, write: WriteInfo) => void
   >();
   /** While an incoming set this peer doesn't decide is applied: the
@@ -225,7 +225,7 @@ export class WriteSets {
 
   /** The home of a document as a set's `decider`; of one just removed, the
    *  home it had. */
-  partHome(rtype: string, id: string): string | undefined {
+  private partHome(rtype: string, id: string): string | undefined {
     const home =
       this.core.homes.homeOf(rtype, id) ?? this.core.homes.knownHome(rtype, id);
     return home === this.core.id ? 'self' : home;
@@ -263,7 +263,7 @@ export class WriteSets {
   }
 
   /** Why the part this peer decides was refused, if so. */
-  ownRefusal(batch: OpenBatch): string | undefined {
+  private ownRefusal(batch: OpenBatch): string | undefined {
     return (
       batch.failed ?? batch.parts.find((p) => p.decider === 'self')?.failed
     );
@@ -339,7 +339,7 @@ export class WriteSets {
   /** A set is in: give out the outcomes of its local writes this peer
    *  decided (logging their undo entries). Returns its `afterCommit`
    *  callbacks. */
-  closeSet(set: OpenSet): (() => void)[] {
+  private closeSet(set: OpenSet): (() => void)[] {
     // Where the action left its documents: a later write of the set may have
     // changed who sits beside an earlier one.
     for (const u of set.undos) u.end = this.core.ordering.spotOf(u.rtype, u.id);
@@ -429,7 +429,7 @@ export class WriteSets {
 
   /** Take back a write of a refused set, with what it carried along, but not
    *  what another set of the batch wrote to the same documents (`others`). */
-  takeOutWrite(p: PendingAck, others: readonly SetEntry[]): void {
+  private takeOutWrite(p: PendingAck, others: readonly SetEntry[]): void {
     this.core.acks.revertPending(p);
     this.core.removals.revertCarried(p.carried ?? []);
     // What those go back to, if they are refused too, has changed.
@@ -549,7 +549,7 @@ export class WriteSets {
   /** `ops` as the messages they make: one for each set among `parts`. What is in
    *  none goes along with the set of its own home; what belongs to another
    *  home goes apart, since a home that refuses a message takes nothing of it. */
-  byPart(ops: OpEnvelope[], parts: readonly OpenSet[]): OpEnvelope[][] {
+  private byPart(ops: OpEnvelope[], parts: readonly OpenSet[]): OpEnvelope[][] {
     if (ops.length < 2) return [ops];
     const own = ops.map((op) => parts.find((p) => p.envs.has(op)));
     const here = [...new Set(own)].filter((p) => p !== undefined);
@@ -582,7 +582,10 @@ export class WriteSets {
 
   /** Take back out of the open tx scope the envelopes in `envs` that were
    *  queued after `mark`; what else was queued since stays. */
-  txTruncate(mark: Map<string, number> | null, envs: Set<OpEnvelope>): void {
+  private txTruncate(
+    mark: Map<string, number> | null,
+    envs: Set<OpEnvelope>
+  ): void {
     if (!this.txOut || !envs.size) return;
     for (const [peer, ops] of [...this.txOut]) {
       const keep = mark?.get(peer) ?? 0;

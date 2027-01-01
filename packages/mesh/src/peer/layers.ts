@@ -1,11 +1,33 @@
 import type { Collection, LocalWrite, WriteHandle } from '../collection.js';
-import { deepEqual, type FieldWrite, fieldWrites, flattenToLeaves, getPath, hasPath, pathAtOrAbove, setPath } from '../paths.js';
-import { type AppliedChange, type DocState, docWrites, type LayerValue, type LayerWrite } from '../replica.js';
+import {
+  deepEqual,
+  type FieldWrite,
+  fieldWrites,
+  flattenToLeaves,
+  getPath,
+  hasPath,
+  pathAtOrAbove,
+  setPath,
+} from '../paths.js';
+import {
+  type AppliedChange,
+  type DocState,
+  docWrites,
+  type LayerValue,
+  type LayerWrite,
+} from '../replica.js';
 import { compareHLC, type HLC } from '../sync.js';
 import type { GoneMsg, OpEnvelope, SnapshotDoc } from '../wire.js';
 import type { Core } from './core.js';
 import type { AnyCollection, OutSub } from './types.js';
-import { cameFrom, done, errMsg, isFieldWrites, isObject, newest } from './util.js';
+import {
+  cameFrom,
+  done,
+  errMsg,
+  isFieldWrites,
+  isObject,
+  newest,
+} from './util.js';
 
 /** Values that are not saved: writing them, and passing them on with their documents. */
 export class Layering {
@@ -77,7 +99,7 @@ export class Layering {
    *  layers above. Returns what to write, corrected if need be; throws to
    *  refuse. Nothing is committed by it, so its `afterCommit` is never
    *  called. */
-  checkLayer(
+  private checkLayer(
     col: AnyCollection,
     id: string,
     channel: string,
@@ -158,7 +180,7 @@ export class Layering {
   }
 
   /** The peer a write to a layer came from. */
-  readonly layerVia = new WeakMap<OpEnvelope, string>();
+  private readonly layerVia = new WeakMap<OpEnvelope, string>();
 
   applyLayerEnv(
     col: AnyCollection,
@@ -186,7 +208,8 @@ export class Layering {
     if (!col.replica.has(env.id)) {
       // Gone, or hidden by a removal that waits for its answer: the values
       // wait with it.
-      if (!env.v || !this.core.incoming.admitOp(senderId, env, col, true)) return;
+      if (!env.v || !this.core.incoming.admitOp(senderId, env, col, true))
+        return;
       this.layerVia.set(env, senderId);
       this.core.removals.noteUnder(env);
       this.applyLayerEnv(col, env);
@@ -197,7 +220,8 @@ export class Layering {
       );
       if (hop && cameFrom(senderId, env)) {
         this.core.routing.towardDecider.set(env, hop);
-        if (arrived.sig) this.core.incoming.passAsSent(senderId, col, env, arrived);
+        if (arrived.sig)
+          this.core.incoming.passAsSent(senderId, col, env, arrived);
         this.core.routing.deliver(env, new Set([hop]));
       }
       return;
@@ -242,7 +266,7 @@ export class Layering {
 
   /** `peer`'s write to a layer was refused, while it shows it: tell it what
    *  stands there. */
-  answerLayer(peer: string, env: OpEnvelope, col: AnyCollection): void {
+  private answerLayer(peer: string, env: OpEnvelope, col: AnyCollection): void {
     const stack = col.replica.layersOf(env.id).get(env.ch);
     const writes = (env.data as LayerWrite[]).map(({ path }): LayerWrite => {
       const e = stack?.get(path);
@@ -355,7 +379,7 @@ export class Layering {
     );
   }
 
-  ownValues(
+  private ownValues(
     layers: ReadonlyMap<string, ReadonlyMap<string, LayerValue>>
   ): { ch: string; path: string; v: HLC }[] {
     return [...layers].flatMap(([ch, l]) =>
@@ -495,7 +519,12 @@ export class Layering {
     );
   }
 
-  removedBefore(col: AnyCollection, id: string, v: HLC, origin: string): void {
+  private removedBefore(
+    col: AnyCollection,
+    id: string,
+    v: HLC,
+    origin: string
+  ): void {
     for (const change of col.replica.removedBefore(id, v, { origin }))
       this.core.sets.notifyLater(() => col.notify(change));
   }
@@ -517,7 +546,14 @@ export class Layering {
           !this.core.channels.get(ch)!.local &&
           this.core.routing.channelOk(leg.sub, ch)
         )
-          this.core.endings.layerOnce(col, d.id, ch, l, got[ch] ?? [], senderId);
+          this.core.endings.layerOnce(
+            col,
+            d.id,
+            ch,
+            l,
+            got[ch] ?? [],
+            senderId
+          );
     const unsent = this.core.endings.unsent.get(col)?.get(d.id);
     for (const [ch, sent] of Object.entries(got)) {
       const props = this.core.channels.get(ch);

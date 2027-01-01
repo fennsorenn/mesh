@@ -1,6 +1,17 @@
 import { channelName } from '../channels.js';
 import type { Collection, StoreView } from '../collection.js';
-import { isLossyMail, MAIL_TIMEOUT_MS, MAIL_WARN_AT, MAILBOX_RTYPE, type MailboxApi, type MailboxDoc, Mailboxes, type MailboxOptions, MailRelay, soundMail } from '../mailbox.js';
+import {
+  isLossyMail,
+  MAIL_TIMEOUT_MS,
+  MAIL_WARN_AT,
+  MAILBOX_RTYPE,
+  type MailboxApi,
+  type MailboxDoc,
+  Mailboxes,
+  type MailboxOptions,
+  MailRelay,
+  soundMail,
+} from '../mailbox.js';
 import { type ModelClass, modelOf } from '../model.js';
 import type { AppliedChange } from '../replica.js';
 import { participantServer } from '../sync.js';
@@ -13,7 +24,7 @@ import { done, uuid } from './util.js';
 export class MailLinks {
   constructor(private readonly core: Core) {}
 
-  readonly mailRelay = new MailRelay((msg) => void this.sendMail(msg));
+  private readonly mailRelay = new MailRelay((msg) => void this.sendMail(msg));
 
   readonly mailboxes: MailboxApi = {
     create: (which: string | ModelClass, opts: MailboxOptions = {}) => {
@@ -50,7 +61,7 @@ export class MailLinks {
       this.core.mail.open(this.messageType(which), id, opts?.home),
   };
 
-  messageType(which: string | ModelClass): string {
+  private messageType(which: string | ModelClass): string {
     const type = typeof which === 'string' ? which : modelOf(which).rtype;
     if (!this.core.models.get(type)?.message)
       throw new Error(`'${type}' is no type of messages declared in models`);
@@ -84,8 +95,14 @@ export class MailLinks {
         return documents();
       },
       mayRead: (who, type, box) =>
-        this.core.access.allows(this.core.access.grantsFor(who), type, box, 'read'),
-      maySend: (who, type, box, id) => this.core.incoming.canCreate(who, type, id, box),
+        this.core.access.allows(
+          this.core.access.grantsFor(who),
+          type,
+          box,
+          'read'
+        ),
+      maySend: (who, type, box, id) =>
+        this.core.incoming.canCreate(who, type, id, box),
       sign: (msg) => this.core.signer.signMail(msg),
       unproven: (msg) => {
         const { from, body } = msg;
@@ -110,7 +127,7 @@ export class MailLinks {
   }
 
   /** Saved documents whose home isn't known (yet), for `noteBlobs`. */
-  readonly homeless = new Set<string>();
+  private readonly homeless = new Set<string>();
 
   /** PeerCore: keeps the blobs that saved documents of our home refer to. */
   noteChanged(rtype: string, c: AppliedChange<any>): void {
@@ -126,7 +143,7 @@ export class MailLinks {
 
   /** What document `id` is in has come: taps hear of it again, now that they
    *  can be told whose it is. */
-  placedAtLast(rtype: string, id: string): void {
+  private placedAtLast(rtype: string, id: string): void {
     this.noteBlobs(rtype, id);
     if (this.homeless.has(id)) return;
     const col = this.core.collections.get(rtype)!;
@@ -148,7 +165,7 @@ export class MailLinks {
 
   /** Where a message to or from a mailbox goes next: between two tabs, always
    *  through their server. */
-  mailHop(to: string, exclude?: string): string | undefined {
+  private mailHop(to: string, exclude?: string): string | undefined {
     for (const c of [to, participantServer(to), this.core.upstream])
       if (
         c &&
@@ -190,7 +207,10 @@ export class MailLinks {
         this.core.timing.toLocalTime(senderId, t + skew)
       );
     // Between: only for our own participants.
-    if (!this.core.homes.isOwnParticipant(from) && !this.core.homes.isOwnParticipant(to))
+    if (
+      !this.core.homes.isOwnParticipant(from) &&
+      !this.core.homes.isOwnParticipant(to)
+    )
       return;
     if (body.k === 'sub') this.mailRelay.note(to, from);
     // (After a sleep, the timer that renews its key may not have run yet.)

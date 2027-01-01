@@ -92,7 +92,8 @@ export class Comparing {
             const waits =
               pending.has(`${col.rtype}\0${id}`) ||
               this.core.caches.isWaitedOn(col, id);
-            if ((tombstoned && !waits) || this.core.layering.isLocal(col, id)) return;
+            if ((tombstoned && !waits) || this.core.layering.isLocal(col, id))
+              return;
             if (!waits && this.isLoose(col.rtype, id)) return; // below
             if (this.core.homes.homeKey(col.rtype, id) === this.core.id) return;
             if (!this.core.inScopes(col.rtype, id, complete)) return;
@@ -150,19 +151,19 @@ export class Comparing {
     return this.core.repair.stats;
   }
 
-  *eachInSub(): Iterable<[string, string]> {
+  private *eachInSub(): Iterable<[string, string]> {
     for (const [peer, subs] of this.core.serving.inSubs)
       if (this.core.links.has(peer) && !this.core.routes.isSibling(peer))
         for (const s of subs) yield [peer, s.subId];
   }
 
-  *eachOutSub(): Iterable<[string, string]> {
+  private *eachOutSub(): Iterable<[string, string]> {
     for (const leg of this.core.subs.outSubs.values())
       if (leg.status === 'active' && !this.core.routes.isSibling(leg.peer))
         yield [leg.peer, leg.subId];
   }
 
-  hashOf(
+  private hashOf(
     col: AnyCollection,
     id: string,
     wants: (ch: string) => boolean

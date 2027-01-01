@@ -1,7 +1,16 @@
 import { SHARE_RTYPE } from '../share.js';
 import { isClientParticipant, participantServer } from '../sync.js';
 import type { PeerDirectory, PeerLink } from '../transport.js';
-import { decodeFrame, type LinksMsg, MESH_PROTOCOL, type MeshMessage, type OpEnvelope, type RosterMsg, type SignalMsg, type VersionMsg } from '../wire.js';
+import {
+  decodeFrame,
+  type LinksMsg,
+  MESH_PROTOCOL,
+  type MeshMessage,
+  type OpEnvelope,
+  type RosterMsg,
+  type SignalMsg,
+  type VersionMsg,
+} from '../wire.js';
 import type { Core } from './core.js';
 import type { MeshIncompatible } from './types.js';
 import { errMsg, soundStamps } from './util.js';
@@ -13,19 +22,21 @@ export class Links {
   /** Per participant whose server we are: who it reaches directly. */
   readonly directLinks = new Map<string, Set<string>>();
   /** Rosters delivered to us, by sender (see RosterMsg). */
-  readonly rosters = new Map<string, string[]>();
+  private readonly rosters = new Map<string, string[]>();
   /** The links message we last sent our server, so it isn't resent. */
-  linksSent = '';
+  private linksSent = '';
   /** What we last told each peer, so an unchanged roster isn't resent. */
-  readonly rosterSent = new Map<string, string>();
-  readonly wantedObservers = new Set<(peers: string[]) => void>();
-  readonly signalObservers = new Set<(from: string, data: unknown) => void>();
+  private readonly rosterSent = new Map<string, string>();
+  private readonly wantedObservers = new Set<(peers: string[]) => void>();
+  private readonly signalObservers = new Set<
+    (from: string, data: unknown) => void
+  >();
 
   /** Links up whose version message we haven't matched yet: ours is sent, theirs not
    *  yet seen (see VersionMsg). Nothing else is sent or accepted on them. */
-  readonly opening = new Map<string, PeerLink>();
+  private readonly opening = new Map<string, PeerLink>();
   /** A version message that arrived before the transport reported its link. */
-  readonly earlyVersion = new Map<string, VersionMsg>();
+  private readonly earlyVersion = new Map<string, VersionMsg>();
   /** Links whose versions differ from ours; kept unused. */
   readonly incompatible = new Map<string, MeshIncompatible>();
 
@@ -55,13 +66,15 @@ export class Links {
   /** Does a grant connect us with server `peer`, either way? */
   sharesWith(peer: string): boolean {
     if (this.core.grantStore.for(peer).length) return true;
-    return (this.core.access.received.get(peer) ?? []).some((g) => g.kind === 'yours');
+    return (this.core.access.received.get(peer) ?? []).some(
+      (g) => g.kind === 'yours'
+    );
   }
 
   /** The roster `peer` gets from us: our own participants if it is a server
    *  we share with; everyone the servers we share with reported if it is one
    *  of our participants; nothing otherwise. */
-  rosterFor(peer: string): RosterMsg {
+  private rosterFor(peer: string): RosterMsg {
     if (peer === this.core.id || this.core.upstream)
       return { t: 'roster', peers: [] };
     if (participantServer(peer) === this.core.id) {
@@ -107,7 +120,7 @@ export class Links {
     }
   }
 
-  handleRoster(senderId: string, msg: RosterMsg): void {
+  private handleRoster(senderId: string, msg: RosterMsg): void {
     this.rosters.set(senderId, msg.peers);
     if (senderId === this.core.upstream) {
       this.core.routes.setCosts(msg.cost);
@@ -164,14 +177,14 @@ export class Links {
     return up ? (this.rosters.get(up) ?? []) : [];
   }
 
-  notifyWanted(): void {
+  private notifyWanted(): void {
     const peers = this.wanted();
     for (const cb of [...this.wantedObservers]) cb(peers);
   }
 
   /** Pass link-setup data toward `msg.to`. Only the participant itself or its
    *  own server vouches for `from`; our own server is trusted to have checked. */
-  routeSignal(msg: SignalMsg, senderId?: string): void {
+  private routeSignal(msg: SignalMsg, senderId?: string): void {
     if (senderId !== undefined) {
       const vouched =
         senderId === msg.from ||
@@ -212,7 +225,7 @@ export class Links {
 
   /** The other side's version message: open the link if it speaks our versions, else
    *  keep it unused and report it. */
-  handleVersion(peerId: string, msg: VersionMsg): void {
+  private handleVersion(peerId: string, msg: VersionMsg): void {
     const link = this.opening.get(peerId);
     if (!link) {
       // Before the transport told us about the link (or on one already
@@ -237,7 +250,7 @@ export class Links {
     this.openLink(peerId, link);
   }
 
-  refuseLink(peerId: string, why: MeshIncompatible): void {
+  private refuseLink(peerId: string, why: MeshIncompatible): void {
     this.opening.delete(peerId);
     this.incompatible.set(peerId, why);
     console.warn(
@@ -251,7 +264,7 @@ export class Links {
 
   /** Say so when `peer` shows another key than our grants for it name: what it
    *  writes here will be refused. */
-  warnOtherKey(peer: string): void {
+  private warnOtherKey(peer: string): void {
     const key = this.core.keyRing.shownBy(peer);
     const named = this.core.keyBook.namedKeys(peer);
     if (named.length && !named.includes(key ?? ''))
@@ -260,13 +273,14 @@ export class Links {
       );
   }
 
-  openLink(peerId: string, link: PeerLink): void {
+  private openLink(peerId: string, link: PeerLink): void {
     this.core.links.set(peerId, link);
     this.core.granting.batchGrants(() => this.core.keyBook.pinKeys());
     this.warnOtherKey(peerId);
     this.core.timing.startClockSync(peerId);
     this.core.keyBook.keysSent.delete(peerId);
-    if (this.core.homes.isOwnParticipant(peerId)) this.core.keyBook.stateKey(peerId);
+    if (this.core.homes.isOwnParticipant(peerId))
+      this.core.keyBook.stateKey(peerId);
     this.core.keyBook.sendKeys();
     this.core.granting.deliverGrants(peerId);
     this.rosterSent.delete(peerId);
@@ -282,7 +296,7 @@ export class Links {
   /** The link to `peer` came up or dropped: the shares it is the home of
    *  say so (ShareDoc.link). Nothing else about a share changes: a link
    *  drop is not a grant loss. */
-  linkChanged(peer: string): void {
+  private linkChanged(peer: string): void {
     if (this.core.upstream) return;
     for (const share of this.core.collection(SHARE_RTYPE).all())
       if (share.home === peer && share.holder === this.core.id)
@@ -340,7 +354,8 @@ export class Links {
     for (const leg of [...this.core.subs.outSubs.values()])
       if (leg.peer === peerId) this.core.subs.dropLeg(leg, false);
     this.core.endings.writersGone(peerId);
-    if (isClientParticipant(peerId)) this.core.caches.forgetShortLivedHome(peerId);
+    if (isClientParticipant(peerId))
+      this.core.caches.forgetShortLivedHome(peerId);
     // What it granted us stays known (the next delivery replaces it): a space
     // someone shared with us is still theirs to decide while they are away —
     // read-only, not ours.

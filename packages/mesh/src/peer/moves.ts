@@ -61,7 +61,8 @@ export class Moves {
     const docs = ids.flatMap((id) => {
       const rtype = this.core.index.rtypeOf(id);
       const col = rtype ? this.core.collections.get(rtype) : undefined;
-      if (!col?.replica.has(id) || this.core.layering.isLocal(col, id)) return [];
+      if (!col?.replica.has(id) || this.core.layering.isLocal(col, id))
+        return [];
       if (
         this.core.upstream &&
         this.core.homes.homeKey(col.rtype, id) !== this.core.id
@@ -124,7 +125,14 @@ export class Moves {
     const to = new Set([peer]);
     this.core.routing.deliver(
       {
-        ...this.core.routing.snapshotEnv(col, 'upsert', id, doc, v, this.core.id),
+        ...this.core.routing.snapshotEnv(
+          col,
+          'upsert',
+          id,
+          doc,
+          v,
+          this.core.id
+        ),
         at: col.replica.placeOf(id),
       },
       to
@@ -158,7 +166,11 @@ export class Moves {
       .refs(this.core.index.subtree(id))
       .filter(({ rtype, id: d }) => {
         const col = this.core.collections.get(rtype);
-        if (!col || this.core.caches.isKept(col, d, pending) || covered(rtype, d))
+        if (
+          !col ||
+          this.core.caches.isKept(col, d, pending) ||
+          covered(rtype, d)
+        )
           return false;
         return roots.some(
           ({ sub }) =>

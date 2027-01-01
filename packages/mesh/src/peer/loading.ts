@@ -7,7 +7,6 @@ import type { NodeRef } from '../sync.js';
 import type { DocOp } from '../wire.js';
 import type { Core } from './core.js';
 import type { AnyCollection } from './types.js';
-import { done } from './util.js';
 
 /** Lazy loading (lazy.ts) as the peer uses it: who waits for what. */
 export class Loading {
@@ -61,7 +60,12 @@ export class Loading {
     ];
     const parent = named ?? this.core.index.parentRefOf(id);
     const places = w.op === 'move' || (w.op === 'upsert' && !path);
-    if (places && where !== undefined && parent && this.core.ordering.isOrdered(col)) {
+    if (
+      places &&
+      where !== undefined &&
+      parent &&
+      this.core.ordering.isOrdered(col)
+    ) {
       // (The parent may have to be loaded first to know whether it is ours.)
       const before = waits[1];
       const find = () => this.core.ordering.findBeside(parent.id, id, where);
@@ -79,7 +83,7 @@ export class Loading {
   }
 
   /** The part of `lazyWait` that is about documents. */
-  lazyLoads(
+  private lazyLoads(
     col: AnyCollection,
     op: DocOp,
     id: string,
@@ -140,7 +144,8 @@ export class Loading {
     // Another home's: this peer's storage isn't asked for those, and what
     // brought them doesn't bring them twice.
     const rtype = this.core.index.rtypeOf(root);
-    if (!rtype || this.core.homes.homeKey(rtype, root) !== this.core.id) return true;
+    if (!rtype || this.core.homes.homeKey(rtype, root) !== this.core.id)
+      return true;
     for (const list of this.core.serving.inSubs.values())
       for (const { sub } of list) {
         if (sub.bounded) {

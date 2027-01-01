@@ -10,7 +10,7 @@ export class Keys {
 
   /** On a server: what it states about its tabs' keys, by tab; those of tabs
    *  that are gone until they end. */
-  readonly keyStated = new Map<string, KeyStatement>();
+  private readonly keyStated = new Map<string, KeyStatement>();
   /** Which statements each linked peer was sent, by signature. */
   readonly keysSent = new Map<string, Set<string>>();
   keyTimer: ReturnType<typeof setInterval> | undefined;

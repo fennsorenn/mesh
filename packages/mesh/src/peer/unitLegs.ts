@@ -3,7 +3,15 @@ import type { Place } from '../containment.js';
 import { HOME_RTYPE } from '../home.js';
 import { SHARE_RTYPE } from '../share.js';
 import type { NodeRef } from '../sync.js';
-import type { AboveMsg, MeshMessage, OpEnvelope, SubOkMsg, SubScope, SubscriptionRequest, UnitRequest } from '../wire.js';
+import type {
+  AboveMsg,
+  MeshMessage,
+  OpEnvelope,
+  SubOkMsg,
+  SubScope,
+  SubscriptionRequest,
+  UnitRequest,
+} from '../wire.js';
 import type { Core } from './core.js';
 import type { Interest, OutSub } from './types.js';
 import { NO_UNIT_YET } from './util.js';
@@ -13,7 +21,8 @@ export class UnitLegs {
   constructor(private readonly core: Core) {}
 
   *unitInterests(): Iterable<Interest> {
-    for (const i of this.core.subs.interests.values()) if (i.request.unit) yield i;
+    for (const i of this.core.subs.interests.values())
+      if (i.request.unit) yield i;
   }
 
   /** What holds a unit here: observers, and writes awaiting their answer. */
@@ -23,7 +32,7 @@ export class UnitLegs {
   }
   /** Subscriptions to units held in pendingIn wait for these documents. */
   readonly unitsAwaited = new Set<string>();
-  unitsDue = false;
+  private unitsDue = false;
 
   /** Is (rtype, id), below `root`, or something between them lazy? Then it is
    *  in another unit. */
@@ -47,7 +56,7 @@ export class UnitLegs {
   }
 
   /** The lazy type removed document `id` was of. */
-  removedType(id: string): string | undefined {
+  private removedType(id: string): string | undefined {
     for (const [rtype, col] of this.core.collections)
       if (col.cfg.lazy && col.replica.isTombstoned(id)) return rtype;
     return undefined;
@@ -74,7 +83,7 @@ export class UnitLegs {
 
   /** What a subscription to the unit under `root` selects: every type that can
    *  sit in one. */
-  unitScope(root: NodeRef, channels?: string[]): SubScope {
+  private unitScope(root: NodeRef, channels?: string[]): SubScope {
     const types = [...this.core.models]
       .filter(([t, m]) => !m.lazy && this.core.lazyState.onDemand(t))
       .map(([t]) => t);
@@ -181,7 +190,7 @@ export class UnitLegs {
   >();
 
   /** Is `peer` served document `ref`? */
-  isServed(peer: string, { rtype, id }: NodeRef): boolean {
+  private isServed(peer: string, { rtype, id }: NodeRef): boolean {
     const col = this.core.collections.get(rtype);
     return (
       !!col?.replica.has(id) &&
@@ -196,7 +205,10 @@ export class UnitLegs {
   /** Before `msg` goes to `peer`: say what the parents in it that `peer` isn't
    *  served sit below, if it wasn't said. */
   tellParents(peer: string, msg: MeshMessage): void {
-    if (!this.core.serving.inSubs.get(peer)?.length || this.core.routes.isSibling(peer))
+    if (
+      !this.core.serving.inSubs.get(peer)?.length ||
+      this.core.routes.isSibling(peer)
+    )
       return;
     const parents = new Map<string, NodeRef>();
     const add = (at?: Place): void => {
@@ -214,7 +226,7 @@ export class UnitLegs {
     );
   }
 
-  say(peer: string, refs: readonly NodeRef[]): void {
+  private say(peer: string, refs: readonly NodeRef[]): void {
     let told = this.hiddenTold.get(peer);
     const docs: AboveMsg['docs'] = [];
     for (const { rtype, id } of refs) {
@@ -232,7 +244,7 @@ export class UnitLegs {
   }
 
   /** What some of the documents we told of sit below may have changed. */
-  tellHidden(which: (id: string) => boolean): void {
+  private tellHidden(which: (id: string) => boolean): void {
     for (const [peer, told] of this.hiddenTold)
       this.say(
         peer,
@@ -363,7 +375,7 @@ export class UnitLegs {
     );
   }
 
-  isSubscribed(rtype: string, id: string): boolean {
+  private isSubscribed(rtype: string, id: string): boolean {
     for (const { sub } of this.core.subs.interests.values())
       if (this.core.selects(sub, rtype, id, true)) return true;
     return false;
@@ -378,7 +390,8 @@ export class UnitLegs {
     if (this.core.lazyState.loads(rtype)) return;
     if (!this.core.index.has(id) && w.op !== 'restore') return;
     if (this.core.homes.homeKey(rtype, id) === this.core.id) return;
-    if (this.core.layering.isLocal(this.core.collections.get(rtype)!, id)) return;
+    if (this.core.layering.isLocal(this.core.collections.get(rtype)!, id))
+      return;
     if (!this.isSubscribed(rtype, id)) this.core.units.want({ rtype, id }, []);
   }
 
@@ -427,7 +440,7 @@ export class UnitLegs {
   }
 
   /** Have `from` send the units we hold `id` in once more. */
-  askAgain(from: string, rtype: string, id: string): void {
+  private askAgain(from: string, rtype: string, id: string): void {
     for (const interest of [...this.core.subs.interests.values()]) {
       const leg = interest.legs.get(from);
       if (!interest.request.unit || leg?.status !== 'active') continue;
@@ -438,7 +451,7 @@ export class UnitLegs {
   }
 
   /** Interest `i` in a unit is in none we know of: let go of what it held. */
-  unplaceUnit(i: Interest): void {
+  private unplaceUnit(i: Interest): void {
     const left = i.sub;
     i.sub = NO_UNIT_YET;
     for (const l of i.legs.values()) l.sub = i.sub;
@@ -541,7 +554,8 @@ export class UnitLegs {
             : this.core.homes.tombChains.has(ref)
         )
           continue;
-        for (const leg of [...i.legs.values()]) this.core.subs.dropLeg(leg, true);
+        for (const leg of [...i.legs.values()])
+          this.core.subs.dropLeg(leg, true);
         this.unplaceUnit(i);
         this.core.subs.reconcileInterest(i);
       }
@@ -550,7 +564,7 @@ export class UnitLegs {
 
   /** The app's subscriptions to units that are served, by a document in the
    *  unit other than its root. */
-  unitsFollowed(): Interest[] {
+  private unitsFollowed(): Interest[] {
     return [...this.core.subs.interests.values()].filter(
       (i) =>
         !i.auto &&

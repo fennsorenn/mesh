@@ -2,7 +2,13 @@ import { grantOverlapsSubscription } from '../grants.js';
 import { HOME_RTYPE } from '../home.js';
 import { deepEqual } from '../paths.js';
 import type { Grant } from '../sync.js';
-import type { SnapshotDoc, SnapshotScope, SnapshotTombstone, SubScope, SubscribeMsg } from '../wire.js';
+import type {
+  SnapshotDoc,
+  SnapshotScope,
+  SnapshotTombstone,
+  SubScope,
+  SubscribeMsg,
+} from '../wire.js';
 import type { Core } from './core.js';
 import type { AnyCollection, InSub, OutSub } from './types.js';
 import { grantsKey, NO_UNIT_YET } from './util.js';
@@ -107,7 +113,7 @@ export class Serving {
     );
   }
 
-  admitSub(senderId: string, msg: SubscribeMsg): boolean {
+  private admitSub(senderId: string, msg: SubscribeMsg): boolean {
     const grants = this.core.access.grantsFor(senderId);
     const sub = this.core.unitLegs.scopeOf(msg.sub);
     if (!sub || !this.subCovered(grants, sub)) return false;
@@ -156,7 +162,7 @@ export class Serving {
   }
 
   /** Is all we'd send for `sub` inside what we answer for completely? */
-  answersWhole(sub: SubScope): boolean {
+  private answersWhole(sub: SubScope): boolean {
     const complete = this.completeScopes(sub);
     let whole = true;
     this.core.eachHeld(sub, (col, id) => {

@@ -16,21 +16,21 @@ export class Shares {
   /** Share id → the root it was recorded for in `shareByRoot`. */
   readonly shareRoots = new Map<string, NodeRef>();
   /** Roots shared by more than one home, already warned about. */
-  readonly warnedShares = new Set<string>();
+  private readonly warnedShares = new Set<string>();
   /** On a server: mount document (`rtype\0id`) → the share it mounts. */
-  readonly mountShare = new Map<string, string>();
+  private readonly mountShare = new Map<string, string>();
   /** On a server: mount document (`rtype\0id`) → when it started to mount
    *  that share. */
-  readonly mountTimes = new Map<string, MountTime>();
+  private readonly mountTimes = new Map<string, MountTime>();
   /** On a server: share id → the mount documents of its own home pointing
    *  at it. */
-  readonly mountsByShare = new Map<string, Set<string>>();
+  private readonly mountsByShare = new Map<string, Set<string>>();
   /** On a server: share id → the mesh's interest in it (see
    *  reconcileShare). */
-  readonly shareInterests = new Map<string, Interest>();
+  private readonly shareInterests = new Map<string, Interest>();
   /** Shares to bring in line once the set being applied is in. */
-  readonly sharesDue = new Set<string>();
-  flushingShares = false;
+  private readonly sharesDue = new Set<string>();
+  private flushingShares = false;
 
   /** The documents of this peer's home that mount what is shared as `share`
    *  (`mountOf`). */
@@ -102,7 +102,7 @@ export class Shares {
 
   /** Place a shared root anew (a share for it came or went), if held. Its
    *  content and its recorded tombstone place stay as they are. */
-  replaceRoot(root: NodeRef): void {
+  private replaceRoot(root: NodeRef): void {
     if (this.core.index.rtypeOf(root.id) !== root.rtype) return;
     const place = this.core.collections
       .get(root.rtype)
@@ -173,7 +173,11 @@ export class Shares {
   }
 
   flushShares(): void {
-    if (this.flushingShares || this.core.sets.currentSet || this.core.sets.heldNotes)
+    if (
+      this.flushingShares ||
+      this.core.sets.currentSet ||
+      this.core.sets.heldNotes
+    )
       return;
     this.flushingShares = true;
     try {
@@ -192,7 +196,7 @@ export class Shares {
    *  share subscribes lazily). With no mount left the interest ends, which
    *  forgets the cache and tells this peer's subscribers (forgetUncovered).
    *  A share's `link` follows the link to its home. */
-  reconcileShare(id: string): void {
+  private reconcileShare(id: string): void {
     if (this.core.upstream) return;
     const share = this.shareDoc(id);
     if (share && share.holder === this.core.id) {

@@ -5,7 +5,14 @@ import type { DocState } from '../replica.js';
 import { compareHLC, type HLC } from '../sync.js';
 import type { AckMsg } from '../wire.js';
 import type { Core } from './core.js';
-import type { AnyCollection, ExpiredAck, ForwardedAck, PendingAck, SetEntry, Waiting } from './types.js';
+import type {
+  AnyCollection,
+  ExpiredAck,
+  ForwardedAck,
+  PendingAck,
+  SetEntry,
+  Waiting,
+} from './types.js';
 import { fieldAt, isFieldWrite, LATE_ACK_GRACE } from './util.js';
 
 /** Writes that wait for the answer of their home. */
@@ -132,7 +139,7 @@ export class Acks {
 
   /** The home answered a write we passed on for `fwd.to`: do here what the
    *  writer will do, tell our other subscribers, and pass the answer on. */
-  passAck(from: string, fwd: ForwardedAck, msg: AckMsg): void {
+  private passAck(from: string, fwd: ForwardedAck, msg: AckMsg): void {
     const { col, id, to } = fwd;
     if (msg.value !== undefined && col.cfg.clockFields)
       msg = {
@@ -146,7 +153,10 @@ export class Acks {
       )
         this.restate(col, id, undefined, to);
       // Told to forget it while this was on its way: it is here, though.
-      if (this.core.incoming.isShaken(id) && this.core.routing.holders(col, id).includes(to))
+      if (
+        this.core.incoming.isShaken(id) &&
+        this.core.routing.holders(col, id).includes(to)
+      )
         this.sendState(col, id, to);
       if (fwd.write.op === 'remove')
         for (const e of msg.lost
@@ -181,13 +191,14 @@ export class Acks {
       if (hides) (hides.untold ??= []).push({ to, col, id });
       else this.core.incoming.tellIfGone(to, col, id);
     }
-    for (const u of fwd.untold ?? []) this.core.incoming.tellIfGone(u.to, u.col, u.id);
+    for (const u of fwd.untold ?? [])
+      this.core.incoming.tellIfGone(u.to, u.col, u.id);
     this.settleOwed(msg.status === 'rejected' ? undefined : fwd);
   }
 
   /** The home took a write that put `id` below something that has left here
    *  since (moved out of what we subscribe to): so has `id`. */
-  forgetLoose({ col, id, write, carried }: Waiting): void {
+  private forgetLoose({ col, id, write, carried }: Waiting): void {
     // Or a removal: what we heard since of documents below it went with it.
     if (write.op === 'remove') {
       const below = [id, ...(carried ?? []).map((e) => e.id)]
@@ -208,7 +219,7 @@ export class Acks {
 
   /** Forget what a source told us to while a write to it still waited.
    *  `taken`: the write its home just took. */
-  settleOwed(taken?: Waiting): void {
+  private settleOwed(taken?: Waiting): void {
     this.core.unitLegs.askMissed();
     if (!this.owedDrops.size) return;
     if (taken && taken.write.op !== 'remove') {
@@ -227,7 +238,7 @@ export class Acks {
       );
   }
 
-  expirePending(opId: string): void {
+  private expirePending(opId: string): void {
     const p = this.pendingAcks.get(opId);
     if (!p) return;
     this.pendingAcks.delete(opId);
@@ -259,7 +270,7 @@ export class Acks {
    * - corrected / rejected: converge on the document the decider sent.
    * The undo entry is not revived: its action is long closed.
    */
-  handleLateAck(senderId: string, msg: AckMsg): void {
+  private handleLateAck(senderId: string, msg: AckMsg): void {
     const e = this.expiredAcks.get(msg.opId);
     if (!e || e.hop !== senderId) return;
     this.expiredAcks.delete(msg.opId);
@@ -284,7 +295,7 @@ export class Acks {
 
   /** Take over the document the decider sent with an ack, and where it sits
    *  (it may have moved after its root was written). */
-  converge(
+  private converge(
     from: string,
     col: AnyCollection,
     id: string,
@@ -382,7 +393,7 @@ export class Acks {
   }
 
   /** The decider took a write that is no longer applied here. */
-  applyPendingAgain(
+  private applyPendingAgain(
     p: Pick<Waiting, 'col' | 'id' | 'stamp' | 'write'>
   ): boolean {
     const { op, path, data, meta, place } = p.write;

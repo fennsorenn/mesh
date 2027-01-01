@@ -1,7 +1,13 @@
 import { GRANT_RTYPE, type GrantDoc, grantOf, grantProblem } from '../grant.js';
 import { grantWithin } from '../grants.js';
 import { HOME_RTYPE } from '../home.js';
-import { type Grant, granteeCandidates, type GrantInput, isClientParticipant, participantServer } from '../sync.js';
+import {
+  type Grant,
+  granteeCandidates,
+  type GrantInput,
+  isClientParticipant,
+  participantServer,
+} from '../sync.js';
 import type { DeliveredGrant } from '../wire.js';
 import type { Core } from './core.js';
 import type { Interest } from './types.js';
@@ -84,7 +90,7 @@ export class GrantDelivery {
    *  issued to others ('delegated'), the grants we received that cover them
    *  ('yours') and the chain grants we received ('chain'), so a tab can
    *  check the peers that write to it directly. */
-  grantsDeliveredTo(peer: string): DeliveredGrant[] {
+  private grantsDeliveredTo(peer: string): DeliveredGrant[] {
     const own =
       participantServer(peer) === this.core.id && peer !== this.core.id;
     const candidates = granteeCandidates(peer);
@@ -124,10 +130,10 @@ export class GrantDelivery {
   }
 
   /** How many `batchGrants` are open: a change to our grants waits. */
-  grantBatches = 0;
+  private grantBatches = 0;
   /** Our grants changed and nobody has been told. */
   grantsDue = false;
-  flushingGrants = false;
+  private flushingGrants = false;
 
   /** Our grants changed: tell everyone it concerns, admit what is now covered,
    *  drop what no longer is — now, or once the set or batch that changes them
@@ -177,7 +183,7 @@ export class GrantDelivery {
    *  descFor.) The mesh issues and revokes them. App code that issues its
    *  own grant narrowing `g` (naming it in `narrows`) decides for its tabs
    *  itself: no `via:` grant is kept for `g` then. */
-  narrowForTabs(sender: string, grants: DeliveredGrant[]): void {
+  private narrowForTabs(sender: string, grants: DeliveredGrant[]): void {
     if (
       this.core.upstream ||
       sender === this.core.id ||
@@ -220,7 +226,7 @@ export class GrantDelivery {
 
   /** Our own grants changed: whether a `via:` grant is kept depends on them
    *  (see `narrowForTabs`). */
-  renarrowForTabs(): void {
+  private renarrowForTabs(): void {
     for (const [sender, list] of this.core.access.received)
       this.narrowForTabs(sender, list);
   }
@@ -269,7 +275,7 @@ export class GrantDelivery {
   /** The read grants in `old` that `next` no longer gives in full: gone, or
    *  narrowed (another root, fewer types, no read). Empty when nothing was
    *  lost — a delivery that only adds is the common case. */
-  lostReads(
+  private lostReads(
     old: readonly DeliveredGrant[],
     next: readonly DeliveredGrant[]
   ): DeliveredGrant[] {
@@ -288,7 +294,9 @@ export class GrantDelivery {
 
   /** The documents (and tombstones) this peer holds that one of `grants`
    *  lets it read. */
-  heldReadableBy(grants: readonly Grant[]): { rtype: string; id: string }[] {
+  private heldReadableBy(
+    grants: readonly Grant[]
+  ): { rtype: string; id: string }[] {
     const out: { rtype: string; id: string }[] = [];
     for (const [rtype, col] of this.core.collections) {
       if (!grants.some((g) => g.types.includes(rtype))) continue;
@@ -308,7 +316,7 @@ export class GrantDelivery {
    *  for itself (its home, its pending writes). Only on a live link: a link
    *  that drops leaves the grants it delivered (and the caches they cover)
    *  in place until its next delivery or snapshot. */
-  forgetUnreadable(held: { rtype: string; id: string }[]): void {
+  private forgetUnreadable(held: { rtype: string; id: string }[]): void {
     const grants = this.core.access
       .receivedGrants()
       .filter((g) => g.rights.read);
@@ -325,7 +333,7 @@ export class GrantDelivery {
    *  interest per participant, in the types the grant names that this
    *  server has open. Kept in line with that grant; ended when the grant
    *  goes or the link drops (onPeerDisconnected). */
-  syncTabHome(tab: string): void {
+  private syncTabHome(tab: string): void {
     if (this.core.upstream) return;
     const g = (this.core.access.received.get(tab) ?? []).find(
       (x) =>
@@ -347,7 +355,8 @@ export class GrantDelivery {
       return;
     if (had) {
       this.tabHomes.delete(tab);
-      for (const leg of [...had.legs.values()]) this.core.subs.dropLeg(leg, true);
+      for (const leg of [...had.legs.values()])
+        this.core.subs.dropLeg(leg, true);
     }
     if (!types.length || !this.core.links.has(tab)) return;
     const interest = this.core.subs.newInterest(

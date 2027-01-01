@@ -199,7 +199,9 @@ export class Homes {
    *  be reached (or this peer decides it). Writes travel hop by hop toward
    *  their decider: a tab reaches another server's home through its own. */
   hopToward(decider: string, exclude?: string): string | undefined {
-    return decider === 'self' ? undefined : this.core.routing.nextHop(decider, exclude);
+    return decider === 'self'
+      ? undefined
+      : this.core.routing.nextHop(decider, exclude);
   }
 
   /** PeerCore: can a write to `decider` leave this peer right now? */
