@@ -1,11 +1,10 @@
 /**
- * MeshPeer — the orchestrator. Owns the collections, the containment index,
- * the grant store, incoming subscriptions (routing), outgoing subscriptions
- * (interest), pending guarded writes (acks), and the transport links.
+ * MeshPeer: what an app sees of a peer. It only hands on; the work is done by
+ * the parts in peer/ (peer/core.ts holds them together).
  *
  * Identical on every peer. Who decides a write is the home of the document's
- * tree (`deciderFor`); durability is app-side hydration/persistence taps.
- * See dev-notes/plans/mesh-sync-refactor.md §8.
+ * tree (`decider`); durability is app-side hydration/persistence taps.
+ * See dev-notes/modules/mesh.md, "Inside a peer: the parts".
  */
 import type { MeshBlobs } from './blobs.js';
 import type { HlcClock } from './clock.js';
@@ -172,7 +171,7 @@ export class MeshPeer {
    *  removing it — so the user undoes the action, not its individual writes.
    *  Nested batches join the outer one.
    *
-   *  The home of the set's documents decides it whole (see `deciderFor`):
+   *  The home of the set's documents decides it whole (see `decider`):
    *  every write of it is accepted, or none is, and the handles settle
    *  together. Any refusal of one of its writes on this peer (a check, a missing
    *  grant, an unreachable home, a tap that throws where this peer

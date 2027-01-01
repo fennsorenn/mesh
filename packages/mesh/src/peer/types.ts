@@ -490,8 +490,8 @@ export interface DeciderApi {
   /** Is it in this peer's own home? Also true for a document whose home this
    *  peer doesn't know. */
   isSelf(rtype: string, id: string): boolean;
-  /** Could a write to it get to who decides it right now? If not, it waits
-   *  (or is refused, see `WriteOpts`) until there is a link. */
+  /** Could a write to it get to who decides it right now? If not, a saved
+   *  write is refused (`authority-offline`). */
   reachable(rtype: string, id: string): boolean;
 }
 

@@ -8,7 +8,7 @@
  *
  * Key length: a few chars. Appends and prepends count in a fixed width, so only
  * repeated inserts into the *same* gap grow a key (~1 char per 6 inserts); the
- * deciding home then spreads the siblings' keys anew (peer.ts, `rebalance`).
+ * deciding home then spreads the siblings' keys anew (peer/order.ts, `rebalance`).
  *
  * Total order under concurrency = `(orderKey, originId)` — two peers inserting at
  * the same gap can generate the *same* key; the caller breaks that tie with a

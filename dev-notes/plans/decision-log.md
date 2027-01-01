@@ -145,7 +145,7 @@ The concrete shapes in the three plans (standard decorators, explicit model list
 ## 2026-12-30 — The mesh manages the tree (0.4, M1)
 
 Plan: vspark's `dev-notes/plans/mesh-0.4-implementation.md` (branch
-`feature/mesh-review-2`). Built on `feature/mesh-0.4-tree`, in review. Decided by
+`feature/mesh-review-2`). Built on `feature/mesh-0.4-tree`, on `dev` since. Decided by
 the user:
 
 - **Removing a document removes its whole subtree on every peer; undo restores it
@@ -156,3 +156,31 @@ the user:
   a tab).
 - **Ids are unique across types** — a clash is refused.
 - **The undo guard compares per field.**
+
+The decisions of the phases after M1 up to M11 are in the sections of
+[modules/mesh.md](../modules/mesh.md) and [modules/mesh-storage.md](../modules/mesh-storage.md)
+they are about, marked **Decided**.
+
+## 2027-01-01 — Parts and public surface (0.4, M10)
+
+Built on `feature/mesh-0.4-surface`, on `dev` since. Two decisions of the 0.4 plan:
+
+- **`peer.ts` is split into parts** (97), with no change of behaviour: `MeshPeer` is the
+  front, a `Core` holds what is shared, and each part is a file in `src/peer/`. (abb4aaf
+  to d586e51; [details](../modules/mesh.md#inside-a-peer-the-parts))
+- **Three tiers of exports** (30): the root for apps, `@fennsorenn/mesh/integration` for
+  transports, stores and storage adapters, the rest hidden. The bookkeeping of `MeshPeer`
+  is hidden too. (99fa6e3; [details](../modules/mesh.md#what-the-package-exports))
+
+Which name goes where, decided by the supervising session:
+
+- **Who decides is a small group, `peer.decider`** (`of`, `isSelf`, `reachable`), in place of
+  `isOwnHome`, `homeOf`, `deciderFor` and `reachable`. `connected(peer)` stays on the peer.
+- **Helpers from before the mesh had grants and clocks of its own are hidden**:
+  `evaluateAccess`, `granteeCandidates`, `subscriptionMatches`, `ContainmentIndex`,
+  `parseKey`, `makeOffsetTracker`. `compareHLC` goes to `/integration`.
+- **`path`, `getPath`, `setPath` and `REMOVE` are in the root**, as they belong to writing
+  fields. `deepEqual` and `flattenToLeaves` are hidden.
+- **`createLoopbackPair` is in `/integration`**: apps use it only in tests.
+
+This supersedes "The package index exports the whole core model" (2026-10-16).

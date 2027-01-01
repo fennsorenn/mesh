@@ -45,6 +45,7 @@ export type { KeyStatement } from './signing.js';
 // Storing documents.
 export type { MeshLoader, StoredSibling } from './lazy.js';
 export type { RemovedDoc } from './collection.js';
+export type { Replica } from './replica.js';
 export { HlcClock } from './clock.js';
 export { compareHLC } from './sync.js';
 

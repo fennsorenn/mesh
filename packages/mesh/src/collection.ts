@@ -115,7 +115,7 @@ export interface ValidateContext<T> {
    *  document; undefined when this peer doesn't know the document). */
   parent: NodeRef | null | undefined;
   /** Does this peer decide the write (it is, or stands for, the home of the
-   *  document's tree; see `MeshPeer.deciderFor`)? Checks that only the home
+   *  document's tree; see `MeshPeer.decider`)? Checks that only the home
    *  makes test it; corrections every peer applies (e.g. localizing a path)
    *  don't. */
   decides: boolean;
@@ -171,7 +171,8 @@ export interface ModelDecl<T extends object = Record<string, unknown>> {
    *  local writes, incoming ops and snapshots alike. Throw to reject. Returning
    *  a different document is a correction; on the peer that decides the write
    *  it is issued to the author and every subscriber as the canonical value.
-   *  Layers are not checked, nor is a document on a lossy channel. */
+   *  Values on other channels are checked as well, as the document they would
+   *  show, unless the channel says `validated: false`. */
   validate?: (doc: unknown, ctx: ValidateContext<T>) => T;
   /** The channels its documents can have values on (channels.ts), bottom to
    *  top (default ['committed', 'preview']). At most one is persisted, and it
@@ -284,7 +285,7 @@ export interface RemovedDoc {
   place: Place;
 }
 
-/** The slice of the peer a collection needs (implemented by MeshPeer). */
+/** The slice of the peer a collection needs (`CollectionHost`, peer/host.ts). */
 export interface PeerCore {
   readonly id: string;
   readonly clock: HlcClock;

@@ -50,6 +50,7 @@ describe('what the package shows', () => {
       'isClientParticipant',
       'isModelClass',
       'makeClientParticipantId',
+      'metadataOf',
       'model',
       'modelOf',
       'participantServer',

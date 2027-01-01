@@ -1,9 +1,9 @@
 # mesh-svelte — Svelte 5 bindings (`@fennsorenn/mesh-svelte`)
 
 **Status:** implemented. Tests: `packages/mesh-svelte/test/` (runes via
-`$effect.root` + `flushSync`, one mounted component under jsdom). Since
-4f4fa8b the test helpers (`test/helpers.ts`) use the redesigned mesh API:
-notes declare a `parent` (top-level notes under `{ rtype: 'home', id }`), the
+`$effect.root` + `flushSync`, one mounted component under jsdom). In
+the test helpers (`test/helpers.ts`) a `Note` class may sit under a home or a
+note, `createLoopbackPair` comes from `@fennsorenn/mesh/integration`, the
 server grants `{ grantee, root, types, rights }` and the tab subscribes
 `{ types: ['note'] }`. Depends on [mesh](mesh.md) (Collection observe/read/write API, peer status).
 

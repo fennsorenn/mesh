@@ -54,6 +54,7 @@ export {
   clockField,
   field,
   isModelClass,
+  metadataOf,
   model,
   modelOf,
   wire,

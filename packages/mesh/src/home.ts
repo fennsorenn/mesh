@@ -8,7 +8,7 @@
  * its `parents` say otherwise.
  *
  * The home decides: a committed write to a document is decided by the home
- * its tree ends at (`MeshPeer.homeOf` / `deciderFor`), whether this peer holds
+ * its tree ends at (`MeshPeer.decider`), whether this peer holds
  * that home document or only its id as a parent. That includes a
  * participant's home (a tab's, short-lived): the tab decides its own tree.
  *
@@ -49,7 +49,7 @@ export const MESH_CHANNEL = defineChannel('mesh', {
 
 /** The built-in model; MeshPeer opens it itself. On its own channel: kept,
  *  not acked, never persisted, and it stays when the link to its writer drops
- *  (what that means for a home, peer.ts says). */
+ *  (what that means for a home, peer/endings.ts says). */
 export const HOME_MODEL: ModelDecl<HomeDoc> = {
   channels: [MESH_CHANNEL],
   // A home is a tree root: the one type with no parent.

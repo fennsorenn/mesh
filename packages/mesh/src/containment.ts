@@ -26,7 +26,7 @@ export interface Place {
   v?: HLC;
   /** On a create or move on its way to its home: what `order` stands for.
    *  The home picks the key from the siblings it has, which may be more than
-   *  the writer sees (`settlePlace`, peer.ts). Never stored. */
+   *  the writer sees (`settlePlace`, peer/order.ts). Never stored. */
   where?: Position;
 }
 
