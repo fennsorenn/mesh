@@ -194,7 +194,7 @@ it('a server signs its tabs’ unsaved values when it sends them again, and noth
     const op = { t: 'op', rtype: 'node', id: 'n', ch, origin: 'S#a', v, ...o } as OpEnvelope;
     w.s['core'].signer.signWrites([op]);
     const order = w.h['core'].collections.get('node')!.replica.placeOf('n')?.order;
-    w.h['core'].onMessage('S', op);
+    w.h['core'].linking.onMessage('S', op);
     await w.flush();
     expect(xs(w.h)).toEqual([0]);
     expect(w.h['core'].collections.get('node')!.replica.placeOf('n')?.order).toBe(order);
@@ -232,7 +232,7 @@ describe('a channel that isn’t signed', () => {
     ])
       for (const together of [false, true]) {
         const op = { t: 'op', rtype: 'node', id: 'n', ch: 'free', origin, v: v(), ...o };
-        w.h['core'].onMessage('S', (together ? { t: 'tx', ops: [op, { ...op, id: 'k', op: 'layer', data: [] }] } : op) as MeshMessage);
+        w.h['core'].linking.onMessage('S', (together ? { t: 'tx', ops: [op, { ...op, id: 'k', op: 'layer', data: [] }] } : op) as MeshMessage);
         await w.flush();
         const r = w.h['core'].collections.get('node')!.replica;
         expect([o.op, r.has('n'), w.h.tree.parentOf('n')?.id]).toEqual([o.op, true, 'H']);
@@ -299,7 +299,7 @@ describe('a home’s documents come from the home', () => {
   it('nor when it has them from the home as well', async () => {
     const w = await between(true);
     expect(xs(w.t)).toEqual([0]);
-    const say = (m: object) => w.t['core'].onMessage('S', m as MeshMessage);
+    const say = (m: object) => w.t['core'].linking.onMessage('S', m as MeshMessage);
     const v = { t: Date.now() + 50, c: 0, n: 'S' };
     const op = { t: 'op', rtype: 'node', id: 'n', ch: 'committed', origin: 'S', v };
     say({ ...op, op: 'patch', path: 'x', data: 9 });
@@ -336,8 +336,8 @@ describe('a home’s documents come from the home', () => {
     const v = { t: Date.now() + 50, c: 0, n: 'S' };
     const gone = [{ rtype: 'node', id: 'n' }];
     for (const refused of [true, undefined])
-      w.t['core'].onMessage('S', { t: 'drop', docs: gone, refused } as MeshMessage);
-    w.t['core'].onMessage('S', {
+      w.t['core'].linking.onMessage('S', { t: 'drop', docs: gone, refused } as MeshMessage);
+    w.t['core'].linking.onMessage('S', {
       t: 'sub_ok',
       subId: leg.subId,
       docs: [],
@@ -396,7 +396,7 @@ describe('what is above a document is gone here', () => {
     expect(nodes(p).get('low')?.x).toBe(1);
     expect(p['core'].homeKey('node', 'low')).toBeUndefined();
     const from = (sender: MeshPeer) => {
-      p['core'].onMessage(sender.id, { t: 'drop', docs: [{ rtype: 'node', id: 'low' }] });
+      p['core'].linking.onMessage(sender.id, { t: 'drop', docs: [{ rtype: 'node', id: 'low' }] });
       return nodes(p).get('low')?.x;
     };
     return { ...w, p, from };
@@ -427,12 +427,12 @@ describe('what is above a document is gone here', () => {
 
   it('what a refused message claimed isn’t remembered', async () => {
     const { t, s } = await orphan('s');
-    s['core'].onMessage('T', {
+    s['core'].linking.onMessage('T', {
       t: 'op', rtype: 'node', op: 'upsert', id: 'n', data: { id: 'n', x: 9 }, origin: 'T', ch: 'committed',
       v: { t: 1, c: 0, n: 'T' }, at: { parent: home('H'), order: 'V' },
     } as OpEnvelope);
     expect(s['core'].lastHomes.get('n')).toBe('H');
-    s['core'].onMessage('T', {
+    s['core'].linking.onMessage('T', {
       t: 'op', rtype: 'node', op: 'upsert', id: 'zz', data: { id: 'zz', x: 9 }, origin: 'T', ch: 'committed',
       v: { t: 1, c: 0, n: 'T' }, at: { parent: home('H'), order: 'V' },
     } as OpEnvelope);

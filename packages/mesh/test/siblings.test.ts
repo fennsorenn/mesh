@@ -232,7 +232,7 @@ describe('sibling direct links', () => {
     await t.measured();
     expect((await t.stream(20)).got).toBe(20);
     await sleep(50);
-    expect(t.a.peer['core'].wanted()).toEqual([]);
+    expect(t.a.peer['core'].linking.wanted()).toEqual([]);
     expect(t.net.linked('S#a', 'S#b')).toBe(false);
   });
 

@@ -164,7 +164,7 @@ describe('ws transport blobs', () => {
       [tabNodes, backend, 'pose'],
       [serverNodes, tab, 'pose2'],
     ] as const) {
-      const frames = vi.spyOn((to as any).core, 'onFrame');
+      const frames = vi.spyOn((to as any).core.linking, 'onFrame');
       for (let i = 0; i < 6; i++)
         from.set('n1', name, { a: i, b: i / 3, c: [i, 'x'] }, { channel: 'preview' });
       const at = to === tab ? tabNodes : serverNodes;

@@ -1,17 +1,6 @@
 import { channelName } from '../channels.js';
 import type { Collection, StoreView } from '../collection.js';
-import {
-  isLossyMail,
-  MAIL_TIMEOUT_MS,
-  MAIL_WARN_AT,
-  MAILBOX_RTYPE,
-  type MailboxApi,
-  type MailboxDoc,
-  Mailboxes,
-  type MailboxOptions,
-  MailRelay,
-  soundMail,
-} from '../mailbox.js';
+import { isLossyMail, MAIL_TIMEOUT_MS, MAIL_WARN_AT, MAILBOX_RTYPE, type MailboxApi, type MailboxDoc, Mailboxes, type MailboxOptions, MailRelay, soundMail } from '../mailbox.js';
 import { type ModelClass, modelOf } from '../model.js';
 import type { AppliedChange } from '../replica.js';
 import { participantServer } from '../sync.js';
@@ -79,8 +68,8 @@ export class MailLinks {
       reaches: (who) => this.mailHop(who) !== undefined,
       doc: (id) => col.replica.raw(id) as MailboxDoc | undefined,
       load: (id) =>
-        !col.replica.has(id) && this.core.lazyUnknown(MAILBOX_RTYPE, id)
-          ? this.core.lazyFind([MAILBOX_RTYPE], id)
+        !col.replica.has(id) && this.core.loading.lazyUnknown(MAILBOX_RTYPE, id)
+          ? this.core.loading.lazyFind([MAILBOX_RTYPE], id)
           : undefined,
       homeOf: (id) => {
         const d = this.core.deciderFor(col, id);
@@ -95,7 +84,7 @@ export class MailLinks {
         return documents();
       },
       mayRead: (who, type, box) =>
-        this.core.allows(this.core.grantsFor(who), type, box, 'read'),
+        this.core.access.allows(this.core.access.grantsFor(who), type, box, 'read'),
       maySend: (who, type, box, id) => this.core.canCreate(who, type, id, box),
       sign: (msg) => this.core.signer.signMail(msg),
       unproven: (msg) => {
@@ -208,9 +197,9 @@ export class MailLinks {
     if (
       body.k === 'send' &&
       this.core.isOwnParticipant(from) &&
-      this.core.stateKey(from)
+      this.core.keyBook.stateKey(from)
     )
-      this.core.sendKeys();
+      this.core.keyBook.sendKeys();
     if (
       this.sendMail(
         { ...msg, skew: this.core.timing.toLocalTime(senderId, skew) },

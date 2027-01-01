@@ -115,7 +115,7 @@ export class CollectionHost implements PeerCore {
   }
 
   noteGrant(id: string): void {
-    this.core.noteGrant(id);
+    this.core.granting.noteGrant(id);
   }
 
   notifyLater(fn: () => void): void {
@@ -123,27 +123,27 @@ export class CollectionHost implements PeerCore {
   }
 
   lazyRead(id: string): void {
-    this.core.lazyRead(id);
+    this.core.loading.lazyRead(id);
   }
 
   lazyMiss(rtypes: string[], id: string): void {
-    this.core.lazyMiss(rtypes, id);
+    this.core.loading.lazyMiss(rtypes, id);
   }
 
   lazyWatch(rtypes: string[], id: string, below: boolean): void {
-    this.core.lazyWatch(rtypes, id, below);
+    this.core.loading.lazyWatch(rtypes, id, below);
   }
 
   lazyList(rtypes: string[], id: string): void {
-    this.core.lazyList(rtypes, id);
+    this.core.loading.lazyList(rtypes, id);
   }
 
   lazyUnknown(rtype: string, id: string): boolean {
-    return this.core.lazyUnknown(rtype, id);
+    return this.core.loading.lazyUnknown(rtype, id);
   }
 
   lazyFind(rtypes: string[], id: string): Promise<void> {
-    return this.core.lazyFind(rtypes, id);
+    return this.core.loading.lazyFind(rtypes, id);
   }
 
   get inSet(): boolean {
@@ -151,10 +151,10 @@ export class CollectionHost implements PeerCore {
   }
 
   lazyIsLoading(id: string): boolean {
-    return this.core.lazyIsLoading(id);
+    return this.core.loading.lazyIsLoading(id);
   }
 
   lazyIsComplete(rtypes: string[], id: string): boolean {
-    return this.core.lazyIsComplete(rtypes, id);
+    return this.core.loading.lazyIsComplete(rtypes, id);
   }
 }

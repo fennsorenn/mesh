@@ -8,10 +8,10 @@ import { HlcClock } from '../clock.js';
 import { Collection, type LocalWrite, type ModelDecl, type RemovedDoc, type ReportedOutcome, type StoreView, type ValidateContext, type WriteHandle, type WriteInfo, type WriteOutcome } from '../collection.js';
 import { ContainmentIndex, idInUse, type Place, type Position, type TreeApi } from '../containment.js';
 import { keyAfter, keyBefore, keyBetween, keysBetween } from '../fracIndex.js';
-import { GRANT_MODEL, GRANT_RTYPE, type GrantDoc, grantOf, grantProblem } from '../grant.js';
-import { applyChains, grantOverlapsSubscription, GrantStore, grantWithin } from '../grants.js';
+import { GRANT_MODEL, GRANT_RTYPE, type GrantDoc } from '../grant.js';
+import { grantOverlapsSubscription, GrantStore } from '../grants.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from '../home.js';
-import { Lazy, type LazyApi, type StoredSibling } from '../lazy.js';
+import { Lazy, type StoredSibling } from '../lazy.js';
 import { MAILBOX_RTYPE, type Mailboxes, mailboxModel } from '../mailbox.js';
 import { compileModels, declarationHash, type ModelClass, modelOf, type ModelRead, sameModel } from '../model.js';
 import { deepEqual, deletePath, type FieldWrite, fieldWrites, flattenToLeaves, getPath, hasPath, pathAtOrAbove, setPath } from '../paths.js';
@@ -20,18 +20,23 @@ import { addHash, type AppliedChange, type Creator, type DocState, docWrites, ty
 import { roundFloats, Shapes } from '../shapes.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from '../share.js';
 import { DirectRoutes, SIBLING_DEFAULTS, SiblingPairs } from '../siblings.js';
-import { type KeyPair, KeyRing, type KeyStatement, Signer, STATEMENT_MS } from '../signing.js';
-import { compareHLC, type Grant, grantAllows, granteeCandidates, type GrantInput, type HLC, isClientParticipant, type IsDescendant, type NodeRef, participantServer, type Right, subscriptionMatches } from '../sync.js';
-import type { MeshTransport, PeerDirectory, PeerLink } from '../transport.js';
+import { type KeyPair, KeyRing, Signer } from '../signing.js';
+import { compareHLC, type Grant, grantAllows, type GrantInput, type HLC, isClientParticipant, type NodeRef, participantServer, type Right, subscriptionMatches } from '../sync.js';
+import type { MeshTransport, PeerLink } from '../transport.js';
 import { UNIT_IDLE_MS, Units } from '../units.js';
-import { type AboveMsg, type AckMsg, decodeFrame, type DeliveredGrant, type DocOp, type DropMsg, type GoneMsg, type LinksMsg, MESH_PROTOCOL, type MeshMessage, type OpEnvelope, type RosterMsg, type SignalMsg, type SnapshotDoc, type SnapshotScope, type SnapshotTombstone, type SubOkMsg, type SubScope, type SubscribeMsg, type SubscriptionRequest, type UnitRequest, type UnsaveRequest, type VersionMsg } from '../wire.js';
+import type { AboveMsg, AckMsg, DocOp, DropMsg, GoneMsg, MeshMessage, OpEnvelope, SnapshotDoc, SnapshotScope, SnapshotTombstone, SubOkMsg, SubScope, SubscribeMsg, SubscriptionRequest, UnitRequest, UnsaveRequest } from '../wire.js';
+import { Access } from './access.js';
 import { PeerClocks } from './clocks.js';
+import { GrantDelivery } from './grants.js';
 import { CollectionHost } from './host.js';
+import { Keys } from './keys.js';
+import { Links } from './links.js';
+import { Loading } from './loading.js';
 import { MailLinks } from './mail.js';
 import { Shares } from './shares.js';
-import type { AnyCollection, ExpiredAck, ForwardedAck, InSub, Interest, LivePlaces, MeshIncompatible, MeshPeerConfig, MeshStatus, MeshSubscription, OpenBatch, OpenSet, OutSub, PendingAck, RemovedTree, SetEntry, Spot, TombPlace, UndoEntry, UndoGroup, UndoStep, Waiting } from './types.js';
+import type { AnyCollection, ExpiredAck, ForwardedAck, InSub, Interest, LivePlaces, MeshPeerConfig, MeshStatus, MeshSubscription, OpenBatch, OpenSet, OutSub, PendingAck, RemovedTree, SetEntry, Spot, TombPlace, UndoEntry, UndoGroup, UndoStep, Waiting } from './types.js';
 import { UndoLog } from './undo.js';
-import { besideKey, cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, grantsKey, homeGrantId, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isStamp, isUnsave, LATE_ACK_GRACE, makeUndoEntry, MAX_LAST_HOMES, MAX_ORDER_KEY, newest, NO_UNIT_YET, parentsFirst, removalKey, sameGrant, SetRefused, settledStamp, SIBLING_TICK_MS, soundStamps, uuid, viaId, wholeWrites, writesEntity } from './util.js';
+import { besideKey, cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, grantsKey, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isStamp, isUnsave, LATE_ACK_GRACE, makeUndoEntry, MAX_LAST_HOMES, MAX_ORDER_KEY, newest, NO_UNIT_YET, parentsFirst, removalKey, SetRefused, settledStamp, SIBLING_TICK_MS, uuid, wholeWrites } from './util.js';
 import { MeshValue } from './value.js';
 
 export class Core {
@@ -49,10 +54,6 @@ export class Core {
   readonly models: Map<string, ModelDecl<any>>;
   /** Lazy loading state (lazy.ts); inert without a loader or model load. */
   readonly lazyState: Lazy;
-  /** By document, the local write that waits for what it needs loaded. */
-  readonly writesWaiting = new Map<string, Promise<void>>();
-  /** Senders whose incoming sets wait for loads, in arrival order. */
-  readonly lazyQueues = new Map<string, Promise<void>>();
   // A participant's home counts as below its server's home: a walk that
   // reaches a participant address goes on at its server (coverage only).
   readonly index = new ContainmentIndex({
@@ -64,14 +65,6 @@ export class Core {
   readonly grantStore: GrantStore;
   readonly signer: Signer;
   readonly keyRing: KeyRing;
-  /** On a server: what it states about its tabs' keys, by tab; those of tabs
-   *  that are gone until they end. */
-  readonly keyStated = new Map<string, KeyStatement>();
-  /** Which statements each linked peer was sent, by signature. */
-  readonly keysSent = new Map<string, Set<string>>();
-  keyTimer: ReturnType<typeof setInterval> | undefined;
-  /** A write passed on toward its home → as its writer signed it. */
-  readonly asSent = new WeakMap<OpEnvelope, OpEnvelope>();
   /** Removed id → [id, ...ancestors] as they were at removal. The containment
    *  index forgets a removed entity; grants scoped to a subtree still need to
    *  know whether a tombstone falls inside it. */
@@ -85,8 +78,6 @@ export class Core {
   readonly interests = new Map<string, Interest>();
   /** Subscriptions we hold until a grant covers them, by sender. */
   readonly pendingIn = new Map<string, SubscribeMsg[]>();
-  /** Grants delivered to us, by the peer that delivered them. */
-  readonly received = new Map<string, DeliveredGrant[]>();
   /** Acks we wait for on behalf of the writer we forwarded a write for;
    *  `key` is the written document (`rtype\0id`), a pending write here. */
   readonly forwardedAcks = new Map<string, ForwardedAck>();
@@ -107,9 +98,6 @@ export class Core {
   readonly expiredAcks = new Map<string, ExpiredAck>();
   readonly statusObservers: ((s: MeshStatus) => void)[] = [];
   readonly transports: MeshTransport[];
-  /** On a server: its interest in each linked participant's home, by
-   *  participant (see syncTabHome). */
-  readonly tabHomes = new Map<string, Interest>();
   readonly repair: Repair;
   /** Legs not active yet (pending or waiting): what `noteTouched` marks. */
   readonly unsettledLegs = new Set<OutSub>();
@@ -124,38 +112,17 @@ export class Core {
    *  to (see answerUnacked). */
   readonly shaken = new Map<string, number>();
   readonly now: () => number;
-
-  /** Per participant whose server we are: who it reaches directly. */
-  readonly directLinks = new Map<string, Set<string>>();
-  /** Rosters delivered to us, by sender (see RosterMsg). */
-  readonly rosters = new Map<string, string[]>();
   /** Server: pairs of its own tabs that should link (undefined when
    *  `directSiblings` is off). */
   readonly pairs: SiblingPairs | undefined;
   /** Tab: which sibling links carry traffic (see siblings.ts). */
   readonly routes: DirectRoutes;
   readonly siblingTimer: ReturnType<typeof setInterval> | undefined;
-  /** The links message we last sent our server, so it isn't resent. */
-  linksSent = '';
-  /** What we last told each peer, so an unchanged roster isn't resent. */
-  readonly rosterSent = new Map<string, string>();
-  readonly wantedObservers = new Set<(peers: string[]) => void>();
-  readonly signalObservers = new Set<
-    (from: string, data: unknown) => void
-  >();
   /** Both ends of mailboxes (mailbox.ts), and what passes through here. */
   readonly mail: Mailboxes;
   /** The batch currently open on this peer, if any (see `batch`). */
   currentGroup: UndoGroup | null = null;
   readonly blobService: BlobService;
-
-  /** Links up whose version message we haven't matched yet: ours is sent, theirs not
-   *  yet seen (see VersionMsg). Nothing else is sent or accepted on them. */
-  readonly opening = new Map<string, PeerLink>();
-  /** A version message that arrived before the transport reported its link. */
-  readonly earlyVersion = new Map<string, VersionMsg>();
-  /** Links whose versions differ from ours; kept unused. */
-  readonly incompatible = new Map<string, MeshIncompatible>();
   /** While a tx scope is open (see `txScope`): the stamped ops to send, per
    *  recipient, in issue order. */
   txOut: Map<string, OpEnvelope[]> | null = null;
@@ -182,6 +149,11 @@ export class Core {
   readonly mailing: MailLinks;
   readonly history: UndoLog;
   readonly sharing: Shares;
+  readonly linking: Links;
+  readonly loading: Loading;
+  readonly keyBook: Keys;
+  readonly access: Access;
+  readonly granting: GrantDelivery;
 
   constructor(cfg: MeshPeerConfig) {
     this.cfg = cfg;
@@ -192,12 +164,17 @@ export class Core {
     this.mailing = new MailLinks(this);
     this.history = new UndoLog(this);
     this.sharing = new Shares(this);
+    this.linking = new Links(this);
+    this.loading = new Loading(this);
+    this.keyBook = new Keys(this);
+    this.access = new Access(this);
+    this.granting = new GrantDelivery(this);
     this.repair = this.newRepair();
     this.grantStore = new GrantStore(
       this.id,
       () => {
-        this.grantsDue = true;
-        this.flushGrants();
+        this.granting.grantsDue = true;
+        this.granting.flushGrants();
       },
       uuid
     );
@@ -205,7 +182,7 @@ export class Core {
     this.keyRing = new KeyRing(
       this.id,
       this.signer,
-      (peer) => this.namedKeys(peer),
+      (peer) => this.keyBook.namedKeys(peer),
       () => this.now()
     );
     this.shapes = new Shapes({
@@ -227,10 +204,10 @@ export class Core {
         // A peer that granted us a write on the document gets our writes whole
         // (see egress), so it may fetch what they reference too.
         canRead: (p, rtype, id) =>
-          this.grantorOfWrite(p, rtype, id) || this.readable(p, rtype, id),
+          this.access.grantorOfWrite(p, rtype, id) || this.access.readable(p, rtype, id),
         keeps: (p, rtype, id) => {
           const home = this.homeKey(rtype, id);
-          return home !== undefined && this.speaksFor(p, home);
+          return home !== undefined && this.access.speaksFor(p, home);
         },
         now: () => this.now(),
         uuid,
@@ -256,8 +233,8 @@ export class Core {
         parentOf: (id) => this.index.parentOf(id) ?? null,
         rtypeOf: (id) => this.index.rtypeOf(id),
         subtree: (id) => this.index.subtree(id),
-        held: (root, ids) => this.lazyHeld(root, ids),
-        unloadLocal: (rtype, id) => this.lazyUnloadLocal(rtype, id),
+        held: (root, ids) => this.loading.lazyHeld(root, ids),
+        unloadLocal: (rtype, id) => this.loading.lazyUnloadLocal(rtype, id),
         now: () => this.now(),
         deciding: () => this.currentSet !== null,
       },
@@ -309,7 +286,7 @@ export class Core {
       },
       { v: this.clock.tick(), place: { parent: null, order: '' } }
     );
-    if (this.upstream) this.issueHomeGrant();
+    if (this.upstream) this.granting.issueHomeGrant();
     const sib = cfg.directSiblings
       ? {
           ...SIBLING_DEFAULTS,
@@ -336,8 +313,8 @@ export class Core {
     this.siblingTimer =
       this.pairs || this.upstream
         ? setInterval(() => {
-            if (this.pairs?.active()) this.sendRosters();
-            if (this.upstream) this.announceLinks();
+            if (this.pairs?.active()) this.linking.sendRosters();
+            if (this.upstream) this.linking.announceLinks();
           }, SIBLING_TICK_MS)
         : undefined;
     (this.siblingTimer as { unref?: () => void } | undefined)?.unref?.();
@@ -366,32 +343,14 @@ export class Core {
   addTransport(t: MeshTransport): void {
     this.transports.push(t);
     t.start({
-      peerConnected: (peerId, link) => this.onPeerConnected(peerId, link),
-      peerDisconnected: (peerId) => this.onPeerDisconnected(peerId),
-      message: (peerId, msg) => this.onMessage(peerId, msg),
+      peerConnected: (peerId, link) => this.linking.onPeerConnected(peerId, link),
+      peerDisconnected: (peerId) => this.linking.onPeerDisconnected(peerId),
+      message: (peerId, msg) => this.linking.onMessage(peerId, msg),
       binary: (peerId, frame) => {
-        if (this.links.has(peerId)) this.onFrame(peerId, frame);
+        if (this.links.has(peerId)) this.linking.onFrame(peerId, frame);
       },
-      directory: this.directory,
+      directory: this.linking.directory,
     });
-  }
-
-  /** What a dialing transport needs from us (see PeerDirectory). */
-  get directory(): PeerDirectory {
-    return {
-      self: this.id,
-      wanted: () => this.wanted(),
-      onWanted: (cb) => {
-        this.wantedObservers.add(cb);
-        return () => this.wantedObservers.delete(cb);
-      },
-      signal: (to, data) =>
-        this.routeSignal({ t: 'signal', to, from: this.id, data }),
-      onSignal: (cb) => {
-        this.signalObservers.add(cb);
-        return () => this.signalObservers.delete(cb);
-      },
-    };
   }
 
   // --- public API ----------------------------------------------------------------
@@ -472,26 +431,6 @@ export class Core {
         col.extend(this.collections.get(base)!);
   }
 
-  /** A participant (a tab) lets its server read its home tree: the home
-   *  document and every type that has documents, at and below its home. The
-   *  server caches that tree while the tab is linked (see syncTabHome), so
-   *  what the tab decides in its home (its presence) reaches the server and
-   *  the server's other subscribers. */
-  issueHomeGrant(): void {
-    const up = this.upstream;
-    if (!up) return;
-    const types = [...this.collections]
-      .filter(([rtype, c]) => c.stores && rtype !== GRANT_RTYPE)
-      .map(([rtype]) => rtype);
-    this.grantStore.add({
-      id: homeGrantId(this.id),
-      grantee: up,
-      root: { rtype: HOME_RTYPE, id: this.id },
-      types,
-      rights: { read: true },
-    });
-  }
-
   /** Single-cell sugar: one document of a model with a `value` field. */
   value<V>(
     model: ModelClass<{ id: string; value: V }>,
@@ -522,7 +461,7 @@ export class Core {
           ([, v]) => v !== undefined
         )
       ) as GrantDoc;
-      const why = this.grantRefusal(doc);
+      const why = this.granting.grantRefusal(doc);
       if (why) throw new Error(`grant '${id}': ${why}`);
       if (deepEqual(col.replica.raw(id), doc)) return id;
       col.set(id, '', doc, { undo: false });
@@ -570,7 +509,7 @@ export class Core {
      *  (`observe`) still hear each grant and revoke. */
     batch: <T>(fn: () => T): T => {
       let out!: T;
-      this.batchGrants(() => {
+      this.granting.batchGrants(() => {
         out = fn();
       });
       return out;
@@ -685,12 +624,12 @@ export class Core {
   /** Is a document selected by one of this peer's interests that a received
    *  read grant covers? */
   coveredNow(): (rtype: string, id: string) => boolean {
-    const grants = this.receivedGrants().filter((g) => g.rights.read);
-    const interests = [...this.interests.values(), ...this.tabHomes.values()];
+    const grants = this.access.receivedGrants().filter((g) => g.rights.read);
+    const interests = [...this.interests.values(), ...this.granting.tabHomes.values()];
     return (rtype, id) => {
       const by = interests.filter((i) => this.selects(i.sub, rtype, id, true));
       if (!by.length) return false;
-      if (grants.some((g) => this.covers(g, rtype, id))) return true;
+      if (grants.some((g) => this.access.covers(g, rtype, id))) return true;
       // A unit below something we don't hold: moved there a moment ago, and
       // its source hasn't said where that is (SubOkMsg.above).
       return (
@@ -755,7 +694,7 @@ export class Core {
   reconcileInterests(): void {
     for (const interest of this.interests.values())
       this.reconcileInterest(interest);
-    for (const interest of this.tabHomes.values())
+    for (const interest of this.granting.tabHomes.values())
       this.reconcileInterest(interest);
   }
 
@@ -794,7 +733,7 @@ export class Core {
     const out = new Set<string>();
     const ownServer = participantServer(this.id);
     // A root we don't hold yet can't be placed here: see subCovered.
-    for (const g of this.receivedGrants()) {
+    for (const g of this.access.receivedGrants()) {
       if (this.isOwnParticipant(g.issuer) && g.issuer !== tabHome) continue;
       if (tabHome !== undefined && g.issuer !== tabHome) continue;
       if (
@@ -822,7 +761,7 @@ export class Core {
   status(): MeshStatus {
     return {
       peers: [...this.links.keys()].map((id) => ({ id })),
-      incompatible: [...this.incompatible.values()],
+      incompatible: [...this.linking.incompatible.values()],
       pendingAcks: this.pendingAcks.size,
       // The mesh's own interests (tab homes, shares, units that were read)
       // are not listed.
@@ -833,137 +772,9 @@ export class Core {
           sources: i.handle.sources(),
         })),
       direct: Object.fromEntries(
-        [...this.directLinks].map(([p, peers]) => [p, [...peers]])
+        [...this.linking.directLinks].map(([p, peers]) => [p, [...peers]])
       ),
     };
-  }
-
-  // --- direct links: who may dial whom ----------------------------------------
-  //
-  // A participant links directly to the participants of servers its server
-  // shares with (principle 8). Servers know their own participants (their
-  // links); they tell each other, and their own participants, in RosterMsg.
-
-  /** Does a grant connect us with server `peer`, either way? */
-  sharesWith(peer: string): boolean {
-    if (this.grantStore.for(peer).length) return true;
-    return (this.received.get(peer) ?? []).some((g) => g.kind === 'yours');
-  }
-
-  /** The roster `peer` gets from us: our own participants if it is a server
-   *  we share with; everyone the servers we share with reported if it is one
-   *  of our participants; nothing otherwise. */
-  rosterFor(peer: string): RosterMsg {
-    if (peer === this.id || this.upstream) return { t: 'roster', peers: [] };
-    if (participantServer(peer) === this.id) {
-      const out = new Set<string>();
-      for (const [server, list] of this.rosters)
-        if (this.links.has(server) && this.sharesWith(server))
-          for (const p of list) if (participantServer(p) === server) out.add(p);
-      // Siblings, when the relay through us costs enough (siblings.ts),
-      // with what the relay leg to each costs: the tab weighs its direct
-      // link against it.
-      let cost: Record<string, number> | undefined;
-      if (this.pairs)
-        for (const q of this.pairs.wantedFor(peer, this.ownParticipants())) {
-          const c = this.pairs.legCost(q);
-          if (c === undefined) continue;
-          out.add(q);
-          (cost ??= {})[q] = c;
-        }
-      return { t: 'roster', peers: [...out].sort(), ...(cost && { cost }) };
-    }
-    if (participantServer(peer) !== peer || !this.sharesWith(peer))
-      return { t: 'roster', peers: [] };
-    return { t: 'roster', peers: this.ownParticipants().sort() };
-  }
-
-  /** Our connected participants. */
-  ownParticipants(): string[] {
-    return [...this.links.keys()].filter(
-      (p) => p !== this.id && participantServer(p) === this.id
-    );
-  }
-
-  sendRosters(): void {
-    for (const peer of this.links.keys()) {
-      const msg = this.rosterFor(peer);
-      const key = `${msg.peers.join('\n')}|${JSON.stringify(msg.cost ?? {})}`;
-      if (this.rosterSent.get(peer) === key) continue;
-      this.rosterSent.set(peer, key);
-      this.transmit(peer, msg);
-    }
-  }
-
-  handleRoster(senderId: string, msg: RosterMsg): void {
-    this.rosters.set(senderId, msg.peers);
-    if (senderId === this.upstream) {
-      this.routes.setCosts(msg.cost);
-      this.reevaluateRoutes();
-      this.notifyWanted();
-    } else this.sendRosters();
-  }
-
-  /** Re-weigh every sibling link against the relay (after an RTT sample or
-   *  a new roster); a flipped choice moves subscriptions and link state. */
-  reevaluateRoutes(only?: string): void {
-    const up = this.upstream;
-    if (!up) return;
-    let changed = false;
-    for (const peer of only ? [only] : [...this.links.keys()]) {
-      if (peer === up || !this.routes.isSibling(peer)) continue;
-      if (this.routes.evaluate(peer, this.timing.clockRtt(peer), this.timing.clockRtt(up)))
-        changed = true;
-    }
-    if (!changed) return;
-    this.reconcileInterests();
-    this.announceLinks();
-    this.notifyStatus();
-  }
-
-  /** Server: we passed messages or lossy values from `a` on to `b`; two of our own
-   *  participants streaming through us may be worth a direct link. */
-  noteRelay(a: string, b: string): void {
-    if (!this.pairs || a === b) return;
-    if (a === this.id || b === this.id) return;
-    if (participantServer(a) !== this.id || participantServer(b) !== this.id)
-      return;
-    if (this.pairs.noteRelay(a, b)) this.sendRosters();
-  }
-
-  /** Tab: we exchanged traffic with `peer` (any path), which keeps a
-   *  sibling link from going idle. */
-  noteSiblingTraffic(peer: string): void {
-    if (this.routes.isSibling(peer)) this.routes.noteTraffic(peer);
-  }
-
-  /** Who we may link to directly: what our server reported. */
-  wanted(): string[] {
-    const up = this.upstream;
-    return up ? (this.rosters.get(up) ?? []) : [];
-  }
-
-  notifyWanted(): void {
-    const peers = this.wanted();
-    for (const cb of [...this.wantedObservers]) cb(peers);
-  }
-
-  /** Pass link-setup data toward `msg.to`. Only the participant itself or its
-   *  own server vouches for `from`; our own server is trusted to have checked. */
-  routeSignal(msg: SignalMsg, senderId?: string): void {
-    if (senderId !== undefined) {
-      const vouched =
-        senderId === msg.from ||
-        senderId === participantServer(msg.from) ||
-        senderId === this.upstream;
-      if (!vouched) return;
-    }
-    if (msg.to === this.id) {
-      for (const cb of [...this.signalObservers]) cb(msg.from, msg.data);
-      return;
-    }
-    const hop = this.nextHop(msg.to, senderId);
-    if (hop) this.transmit(hop, msg);
   }
 
   // --- undo / redo ------------------------------------------------------------
@@ -1223,7 +1034,7 @@ export class Core {
       });
     } finally {
       for (const f of after) this.runAfter(f);
-      this.flushGrants();
+      this.granting.flushGrants();
       this.sharing.flushShares();
     }
   }
@@ -1381,7 +1192,7 @@ export class Core {
       }
     }
     if (col.cfg.mountOf) this.sharing.noteMount(col.rtype, id, doc);
-    if (col.rtype === GRANT_RTYPE) this.noteGrant(id);
+    if (col.rtype === GRANT_RTYPE) this.granting.noteGrant(id);
   }
 
   /** Where a removed `id` sits now (see TombPlace). */
@@ -1429,7 +1240,7 @@ export class Core {
       );
       // Signed as they go out: what is one message is one signature.
       for (const [peer, ops] of msgs)
-        this.signMine(ops, peer);
+        this.keyBook.signMine(ops, peer);
       for (const [peer, ops] of msgs)
         if (ops.length > 1) this.transmit(peer, { t: 'tx', ops });
         else for (const op of ops) this.transmit(peer, op);
@@ -1549,7 +1360,7 @@ export class Core {
     this.lazyState.close();
     this.units.close();
     clearInterval(this.siblingTimer);
-    clearInterval(this.keyTimer);
+    clearInterval(this.keyBook.keyTimer);
     clearInterval(this.beat);
     for (const t of this.transports) t.stop();
     for (const p of this.pendingAcks.values()) clearTimeout(p.timer);
@@ -2202,7 +2013,7 @@ export class Core {
       this.keepRemoved(key, { spot: had?.spot ?? { place: root.place }, docs });
       const { parent } = root.place;
       if (parent && parent.rtype !== HOME_RTYPE)
-        await this.lazyFind([parent.rtype], parent.id);
+        await this.loading.lazyFind([parent.rtype], parent.id);
     };
     return run();
   }
@@ -2478,10 +2289,10 @@ export class Core {
     }
     if (!this.hopToward(decider)) return reject('authority-offline');
     const server = participantServer(decider);
-    const grants = this.receivedGrants().filter(
+    const grants = this.access.receivedGrants().filter(
       (g) => g.issuer === decider || g.issuer === server
     );
-    if (!this.allows(grants, col.rtype, w.id, 'create')) return reject('denied');
+    if (!this.access.allows(grants, col.rtype, w.id, 'create')) return reject('denied');
     const v = this.clock.tick();
     const opId = uuid();
     const env = this.envelope(col, w, v, opId);
@@ -2547,7 +2358,7 @@ export class Core {
     }
     const hop = this.hopToward(decider);
     if (!hop) return reject('authority-offline');
-    if (!this.grantorOfWrite(decider, col.rtype, w.id)) return reject('denied');
+    if (!this.access.grantorOfWrite(decider, col.rtype, w.id)) return reject('denied');
     const opId = uuid();
     const env = this.envelope(col, w, v, opId);
     set.envs.add(env);
@@ -2767,7 +2578,7 @@ export class Core {
           subs.some(
             (s) =>
               this.selects(s.sub, col.rtype, id)
-          ) && this.readable(peer, col.rtype, id)
+          ) && this.access.readable(peer, col.rtype, id)
       );
       out.set(peer, new Set(mine.map((d) => d.id)));
     }
@@ -2835,7 +2646,7 @@ export class Core {
     if (!from || this.index.parentOf(id) === from.id) return;
     const covered = this.coveredNow();
     const pending = this.pendingKeys();
-    const roots = [...this.interests.values(), ...this.tabHomes.values()];
+    const roots = [...this.interests.values(), ...this.granting.tabHomes.values()];
     const out = this.refs(this.index.subtree(id)).filter(({ rtype, id: d }) => {
       const col = this.collections.get(rtype);
       if (!col || this.isKept(col, d, pending) || covered(rtype, d))
@@ -2958,49 +2769,6 @@ export class Core {
         });
       }
     });
-  }
-
-  /** Why this peer can't issue `g`, if it can't. `was`: the grant it changes,
-   *  which may name types the app has dropped since. */
-  grantRefusal(
-    g: Partial<Record<keyof Grant, unknown>>,
-    was?: GrantDoc
-  ) {
-    if (this.grantStore.isDerived(String(g.id))) return 'the id is the mesh\'s';
-    return grantProblem(
-      g,
-      (t) =>
-        this.collections.has(t) ||
-        t === was?.root.rtype ||
-        !!was?.types.includes(t)
-    );
-  }
-
-  /** PeerCore: grant document `id` was written, or went. The ones of this
-   *  peer's home are the grants it issued. */
-  noteGrant(id: string): void {
-    const d = this.collections.get(GRANT_RTYPE)!.replica.raw(id) as
-      | GrantDoc
-      | undefined;
-    this.grantStore.put(id, d?.issuer === this.id ? grantOf(d) : undefined);
-  }
-
-  /** May `who`, a participant of this peer, change a grant this peer issued
-   *  from `was` to `next` (undefined: none)? Who issues one grants only what
-   *  it holds, and takes back only that. Narrowing what another server
-   *  granted us decides for all of our participants: this peer's own. */
-  mayIssue(
-    who: string,
-    was: GrantDoc | undefined,
-    next: GrantDoc | undefined
-  ): boolean {
-    const held = this.grantsFor(who);
-    return [was, next].every(
-      (g) =>
-        !g ||
-        (g.narrows === undefined &&
-          grantWithin(g, held, (h) => this.descFor(h)))
-    );
   }
 
   noteRemoved(id: string, chain: string[]): void {
@@ -3176,7 +2944,7 @@ export class Core {
     const candidate = this.composeCandidate(col, op, id, path, data, cur);
     if (candidate === undefined) return undefined;
     if (col.rtype === GRANT_RTYPE && base.decides && !base.hydrate) {
-      const why = this.grantRefusal(
+      const why = this.granting.grantRefusal(
         candidate as Partial<GrantDoc>,
         cur as GrantDoc | undefined
       );
@@ -3216,254 +2984,6 @@ export class Core {
   get upstream(): string | undefined {
     const server = participantServer(this.id);
     return server === this.id ? undefined : server;
-  }
-
-  /** The 'yours' grants delivered to us: what others let us do. Delegated
-   *  and chain grants never count here. */
-  receivedGrants(): DeliveredGrant[] {
-    const out: DeliveredGrant[] = [];
-    for (const list of this.received.values())
-      for (const g of list) if (g.kind === 'yours') out.push(g);
-    return out;
-  }
-
-  /** The chain grants delivered to us, by the server that issued them or by
-   *  our own server, which forwards them: trust comes from the link. */
-  chainGrants(): Grant[] {
-    const out: Grant[] = [];
-    for (const [sender, list] of this.received)
-      for (const g of list)
-        if (
-          g.kind === 'chain' &&
-          (g.issuer === sender || sender === this.upstream)
-        )
-          out.push(g);
-    return out;
-  }
-
-  /** What `participant` may do here: the grants we issued that cover it,
-   *  plus on a tab those our server issued to others (delegated), with
-   *  delegation chains applied: a grant to another server counts for that
-   *  server's participants only through the chain grants that server issued
-   *  them under it. */
-  grantsFor(participant: string): Grant[] {
-    let base = this.grantStore.for(participant);
-    const up = this.upstream;
-    const delegated = up ? this.received.get(up) : undefined;
-    if (delegated?.length) {
-      const candidates = granteeCandidates(participant);
-      // A sibling is also covered by what was granted to all of our
-      // server's participants (grantee: the server or '*'), which reached
-      // us as our own grants rather than delegated ones.
-      const sibling = this.routes.isSibling(participant);
-      const extra = delegated.filter(
-        (g) =>
-          candidates.includes(g.grantee) &&
-          (g.kind === 'delegated' ||
-            (sibling && g.kind === 'yours' && g.grantee !== this.id))
-      );
-      if (extra.length) base = [...base, ...extra];
-    }
-    return applyChains(
-      base,
-      this.chainGrants(),
-      participant,
-      this.isDescendantOrWas
-    );
-  }
-
-  /** Does `g` cover document (rtype, id) for read or update (the root and
-   *  below, in its types)? */
-  covers(g: Grant, rtype: string, id: string): boolean {
-    return (
-      g.types.includes(rtype) &&
-      (id === g.root.id || this.descFor(g)(rtype, id, g.root.id))
-    );
-  }
-
-  /** Containment as grant `g` sees it: like isDescendantOrWas, except that
-   *  a walk through a share document (to the subtree another home shared
-   *  with this peer) counts only for a grant to the share's holder itself —
-   *  its own participants. What was shared with a server is not shared on
-   *  (Decided: no re-sharing). */
-  descFor(g: Grant): IsDescendant {
-    if (!this.sharing.shareRoots.size) return this.isDescendantOrWas;
-    return (rtype, childId, ancestorId) =>
-      this.isDescendantOrWas(rtype, childId, ancestorId) &&
-      this.sharesBetween(childId, ancestorId).every(
-        (holder) => holder === g.grantee
-      );
-  }
-
-  /** The holders of the share documents strictly between `childId` and its
-   *  ancestor `ancestorId`, walking the index (a removed id by its recorded
-   *  chain). */
-  sharesBetween(childId: string, ancestorId: string): string[] {
-    const out: string[] = [];
-    const seen = new Set<string>([childId]);
-    const visit = (a: string): boolean => {
-      if (a === ancestorId || seen.has(a)) return false;
-      seen.add(a);
-      if (this.index.rtypeOf(a) === SHARE_RTYPE) {
-        const share = this.sharing.shareDoc(a);
-        if (share) out.push(share.holder);
-      }
-      return true;
-    };
-    let cur = childId;
-    for (;;) {
-      const p = this.index.parentOf(cur) ?? this.aboveUnheld(cur)?.id;
-      if (p === undefined) {
-        for (const a of (this.tombChains.get(cur) ?? []).slice(1))
-          if (!visit(a)) break;
-        break;
-      }
-      if (p === null || !visit(p)) break;
-      cur = p;
-    }
-    return out;
-  }
-
-  /** Does some grant in `grants` allow `need` on (rtype, id)? */
-  allows(
-    grants: readonly Grant[],
-    rtype: string,
-    id: string,
-    need: Right,
-    channel?: string
-  ): boolean {
-    return grants.some((g) =>
-      grantAllows(g, { rtype, id }, need, this.descFor(g), channel)
-    );
-  }
-
-  /** May `peerId` read document (rtype, id) here, or its layer `layer`? Per
-   *  document: it gets the document whole, or nothing; of the layers, those
-   *  its grants name. */
-  readable(
-    peerId: string,
-    rtype: string,
-    id: string,
-    layer?: string
-  ): boolean {
-    return this.allows(this.grantsFor(peerId), rtype, id, 'read', layer);
-  }
-
-  /** Is `ref` in this peer's own tree, so that only our server may say
-   *  anything about it beyond what our grants allow? */
-  ownsAgainst(sender: string, ref?: NodeRef | null): boolean {
-    if (!ref || sender === this.upstream) return false;
-    return ref.rtype === HOME_RTYPE
-      ? ref.id === this.id
-      : this.homeKey(ref.rtype, ref.id) === this.id;
-  }
-
-  /** Does `sender` speak for `home`: what it says of the documents there counts
-   *  as said by it? The home itself does, the server of a tab's home, and our
-   *  own server. Nobody else: to take a home's documents from a peer that only
-   *  passes them on, each would have to be signed by the home. */
-  speaksFor(sender: string, home: string): boolean {
-    return (
-      sender === home ||
-      sender === participantServer(home) ||
-      sender === this.upstream
-    );
-  }
-
-  /** May `sender` send us `env`, by whose documents it is about: the ones of a
-   *  home it speaks for, its own writes if it is a participant of ours (we
-   *  pass them on), and its own values that nobody saves (over a direct link). (Those to our own home are to be proven anyway.) */
-  maySay(
-    sender: string,
-    {
-      rtype,
-      id,
-      origin,
-      state,
-      ch,
-    }: Pick<OpEnvelope, 'rtype' | 'id' | 'origin' | 'state'> & { ch?: string },
-    parent?: NodeRef | null
-  ): boolean {
-    if (
-      origin === sender &&
-      !state &&
-      (this.isOwnParticipant(sender) || !this.channels.get(ch!)?.persisted)
-    )
-      return true;
-    const home =
-      rtype === HOME_RTYPE
-        ? id
-        : (this.homeKey(rtype, id) ??
-          (parent?.rtype === HOME_RTYPE
-            ? parent.id
-            : parent
-              ? this.homeKey(parent.rtype, parent.id)
-              : undefined) ??
-          this.lastHome(id) ??
-          (parent ? this.lastHome(parent.id) : undefined));
-    // Nobody knows: a tab believes its own server, others nobody.
-    if (home === undefined) return sender === this.upstream;
-    return home === this.id || this.speaksFor(sender, home);
-  }
-
-  /** Does its writer sign `env`? All but the values of a channel that says
-   *  otherwise: what moves or goes may have been saved since, whatever
-   *  channel its writer had it on. */
-  isSigned(env: OpEnvelope): boolean {
-    return (
-      env.ack !== undefined ||
-      !(this.isValue(env) || env.op === 'layer') ||
-      !!this.channels.get(env.ch)?.signed
-    );
-  }
-
-  /** Does `env`, a write that nobody answers, count from `sender`: is it shown
-   *  who wrote it, if it is to our home, or may `sender` say it? */
-  isProven(sender: string, env: OpEnvelope): boolean {
-    if (this.routes.isSibling(sender)) return true;
-    const mine = this.homeKey(env.rtype, env.id) === this.id;
-    if (!mine) return this.maySay(sender, env);
-    return !this.isSigned(env) || this.unproven([env]) === undefined;
-  }
-
-  /** Is `sender` a source for document (rtype, id): the issuer of a read
-   *  grant we hold on it, or one of that issuer's own participants? A source
-   *  sends only documents we may read; for our own nobody is one. */
-  isSourceFor(
-    sender: string,
-    rtype: string,
-    id: string,
-    /** Asked for a document below this one, not where it is held. */
-    parent?: NodeRef
-  ): boolean {
-    if (this.ownsAgainst(sender, { rtype, id })) return false;
-    const server = participantServer(sender);
-    return this.receivedGrants().some(
-      (g) =>
-        !!g.rights.read &&
-        (g.issuer === sender || g.issuer === server) &&
-        (parent
-          ? g.types.includes(rtype) &&
-            (parent.id === g.root.id ||
-              this.descFor(g)(parent.rtype, parent.id, g.root.id))
-          : this.covers(g, rtype, id))
-    );
-  }
-
-  /** Did `peer` (or the server it belongs to) grant us a write on (rtype,
-   *  id)? A write may always travel to whoever lets us make it. */
-  grantorOfWrite(
-    peer: string,
-    rtype: string,
-    id: string,
-    layer?: string
-  ): boolean {
-    const server = participantServer(peer);
-    return this.receivedGrants().some(
-      (g) =>
-        (g.issuer === peer || g.issuer === server) &&
-        writesEntity(g, rtype, id, this.descFor(g), layer)
-    );
   }
 
   /** The home of the tree document (rtype, id) sits in: the id of the
@@ -3586,228 +3106,8 @@ export class Core {
     return decider === 'self' || this.hopToward(decider) !== undefined;
   }
 
-  // --- lazy loading (lazy.ts) ------------------------------------------------
-
-  /** Loading on demand: ensure, retain, unload, completeness. */
-  get lazy(): LazyApi {
-    return this.lazyState;
-  }
-
-  /** Does this peer decide (ref.rtype, ref.id): is it in our tree? A
-   *  document not in memory may be: storage answers (a load that finds
-   *  nothing records it absent, and the write is decided as before). */
-  lazyDecides(ref: { rtype: string; id: string }): boolean {
-    const col = this.collections.get(ref.rtype);
-    if (!col) return false;
-    if (!this.index.has(ref.id) && !this.upstream) return true;
-    return this.deciderFor(col, ref.id) === 'self';
-  }
-
-  /** What a write we decide waits for before it is decided, or undefined
-   *  when nothing: its document, the parent it names, and the reads its
-   *  type's check declares (see Lazy.prepare). */
-  lazyWait(
-    col: AnyCollection,
-    w: Pick<LocalWrite, 'id' | 'path' | 'data'> & { op: LocalWrite['op'] },
-    /** The parent the write names, if it names one. */
-    named: NodeRef | null | undefined,
-    /** Where below it, if it says. */
-    where: Position | undefined
-  ): Promise<() => void> | undefined {
-    const { id, path, data } = w;
-    if (!this.lazyDecides({ rtype: col.rtype, id })) return undefined;
-    const waits: (Promise<(() => void) | void> | undefined)[] = [
-      w.op === 'restore'
-        ? this.recall({ rtype: col.rtype, id }, data)
-        : undefined,
-      this.lazyLoads(
-        col,
-        w.op === 'unsave' || w.op === 'restore' ? 'remove' : w.op,
-        id,
-        path,
-        data,
-        named
-      ),
-    ];
-    const parent = named ?? this.index.parentRefOf(id);
-    const places = w.op === 'move' || (w.op === 'upsert' && !path);
-    if (places && where !== undefined && parent && this.isOrdered(col)) {
-      // (The parent may have to be loaded first to know whether it is ours.)
-      const before = waits[1];
-      const find = () => this.findBeside(parent.id, id, where);
-      waits.push(before ? before.then(find) : find());
-    }
-    const due = waits.filter((p) => p !== undefined);
-    if (!due.length) return undefined;
-    const all = Promise.all(due).then((done) => () => {
-      for (const f of done) f?.();
-    });
-    // Callers may attach their handler a tick later (behind a sender's queue);
-    // the refusal itself is decided by checkWrite.
-    all.catch(() => {});
-    return all;
-  }
-
-  /** The part of `lazyWait` that is about documents. */
-  lazyLoads(
-    col: AnyCollection,
-    op: DocOp,
-    id: string,
-    path: string | undefined,
-    data: unknown,
-    named: NodeRef | null | undefined
-  ): Promise<void> | undefined {
-    const lazy = this.lazyState;
-    if (!lazy.active) return undefined;
-    const after = (): unknown =>
-      op === 'remove'
-        ? undefined
-        : this.composeCandidate(col, op, id, path, data, col.replica.raw(id));
-    const parent = () =>
-      op === 'remove' ? undefined : (named ?? col.replica.placeOf(id)?.parent);
-    const parentOf = () => {
-      const p = parent();
-      return p && p.rtype !== HOME_RTYPE ? p : undefined;
-    };
-    const reads = () => {
-      const doc = after();
-      if (doc === undefined || !col.cfg.reads) return [];
-      try {
-        return col.cfg.reads(doc as never, {
-          prev: col.replica.raw(id) as never,
-          op,
-          parent: parent(),
-        });
-      } catch {
-        return [];
-      }
-    };
-    const p = parentOf();
-    const needed =
-      lazy.needsLoad(col.rtype, id) ||
-      (p !== undefined && lazy.needsLoad(p.rtype, p.id)) ||
-      reads().some((r) =>
-        (r.scope ?? 'node') === 'subtree'
-          ? !lazy.isComplete(r.id)
-          : !lazy.known(r.rtype, r.id)
-      );
-    if (!needed) return undefined;
-    return lazy.prepare({ rtype: col.rtype, id }, parentOf, reads);
-  }
-
-  /** Does anything hold `ids` (the unit under `root`) in memory: a
-   *  subscription covering it, a write awaiting its ack, a local observer? */
-  lazyHeld(root: string, ids: ReadonlySet<string>): boolean {
-    // A set that is refused puts back what it changed: beside the rest.
-    if (this.currentSet) return true;
-    // Another home's: this peer's storage isn't asked for those, and what
-    // brought them doesn't bring them twice.
-    const rtype = this.index.rtypeOf(root);
-    if (!rtype || this.homeKey(rtype, root) !== this.id) return true;
-    for (const list of this.inSubs.values())
-      for (const { sub } of list) {
-        if (sub.bounded) {
-          if (ids.has(sub.root!.id)) return true;
-        } else if (sub.root) {
-          if (ids.has(sub.root.id) || this.tree.isDescendant(root, sub.root.id))
-            return true;
-        } else
-          for (const id of ids) {
-            const t = this.index.rtypeOf(id);
-            if (t && sub.types.includes(t)) return true;
-          }
-      }
-    if (this.waiting().some((w) => ids.has(w.id))) return true;
-    for (const id of ids) if (this.mail.busy(id)) return true;
-    // What isn't saved can't be loaded again.
-    for (const id of ids) {
-      const col = this.collections.get(this.index.rtypeOf(id) ?? '');
-      if (!col?.replica.has(id)) continue;
-      if (!col.isSaved(id) || col.replica.layersOf(id).size) return true;
-    }
-    const above = new Set<string>();
-    for (let cur = this.index.parentOf(root); cur; cur = this.index.parentOf(cur))
-      above.add(cur);
-    for (const col of this.collections.values())
-      if (col.observesAny(ids, above)) return true;
-    return false;
-  }
-
-  /** Drop a document from memory as unloading does: no taps (storage keeps
-   *  it), no observers, no peers (nothing holds it). */
-  lazyUnloadLocal(rtype: string, id: string): void {
-    const col = this.collections.get(rtype);
-    col?.replica.forget(id, { origin: this.id, channel: col.baseOf(id) });
-    this.indexRemove(id, rtype);
-    this.blobService.noteUnloaded(id);
-    if (rtype === MAILBOX_RTYPE) this.mail.unloaded(id);
-  }
-
-  lazyRead(id: string): void {
-    if (this.lazyState.active) this.lazyState.touch(id);
-    this.units.read(id);
-  }
-
-  /** PeerCore: a read of `id` missed. One we decide starts loading, one of a
-   *  type we don't load has its unit subscribed; observers hear when it
-   *  arrives. */
-  lazyMiss(rtypes: string[], id: string): void {
-    if (rtypes.some((t) => this.lazyUnknown(t, id)))
-      this.lazyFind(rtypes, id).catch(() => {});
-    this.wantUnit(rtypes, id, false);
-  }
-
-  /** PeerCore: something listed below `id`; an incomplete node we decide
-   *  starts loading its subtree, else its unit is subscribed. */
-  lazyList(rtypes: string[], id: string): void {
-    this.wantUnit(rtypes, id, true);
-    this.units.read(id);
-    const lazy = this.lazyState;
-    if (!lazy.active || lazy.isComplete(id)) return;
-    const rtype = this.index.rtypeOf(id);
-    if (!rtype || !this.lazyDecides({ rtype, id })) return;
-    lazy.ensure({ rtype, id }, 'subtree').catch(() => {});
-  }
-
-  /** PeerCore: an observer watches `id`, or what is below it. */
-  lazyWatch(rtypes: string[], id: string, below: boolean): void {
-    if (below || !this.index.has(id)) this.wantUnit(rtypes, id, below);
-  }
-
-  /** PeerCore: load document `id`, of one of `rtypes`, now (see
-   *  Collection.load). */
-  async lazyFind(rtypes: string[], id: string): Promise<void> {
-    const unit = this.wantUnit(rtypes, id, false);
-    if (unit) return this.units.settled(unit);
-    if (!this.lazyState.active) return;
-    // Asked for as each type in turn: a loader answers for the type it is
-    // asked for, but may bring the document in as another.
-    for (const rtype of rtypes) {
-      if (!this.lazyDecides({ rtype, id })) continue;
-      await this.lazyState.ensure({ rtype, id }, 'node');
-      if (this.index.has(id)) return;
-    }
-  }
-
-  lazyUnknown(rtype: string, id: string): boolean {
-    return (
-      this.lazyState.needsLoad(rtype, id) && this.lazyDecides({ rtype, id })
-    );
-  }
-
   get inSet(): boolean {
     return this.currentSet !== null;
-  }
-
-  lazyIsLoading(id: string): boolean {
-    if (this.lazyState.isLoading(id)) return true;
-    return !this.index.has(id) && this.units.find(id)?.answered() === false;
-  }
-
-  lazyIsComplete(rtypes: string[], id: string): boolean {
-    if (this.toSubscribe(rtypes, id, true).length)
-      return this.units.find(id)?.answered() ?? false;
-    return !this.lazyState.active || this.lazyState.isComplete(id);
   }
 
   // --- units (units.ts) --------------------------------------------------------------
@@ -3939,7 +3239,7 @@ export class Core {
 
   /** `SubOkMsg.above` for the unit under `root`. */
   aboveUnit(peer: string, root: NodeRef): NodeRef[] {
-    const grants = this.grantsFor(peer);
+    const grants = this.access.grantsFor(peer);
     const out: NodeRef[] = [];
     let cur = root;
     const seen = new Set<string>();
@@ -3952,7 +3252,7 @@ export class Core {
       if (
         rtype !== HOME_RTYPE &&
         !grants.some(
-          (g) => id === g.root.id || this.descFor(g)(rtype, id, g.root.id)
+          (g) => id === g.root.id || this.access.descFor(g)(rtype, id, g.root.id)
         )
       )
         break;
@@ -4002,7 +3302,7 @@ export class Core {
       !!col?.replica.has(id) &&
       !this.isLocal(col, id) &&
       !!this.inSubs.get(peer)?.some((s) => this.selects(s.sub, rtype, id)) &&
-      this.readable(peer, rtype, id)
+      this.access.readable(peer, rtype, id)
     );
   }
 
@@ -4059,13 +3359,13 @@ export class Core {
       if (!isRef(of) || !Array.isArray(up) || !up.every(isRef)) continue;
       const home = up.at(-1);
       if (home?.rtype !== HOME_RTYPE || home.id === this.id) continue;
-      if (!this.speaksFor(from, home.id)) continue;
+      if (!this.access.speaksFor(from, home.id)) continue;
       const chain = [of, ...up];
       // Another home's stay as that says.
       if (
         chain.some(({ rtype, id }) => {
           const is = this.homeKey(rtype, id);
-          return is !== undefined && is !== home.id && !this.speaksFor(from, is);
+          return is !== undefined && is !== home.id && !this.access.speaksFor(from, is);
         })
       )
         continue;
@@ -4101,8 +3401,8 @@ export class Core {
     const { id } = sub.unit;
     const root = this.unitOf(id);
     return root
-      ? !this.lazyState.isWhole(root.id) && this.lazyDecides(root)
-      : this.typesNamed(sub).some((t) => this.lazyUnknown(t, id));
+      ? !this.lazyState.isWhole(root.id) && this.loading.lazyDecides(root)
+      : this.typesNamed(sub).some((t) => this.loading.lazyUnknown(t, id));
   }
 
   /** Those of `rtypes` whose document `id`, or what of them is `below` it, is
@@ -4382,405 +3682,6 @@ export class Core {
       this.collections.get(rtype)?.replica.placeOf(id)?.parent,
   };
 
-  /** What we deliver to `peer`: the grants we issued that cover it ('yours');
-   *  to a server, the grants we issued that narrow one it issued us
-   *  ('chain', for it to check); to our own participants also the grants we
-   *  issued to others ('delegated'), the grants we received that cover them
-   *  ('yours') and the chain grants we received ('chain'), so a tab can
-   *  check the peers that write to it directly. */
-  grantsDeliveredTo(peer: string): DeliveredGrant[] {
-    const own = participantServer(peer) === this.id && peer !== this.id;
-    const candidates = granteeCandidates(peer);
-    const fromPeer = new Set(
-      (this.received.get(peer) ?? [])
-        .filter((g) => g.kind === 'yours' && g.issuer === peer)
-        .map((g) => g.id)
-    );
-    const out: DeliveredGrant[] = [];
-    for (const g of this.grantStore.list()) {
-      if (candidates.includes(g.grantee)) out.push({ ...g, kind: 'yours' });
-      else if (g.narrows !== undefined && fromPeer.has(g.narrows))
-        out.push({ ...g, kind: 'chain' });
-      else if (own && this.cfg.delegateGrants !== false)
-        out.push({ ...g, kind: 'delegated' });
-    }
-    if (own) {
-      // Not a participant's grant on its home: it lets us (its server) cache
-      // that home, which concerns none of our other participants.
-      for (const g of this.receivedGrants())
-        if (candidates.includes(g.grantee) && !this.isOwnParticipant(g.issuer))
-          out.push(g);
-      for (const g of this.chainGrants()) out.push({ ...g, kind: 'chain' });
-    }
-    return out;
-  }
-
-  deliverGrants(peer: string): void {
-    this.transmit(peer, { t: 'grants', grants: this.grantsDeliveredTo(peer) });
-  }
-
-  // --- keys -------------------------------------------------------------------------
-  //
-  // What proves who wrote something (signing.ts). A server states which keys
-  // its tabs have; statements go ahead of what the tabs write, over the same
-  // links.
-
-  /** The keys the grants for `peer` name: those issued here, and on a tab its
-   *  server's. */
-  namedKeys(peer: string): string[] {
-    const delegated = this.upstream
-      ? (this.received.get(this.upstream) ?? []).filter(
-          (g) => g.kind === 'delegated'
-        )
-      : [];
-    return [
-      ...new Set(
-        [...this.grantStore.list(), ...delegated].flatMap((g) =>
-          g.grantee === peer && g.key !== undefined ? [g.key] : []
-        )
-      ),
-    ];
-  }
-
-  /** Write the key a server shows on its link into the grants for it that name
-   *  none: from its first direct link on, it is known by that key. One that
-   *  another grant for it contradicts isn't taken. */
-  pinKeys(): void {
-    for (const g of this.grantStore.list()) {
-      const { grantee } = g;
-      if (
-        g.key !== undefined ||
-        this.grantStore.isDerived(g.id) ||
-        grantee === this.upstream ||
-        isClientParticipant(grantee) ||
-        !this.links.has(grantee)
-      )
-        continue;
-      const key = this.keyRing.shownBy(grantee);
-      const named = this.namedKeys(grantee);
-      if (key === undefined || (named.length && !named.includes(key))) continue;
-      this.collection(GRANT_RTYPE).set(g.id, 'key', key, { undo: false });
-    }
-  }
-
-  /** State which key our tab `tab` has, if that is due: it is new, or the last
-   *  statement is half over. Returns whether it did. */
-  stateKey(tab: string): boolean {
-    const key = this.keyRing.shownBy(tab);
-    if (key === undefined) return false;
-    const from = this.now();
-    const had = this.keyStated.get(tab);
-    if (had?.key === key && had.until - from > STATEMENT_MS / 2)
-      return false;
-    this.keyStated.set(
-      tab,
-      this.signer.state({ who: tab, key, from, until: from + STATEMENT_MS })
-    );
-    if (this.keyTimer === undefined) {
-      this.keyTimer = setInterval(
-        () => this.renewKeys(),
-        STATEMENT_MS / 4
-      );
-      (this.keyTimer as { unref?: () => void }).unref?.();
-    }
-    return true;
-  }
-
-  renewKeys(): void {
-    for (const tab of this.ownParticipants()) this.stateKey(tab);
-    this.sendKeys();
-  }
-
-  /** Tell each linked peer the statements it needs and hasn't had. */
-  sendKeys(): void {
-    const now = this.now();
-    for (const [tab, s] of this.keyStated)
-      if (s.until < now) this.keyStated.delete(tab);
-    const mine = [...this.keyStated.values()];
-    let all: KeyStatement[] | undefined;
-    for (const peer of this.links.keys()) {
-      if (peer === this.upstream) continue;
-      let due: KeyStatement[];
-      if (this.upstream)
-        due = (all ??= this.keyRing.statements()).filter(
-          (s) => s.who === this.id
-        );
-      else if (this.isOwnParticipant(peer))
-        due = [...mine, ...(all ??= this.keyRing.statements())];
-      else due = this.sharesWith(peer) ? mine : [];
-      let sent = this.keysSent.get(peer);
-      if (!sent) this.keysSent.set(peer, (sent = new Set()));
-      const keys = due.filter((s) => !sent.has(s.sig));
-      if (!keys.length) continue;
-      for (const s of keys) sent.add(s.sig);
-      this.transmit(peer, { t: 'keys', keys });
-    }
-  }
-
-  handleKeys(keys: KeyStatement[]): void {
-    if (!Array.isArray(keys)) return;
-    let news = false;
-    for (const s of keys) if (this.keyRing.take(s)) news = true;
-    if (news) this.sendKeys();
-  }
-
-  /** Why the writes `ops` of an incoming set can't be from whom they say, if
-   *  so: this peer, their home, checks each one's signature with a key it
-   *  knows of its writer. */
-  unproven(ops: readonly OpEnvelope[]): string | undefined {
-    const sets = new Map<string, OpEnvelope[]>();
-    for (const op of ops) {
-      if (typeof op.sig !== 'string') return 'unsigned';
-      const set = sets.get(op.sig);
-      if (set) set.push(op);
-      else sets.set(op.sig, [op]);
-    }
-    for (const set of sets.values()) {
-      const { origin } = set[0];
-      if (set.some((op) => op.origin !== origin)) return 'bad-signature';
-      const last = Math.max(...set.map((op) => op.v!.t));
-      const keys = this.keyRing.of(origin, last);
-      // For values that aren't saved, a server may sign for its tabs
-      // (sendAgain): it is who says which keys they have.
-      if (
-        set.every(
-          (op) =>
-            (this.isValue(op) || op.op === 'layer') &&
-            !this.channels.get(op.ch)?.persisted
-        )
-      )
-        keys.push(...this.keyRing.of(participantServer(origin), last));
-      if (!keys.length) return `unknown-key: '${origin}'`;
-      if (!this.signer.verifyWrites(set, keys)) return 'bad-signature';
-    }
-    return undefined;
-  }
-
-  /** How many `batchGrants` are open: a change to our grants waits. */
-  grantBatches = 0;
-  /** Our grants changed and nobody has been told. */
-  grantsDue = false;
-  flushingGrants = false;
-
-  /** Our grants changed: tell everyone it concerns, admit what is now covered,
-   *  drop what no longer is — now, or once the set or batch that changes them
-   *  is in. */
-  flushGrants(): void {
-    if (this.flushingGrants || this.grantBatches) return;
-    if (this.currentSet || this.heldNotes) return;
-    this.flushingGrants = true;
-    try {
-      while (this.grantsDue) {
-        // Which `via:` grants there are depends on the others.
-        this.renarrowForTabs();
-        this.pinKeys();
-        this.grantsDue = false;
-        for (const peer of this.links.keys()) this.deliverGrants(peer);
-        this.sendKeys();
-        this.sendRosters();
-        this.admitPending();
-        this.revalidateInSubs();
-      }
-    } finally {
-      this.flushingGrants = false;
-    }
-  }
-
-  /** Run `fn`, handling the grant changes it makes once at the end. Returns
-   *  whether there were any. */
-  batchGrants(fn: () => void): boolean {
-    this.grantBatches++;
-    try {
-      fn();
-    } finally {
-      this.grantBatches--;
-    }
-    const due = this.grantsDue;
-    this.flushGrants();
-    return due;
-  }
-
-  /** A server keeps, for each grant another server `sender` issued it, a
-   *  grant of the same scope to its own tabs that narrows it. That keeps "a
-   *  grant to a server covers its participants" true under chain checking:
-   *  the issuer applies a grant to us for our tabs only through these, so a
-   *  tab's write into a shared subtree is checked by its author through
-   *  this chain. (What our tabs may read of the cache here, they reach under
-   *  their ordinary grant on our home, through the share document; see
-   *  descFor.) The mesh issues and revokes them. App code that issues its
-   *  own grant narrowing `g` (naming it in `narrows`) decides for its tabs
-   *  itself: no `via:` grant is kept for `g` then. */
-  narrowForTabs(sender: string, grants: DeliveredGrant[]): void {
-    if (this.upstream || sender === this.id || isClientParticipant(sender))
-      return;
-    const prefix = 'via:' + sender + ':';
-    const narrowedByApp = new Set(
-      this.grantStore
-        .list()
-        .filter((g) => g.narrows !== undefined && !g.id.startsWith('via:'))
-        .map((g) => g.narrows)
-    );
-    const want = new Map<string, GrantInput>();
-    for (const g of grants) {
-      if (g.kind !== 'yours' || g.issuer !== sender || g.grantee !== this.id)
-        continue;
-      if (narrowedByApp.has(g.id)) continue;
-      want.set(viaId(g), {
-        id: viaId(g),
-        grantee: this.id,
-        root: g.root,
-        types: g.types,
-        rights: g.rights,
-        narrows: g.id,
-      });
-    }
-    for (const g of this.grantStore.list()) {
-      if (!g.id.startsWith(prefix)) continue;
-      const next = want.get(g.id);
-      if (!next) this.grantStore.remove(g.id);
-      else if (sameGrant(g, next)) want.delete(g.id);
-    }
-    for (const g of want.values()) this.grantStore.add(g);
-  }
-
-  /** Our own grants changed: whether a `via:` grant is kept depends on them
-   *  (see `narrowForTabs`). */
-  renarrowForTabs(): void {
-    for (const [sender, list] of this.received)
-      this.narrowForTabs(sender, list);
-  }
-
-  handleGrants(senderId: string, grants: DeliveredGrant[]): void {
-    // What `senderId`'s grants let us read that its new delivery may not:
-    // decided after the delivery is in (see forgetUnreadable).
-    const lost = this.lostReads(this.received.get(senderId) ?? [], grants);
-    const before = lost.length ? this.heldReadableBy(lost) : [];
-    this.received.set(senderId, grants);
-    // It may have learned our key only now (`Grant.key`).
-    this.keysSent.delete(senderId);
-    this.sendKeys();
-    // A change of our own grants (the narrowing ones) is told to everyone,
-    // `senderId` and our own participants included.
-    const changed = this.batchGrants(() =>
-      this.narrowForTabs(senderId, grants)
-    );
-    // Our own participants hear about what we were granted.
-    if (!changed)
-      for (const peer of this.links.keys())
-        if (participantServer(peer) === this.id && peer !== this.id)
-          this.deliverGrants(peer);
-    this.sendRosters();
-    // Chain grants from `senderId` change what its participants may do here;
-    // our server's delivery changes what anyone may do here (delegated).
-    if (senderId === this.upstream || !this.upstream) {
-      this.admitPending();
-      this.revalidateInSubs();
-      this.mail.recheck();
-    }
-    if (this.isOwnParticipant(senderId)) this.syncTabHome(senderId);
-    this.reconcileInterests();
-    // Who gets a snapshot from it first compares with that (handleSubOk).
-    if (![...this.outSubs.values()].some((l) => l.peer === senderId))
-      this.sendAgain(senderId);
-    // Forgotten while the share documents still place what is forgotten,
-    // so our tabs are told (DropMsg) before a withdrawn share goes.
-    if (before.length) this.forgetUnreadable(before);
-    this.sharing.syncShares(senderId, grants);
-  }
-
-  /** The read grants in `old` that `next` no longer gives in full: gone, or
-   *  narrowed (another root, fewer types, no read). Empty when nothing was
-   *  lost — a delivery that only adds is the common case. */
-  lostReads(
-    old: readonly DeliveredGrant[],
-    next: readonly DeliveredGrant[]
-  ): DeliveredGrant[] {
-    return old.filter((g) => {
-      if (g.kind !== 'yours' || !g.rights.read) return false;
-      const now = next.find((n) => n.id === g.id && n.issuer === g.issuer);
-      return (
-        !now ||
-        now.kind !== 'yours' ||
-        !now.rights.read ||
-        now.root.id !== g.root.id ||
-        !g.types.every((t) => now.types.includes(t))
-      );
-    });
-  }
-
-  /** The documents (and tombstones) this peer holds that one of `grants`
-   *  lets it read. */
-  heldReadableBy(
-    grants: readonly Grant[]
-  ): { rtype: string; id: string }[] {
-    const out: { rtype: string; id: string }[] = [];
-    for (const [rtype, col] of this.collections) {
-      if (!grants.some((g) => g.types.includes(rtype))) continue;
-      const ids = [
-        ...col.replica.ids(),
-        ...col.replica.tombstones().map((t) => t.id),
-      ];
-      for (const id of ids)
-        if (grants.some((g) => this.covers(g, rtype, id)))
-          out.push({ rtype, id });
-    }
-    return out;
-  }
-
-  /** A grant was withdrawn or narrowed: forget the documents in `held` that
-   *  no received read grant covers any more, unless this peer keeps them
-   *  for itself (its home, its pending writes). Only on a live link: a link
-   *  that drops leaves the grants it delivered (and the caches they cover)
-   *  in place until its next delivery or snapshot. */
-  forgetUnreadable(held: { rtype: string; id: string }[]): void {
-    const grants = this.receivedGrants().filter((g) => g.rights.read);
-    const out = held.filter(({ rtype, id }) => {
-      const col = this.collections.get(rtype);
-      if (!col || this.isKept(col, id)) return false;
-      return !grants.some((g) => this.covers(g, rtype, id));
-    });
-    if (out.length) this.forgetDocs(out);
-  }
-
-  /** A server caches the home tree of each linked participant that lets it
-   *  read it (the participant's home grant, see issueHomeGrant): one
-   *  interest per participant, in the types the grant names that this
-   *  server has open. Kept in line with that grant; ended when the grant
-   *  goes or the link drops (onPeerDisconnected). */
-  syncTabHome(tab: string): void {
-    if (this.upstream) return;
-    const g = (this.received.get(tab) ?? []).find(
-      (x) =>
-        x.kind === 'yours' &&
-        x.issuer === tab &&
-        !!x.rights.read &&
-        x.root.rtype === HOME_RTYPE &&
-        x.root.id === tab
-    );
-    const types = g
-      ? g.types.filter((t) => this.collections.get(t)?.stores)
-      : [];
-    const had = this.tabHomes.get(tab);
-    if (
-      had &&
-      types.length === had.sub.types.length &&
-      types.every((t) => had.sub.types.includes(t))
-    )
-      return;
-    if (had) {
-      this.tabHomes.delete(tab);
-      for (const leg of [...had.legs.values()]) this.dropLeg(leg, true);
-    }
-    if (!types.length || !this.links.has(tab)) return;
-    const interest = this.newInterest(
-      { types, root: { rtype: HOME_RTYPE, id: tab } },
-      undefined,
-      tab
-    );
-    this.tabHomes.set(tab, interest);
-    this.reconcileInterest(interest);
-  }
-
   localWrite<T extends object>(c: Collection<T>, w: LocalWrite): WriteHandle {
     const col = c as unknown as AnyCollection;
     // A commit clears the previews it lands on, here at once. If it is
@@ -4850,7 +3751,7 @@ export class Core {
       // Behind one that waits and is about the same documents.
       const { parent } = w.at ?? w.place ?? {};
       const first = [w.id, parent?.id, before, after].flatMap(
-        (id) => (id !== undefined && this.writesWaiting.get(id)) || []
+        (id) => (id !== undefined && this.loading.writesWaiting.get(id)) || []
       );
       if (first.length && !w.queued)
         return this.waits(
@@ -4861,7 +3762,7 @@ export class Core {
         );
       const wait = w.loaded
         ? undefined
-        : this.lazyWait(
+        : this.loading.lazyWait(
             col,
             w,
             (w.at ?? w.place)?.parent ??
@@ -4904,9 +3805,9 @@ export class Core {
       () => {},
       () => {}
     );
-    this.writesWaiting.set(id, over);
+    this.loading.writesWaiting.set(id, over);
     void over.then(() => {
-      if (this.writesWaiting.get(id) === over) this.writesWaiting.delete(id);
+      if (this.loading.writesWaiting.get(id) === over) this.loading.writesWaiting.delete(id);
     });
     return { ack };
   }
@@ -5076,7 +3977,7 @@ export class Core {
       // Nobody let us make this write: it would never leave this peer.
       // (Who issues a grant of our server, it decides by what we hold.)
       if (
-        !this.grantorOfWrite(decider, col.rtype, w.id) &&
+        !this.access.grantorOfWrite(decider, col.rtype, w.id) &&
         !(col.rtype === GRANT_RTYPE && !had && decider === this.upstream)
       )
         return reject('denied', col.get(w.id));
@@ -5256,312 +4157,13 @@ export class Core {
     };
   }
 
-  // --- transport events ---------------------------------------------------------------
-
-  /** A link came up: tell the peer what it may do here. Our subscriptions
-   *  reach it once it has told us the same (handleGrants); the snapshot that
-   *  answers each reconciles whatever changed while the link was down, so
-   *  callers subscribe once and keep their handle. */
-  onPeerConnected(peerId: string, link: PeerLink): void {
-    // First on the link, before anything else: which protocol and models we
-    // speak. The link is used once the other side's version message matches.
-    this.incompatible.delete(peerId);
-    this.opening.set(peerId, link);
-    const mine: VersionMsg = {
-      t: 'version',
-      protocol: MESH_PROTOCOL,
-      models: this.modelsHash,
-      key: this.signer.keys.public,
-    };
-    link.send(mine);
-    const early = this.earlyVersion.get(peerId);
-    if (early) {
-      this.earlyVersion.delete(peerId);
-      this.handleVersion(peerId, early);
-    }
-  }
-
-  /** The other side's version message: open the link if it speaks our versions, else
-   *  keep it unused and report it. */
-  handleVersion(peerId: string, msg: VersionMsg): void {
-    const link = this.opening.get(peerId);
-    if (!link) {
-      // Before the transport told us about the link (or on one already
-      // open, which a well-behaved peer never does): keep it for then.
-      if (!this.links.has(peerId)) this.earlyVersion.set(peerId, msg);
-      return;
-    }
-    this.opening.delete(peerId);
-    const theirs = { protocol: msg.protocol, models: String(msg.models) };
-    if (
-      theirs.protocol !== MESH_PROTOCOL ||
-      theirs.models !== this.modelsHash
-    ) {
-      this.refuseLink(peerId, {
-        id: peerId,
-        reason: theirs.protocol !== MESH_PROTOCOL ? 'protocol' : 'models',
-        theirs,
-      });
-      return;
-    }
-    this.keyRing.show(peerId, msg.key);
-    this.openLink(peerId, link);
-  }
-
-  refuseLink(peerId: string, why: MeshIncompatible): void {
-    this.opening.delete(peerId);
-    this.incompatible.set(peerId, why);
-    console.warn(
-      `[mesh] not talking to ${peerId}: ${why.reason} version differs` +
-        (why.theirs
-          ? ` (theirs ${why.theirs.protocol}/${why.theirs.models}, ours ${MESH_PROTOCOL}/${this.modelsHash})`
-          : ' (it sent no version message)')
-    );
-    this.notifyStatus();
-  }
-
-  /** Say so when `peer` shows another key than our grants for it name: what it
-   *  writes here will be refused. */
-  warnOtherKey(peer: string): void {
-    const key = this.keyRing.shownBy(peer);
-    const named = this.namedKeys(peer);
-    if (named.length && !named.includes(key ?? ''))
-      console.warn(
-        `[mesh] ${peer} shows another key than its grants name: its writes are refused (a server keeps its key pair in identity.keys)`
-      );
-  }
-
-  openLink(peerId: string, link: PeerLink): void {
-    this.links.set(peerId, link);
-    this.batchGrants(() => this.pinKeys());
-    this.warnOtherKey(peerId);
-    this.timing.startClockSync(peerId);
-    this.keysSent.delete(peerId);
-    if (this.isOwnParticipant(peerId)) this.stateKey(peerId);
-    this.sendKeys();
-    this.deliverGrants(peerId);
-    this.rosterSent.delete(peerId);
-    this.sendRosters();
-    this.announceLinks();
-    this.reconcileInterests();
-    this.linkChanged(peerId);
-    this.mailing.mailLink(peerId, true);
-    this.blobService.peerLinked(peerId);
-    this.notifyStatus();
-  }
-
-  /** The link to `peer` came up or dropped: the shares it is the home of
-   *  say so (ShareDoc.link). Nothing else about a share changes: a link
-   *  drop is not a grant loss. */
-  linkChanged(peer: string): void {
-    if (this.upstream) return;
-    for (const share of this.collection(SHARE_RTYPE).all())
-      if (share.home === peer && share.holder === this.id)
-        this.sharing.shareDue(share.id);
-  }
-
-  /** Tell our server which participants we get data from directly (see
-   *  LinksMsg): a link with an ACTIVE subscription over it. A link alone
-   *  isn't enough — if the subscription was refused, nothing flows over it,
-   *  and our server must keep relaying. */
-  announceLinks(): void {
-    const server = this.upstream;
-    if (!server || !this.links.has(server)) return;
-    const peers = new Set<string>();
-    for (const s of this.outSubs.values())
-      if (s.peer !== server && s.status === 'active' && this.links.has(s.peer))
-        peers.add(s.peer);
-    const msg: LinksMsg = { t: 'links', peers: [...peers].sort() };
-    const keep = this.routes.kept();
-    if (keep.length) msg.keep = keep;
-    const key = JSON.stringify(msg);
-    if (key === this.linksSent) return;
-    this.linksSent = key;
-    this.transmit(server, msg);
-  }
-
-  onPeerDisconnected(peerId: string): void {
-    this.opening.delete(peerId);
-    this.earlyVersion.delete(peerId);
-    if (this.incompatible.delete(peerId)) this.notifyStatus();
-    if (!this.links.has(peerId)) return; // never opened: nothing to undo
-    this.links.delete(peerId);
-    this.hiddenTold.delete(peerId);
-    this.sentOnce.delete(peerId);
-    this.shapes.forget(peerId);
-    for (const s of this.inSubs.get(peerId) ?? []) this.repair.ended(s.subId);
-    this.inSubs.delete(peerId);
-    this.pendingIn.delete(peerId);
-    this.directLinks.delete(peerId);
-    this.pairs?.forget(peerId);
-    this.routes.drop(peerId);
-    this.rosterSent.delete(peerId);
-    // Our server again (a new link): it has heard nothing from us yet.
-    if (peerId === this.upstream) this.linksSent = '';
-    if (this.rosters.delete(peerId) && peerId === this.upstream)
-      this.notifyWanted();
-    this.sendRosters();
-    this.timing.stopClockSync(peerId);
-    this.blobService.peerGone(peerId);
-    for (const leg of [...this.outSubs.values()])
-      if (leg.peer === peerId) this.dropLeg(leg, false);
-    this.writersGone(peerId);
-    if (isClientParticipant(peerId)) this.forgetShortLivedHome(peerId);
-    // What it granted us stays known (the next delivery replaces it): a space
-    // someone shared with us is still theirs to decide while they are away —
-    // read-only, not ours.
-    this.announceLinks();
-    this.reconcileInterests();
-    this.linkChanged(peerId);
-    this.mailing.mailLink(peerId, false);
-    this.notifyStatus();
-  }
-
-  /** A binary frame: bytes of a blob, or a document's values (shapes.ts). */
-  onFrame(senderId: string, bytes: Uint8Array): void {
-    const frame = decodeFrame(bytes);
-    if (frame?.header.t !== 'op')
-      return this.blobService.handleFrame(senderId, bytes);
-    this.onValues(senderId, () => [this.shapes.decode(senderId, frame) ?? []].flat());
-  }
-
-  onValues(senderId: string, read: () => OpEnvelope[]): void {
-    let msgs: OpEnvelope[];
-    try {
-      msgs = read();
-    } catch (e) {
-      console.warn(`[mesh] dropped a frame from ${senderId}: ${errMsg(e)}`);
-      return;
-    }
-    for (const msg of msgs) this.onMessage(senderId, msg);
-  }
-
-  onMessage(senderId: string, msg: MeshMessage): void {
-    if (msg.t === 'version') return this.handleVersion(senderId, msg);
-    if (!this.links.has(senderId)) {
-      // A peer that talks before its version message speaks an older protocol.
-      if (this.opening.has(senderId))
-        this.refuseLink(senderId, { id: senderId, reason: 'protocol' });
-      return;
-    }
-    if (!soundStamps(msg)) {
-      console.warn(`[mesh] dropped a malformed '${msg.t}' from ${senderId}`);
-      return;
-    }
-    switch (msg.t) {
-      case 'shape':
-        return this.onValues(senderId, () => this.shapes.learn(senderId, msg));
-      case 'blob_get':
-        return this.blobService.handleGet(senderId, msg);
-      case 'blob_err':
-        return this.blobService.handleErr(senderId, msg);
-      case 'blob_more':
-        return this.blobService.handleMore(senderId, msg);
-      case 'blob_cancel':
-        return this.blobService.handleCancel(senderId, msg);
-      case 'links':
-        this.directLinks.set(senderId, new Set(msg.peers));
-        if (this.isOwnParticipant(senderId) && this.pairs?.setKept(senderId, msg.keep))
-          this.sendRosters();
-        return;
-      case 'grants':
-        return this.handleGrants(senderId, msg.grants);
-      case 'keys':
-        return this.handleKeys(msg.keys);
-      case 'roster':
-        return this.handleRoster(senderId, msg);
-      case 'signal':
-        return this.routeSignal(msg, senderId);
-      case 'sub_wait': {
-        const leg = this.outSubs.get(msg.subId);
-        if (leg?.peer === senderId && leg.status === 'pending') {
-          clearTimeout(leg.timer);
-          leg.status = 'waiting';
-        }
-        if (leg?.peer === senderId) {
-          leg.loading = msg.loading;
-          if (!msg.loading) this.unitGone(leg);
-        }
-        return;
-      }
-      case 'op':
-        if (this.isDirect(msg)) this.noteSiblingTraffic(msg.origin);
-        this.blobService.noteIngress(senderId, msg);
-        return this.handleOp(senderId, msg);
-      case 'tx':
-        this.blobService.noteIngress(senderId, msg);
-        return this.handleTx(senderId, msg.ops);
-      case 'above':
-        if (this.routes.isSibling(senderId)) return;
-        return this.handleAbove(senderId, msg);
-      case 'drop':
-        if (this.routes.isSibling(senderId)) return;
-        return this.handleDrop(senderId, msg);
-      case 'gone':
-        if (this.routes.isSibling(senderId)) return;
-        return this.handleGone(senderId, msg);
-      case 'sub':
-        return this.handleSub(senderId, msg);
-      case 'sum':
-        if (this.routes.isSibling(senderId)) return;
-        return this.repair.onSum(senderId, msg);
-      case 'sums':
-        return this.repair.onSums(senderId, msg);
-      case 'sum_ask':
-        return this.repair.offer(senderId, msg.subId, msg.except);
-      case 'sub_ok':
-        this.blobService.noteIngress(senderId, msg);
-        return this.handleSubOk(senderId, msg);
-      case 'sub_err': {
-        const leg = this.outSubs.get(msg.subId);
-        if (leg?.peer !== senderId) return;
-        this.dropLeg(leg, false);
-        if (leg.interest.request.unit)
-          this.unitAnswered(leg.interest, new Error(msg.reason));
-        // The next read asks again.
-        if (leg.interest.auto && !leg.interest.legs.size) leg.interest.end();
-        return;
-      }
-      case 'unsub': {
-        const list = this.inSubs.get(senderId);
-        if (list)
-          this.inSubs.set(
-            senderId,
-            list.filter((s) => s.subId !== msg.subId)
-          );
-        const waiting = this.pendingIn.get(senderId);
-        if (waiting)
-          this.pendingIn.set(
-            senderId,
-            waiting.filter((s) => s.subId !== msg.subId)
-          );
-        return;
-      }
-      case 'ack':
-        if (this.routes.isSibling(senderId)) return;
-        return this.handleAck(senderId, msg);
-      case 'mail':
-        return this.mailing.handleMail(senderId, msg);
-      case 'ping':
-        // Answer immediately — any handling delay inflates the rtt estimate.
-        return this.sendTo(senderId, {
-          t: 'pong',
-          seq: msg.seq,
-          tSent: msg.tSent,
-          tRemote: this.now(),
-        });
-      case 'pong':
-        return this.timing.handlePong(senderId, msg);
-    }
-  }
-
   // --- incoming ops ----------------------------------------------------------------------
 
   handleOp(senderId: string, env: OpEnvelope): void {
     if (this.refuseUnknown(senderId, [env])) return;
     const col = this.collections.get(env.rtype)!;
     const ch = this.channels.get(env.ch)!;
-    if (this.routes.isSibling(senderId) && !this.siblingOpOk(senderId, env))
+    if (this.routes.isSibling(senderId) && !this.linking.siblingOpOk(senderId, env))
       return;
     if (env.origin === this.id) return void this.refuseOwn(senderId, [env]);
     if (!env.v || ch.local || !col.order.has(env.ch)) return;
@@ -5571,7 +4173,7 @@ export class Core {
     if (
       ch.transport === 'lossy' &&
       col.replica.has(env.id) &&
-      this.isValue(env)
+      this.linking.isValue(env)
     )
       return this.handleFrame(senderId, env, col);
     return this.applySet(senderId, [env]);
@@ -5710,7 +4312,7 @@ export class Core {
    *  refused write, or be gone since. */
   tellIfGone(peer: string, col: AnyCollection, id: string): void {
     if (!col.stores) return;
-    if (!col.replica.has(id) || !this.readable(peer, col.rtype, id))
+    if (!col.replica.has(id) || !this.access.readable(peer, col.rtype, id))
       this.transmit(peer, {
         t: 'drop',
         docs: [{ rtype: col.rtype, id }],
@@ -5806,11 +4408,11 @@ export class Core {
     // Sets this peer decides wait for what they need loaded (lazy.ts); a
     // sender's later sets wait behind them, so its writes keep their order.
     if ((this.lazyState.active || this.cfg.loader?.removed) && !loaded) {
-      const queued = this.lazyQueues.get(senderId);
+      const queued = this.loading.lazyQueues.get(senderId);
       const waits = ops.flatMap((env) => {
         const col = this.collections.get(env.rtype);
         if (!col || env.origin === this.id) return [];
-        const w = this.lazyWait(col, env, env.at?.parent, env.at?.where);
+        const w = this.loading.lazyWait(col, env, env.at?.parent, env.at?.where);
         return w ? [w] : [];
       });
       if (queued || waits.length) {
@@ -5825,10 +4427,10 @@ export class Core {
         };
         const next = (queued ?? Promise.resolve()).then(run, run);
         const tail = next.finally(() => {
-          if (this.lazyQueues.get(senderId) === tail)
-            this.lazyQueues.delete(senderId);
+          if (this.loading.lazyQueues.get(senderId) === tail)
+            this.loading.lazyQueues.delete(senderId);
         });
-        this.lazyQueues.set(senderId, tail);
+        this.loading.lazyQueues.set(senderId, tail);
         return;
       }
     }
@@ -5848,7 +4450,7 @@ export class Core {
       this.heldNotes = outerNotes;
       for (const note of notes) this.notifyLater(note);
       for (const f of after) this.runAfter(f);
-      this.flushGrants();
+      this.granting.flushGrants();
       this.sharing.flushShares();
     }
   }
@@ -6053,14 +4655,14 @@ export class Core {
     }
     const decides = decider === 'self';
     if (decides) {
-      const why = this.unproven(
+      const why = this.keyBook.unproven(
         items.filter((it) => it.guarded).map((it) => it.arrived)
       );
       if (why !== undefined) return refuse(why);
     }
 
     // Another home's documents: from who speaks for it.
-    if (items.some((it) => !this.maySay(senderId, it.env, it.env.at?.parent)))
+    if (items.some((it) => !this.access.maySay(senderId, it.env, it.env.at?.parent)))
       return refuse('denied');
 
     // Our home changes by signed writes only.
@@ -6068,11 +4670,11 @@ export class Core {
       if (
         it.guarded ||
         it.decider !== 'self' ||
-        !this.isSigned(it.arrived) ||
+        !this.keyBook.isSigned(it.arrived) ||
         this.homeKey(it.env.rtype, it.env.id) !== this.id
       )
         continue;
-      const why = this.unproven([it.arrived]);
+      const why = this.keyBook.unproven([it.arrived]);
       if (why !== undefined) return refuse(why);
     }
 
@@ -6089,7 +4691,7 @@ export class Core {
         return refuse(
           // Only who may create there learns of a document it can't see.
           env.at?.parent &&
-            !this.isSourceFor(senderId, env.rtype, env.id) &&
+            !this.access.isSourceFor(senderId, env.rtype, env.id) &&
             !this.canCreate(env.origin, env.rtype, env.id, env.at.parent.id)
             ? 'denied'
             : idInUse(env.rtype, env.id, clash)
@@ -6156,8 +4758,8 @@ export class Core {
             it.decider !== 'self'
               ? undefined
               : // From a source, it may sit below something we don't get.
-                this.isSourceFor(senderId, env.rtype, env.id) ||
-                  this.isSourceFor(senderId, env.rtype, env.id, to.parent!)
+                this.access.isSourceFor(senderId, env.rtype, env.id) ||
+                  this.access.isSourceFor(senderId, env.rtype, env.id, to.parent!)
                 ? { ...live, decides: false }
                 : { ...live, base: env.op === 'move' ? base : env.ch }
           );
@@ -6228,7 +4830,7 @@ export class Core {
       const issues = (next: unknown): boolean =>
         env.rtype !== GRANT_RTYPE ||
         it.decider !== 'self' ||
-        this.mayIssue(
+        this.granting.mayIssue(
           env.origin,
           cur as GrantDoc | undefined,
           next as GrantDoc | undefined
@@ -6595,7 +5197,7 @@ export class Core {
     const up = env.op === 'move' ? env.at?.parent?.rtype : undefined;
     if (
       up !== undefined &&
-      this.receivedGrants().some((g) => g.rights.read && g.types.includes(up)) &&
+      this.access.receivedGrants().some((g) => g.rights.read && g.types.includes(up)) &&
       this.isStray(senderId, env)
     )
       this.forgetLeft(env.id, wasUnder);
@@ -6709,9 +5311,9 @@ export class Core {
     arrived: OpEnvelope
   ): void {
     // (After a sleep, the timer that renews it may not have run yet.)
-    if (this.isOwnParticipant(env.origin) && this.stateKey(env.origin))
-      this.sendKeys();
-    this.asSent.set(env, {
+    if (this.isOwnParticipant(env.origin) && this.keyBook.stateKey(env.origin))
+      this.keyBook.sendKeys();
+    this.keyBook.asSent.set(env, {
       ...arrived,
       skew: col.cfg.clockFields
         ? this.timing.toLocalTime(senderId, arrived.skew ?? 0)
@@ -6752,13 +5354,13 @@ export class Core {
     const parent = env.at?.parent;
     if (
       !this.routes.isSibling(senderId) &&
-      !this.ownsAgainst(senderId, parent) &&
-      (this.isSourceFor(senderId, env.rtype, env.id) ||
+      !this.access.ownsAgainst(senderId, parent) &&
+      (this.access.isSourceFor(senderId, env.rtype, env.id) ||
         // Below something that is gone here, no grant covers it: where the
         // source has it counts.
         (!!parent &&
           this.homeOf(env.rtype, env.id) === undefined &&
-          this.isSourceFor(senderId, env.rtype, env.id, parent)))
+          this.access.isSourceFor(senderId, env.rtype, env.id, parent)))
     )
       return true;
     // It counts by the rights of who wrote it. A write to our home was signed
@@ -6770,7 +5372,7 @@ export class Core {
       this.isOwnParticipant(env.origin) &&
       !(env.ack
         ? this.deciderFor(col, env.id) === 'self'
-        : this.isSigned(env) &&
+        : this.keyBook.isSigned(env) &&
           this.homeKey(env.rtype, env.id) === this.id)
     )
       return false;
@@ -6783,9 +5385,9 @@ export class Core {
       if (env.op === 'restore' || env.op === 'unsave') return false;
       if (env.op === 'upsert' && !env.path && !exists) return true;
     }
-    const grants = this.grantsFor(env.origin);
+    const grants = this.access.grantsFor(env.origin);
     const can = (need: Right, channel?: string): boolean =>
-      this.allows(grants, env.rtype, env.id, need, channel);
+      this.access.allows(grants, env.rtype, env.id, need, channel);
     if (env.op === 'unsave') return can('delete');
     // What isn't saved, its creator may take away again.
     if (env.op === 'remove')
@@ -6820,8 +5422,8 @@ export class Core {
     id: string,
     parentId: string
   ): boolean {
-    return this.grantsFor(who).some((g) =>
-      grantAllows(g, { rtype, id, parentId }, 'create', this.descFor(g))
+    return this.access.grantsFor(who).some((g) =>
+      grantAllows(g, { rtype, id, parentId }, 'create', this.access.descFor(g))
     );
   }
 
@@ -6898,7 +5500,7 @@ export class Core {
       root &&
       this.lazyState.active &&
       !this.lazyState.isCompleteFor(root.id, sub.types) &&
-      this.lazyDecides(root)
+      this.loading.lazyDecides(root)
     ) {
       this.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
       const run = () => this.handleSub(senderId, msg, true);
@@ -6939,7 +5541,7 @@ export class Core {
     const unplaced = sub.root !== undefined && !this.index.has(sub.root.id);
     return grants.some(
       (g) =>
-        grantOverlapsSubscription(g, sub, this.descFor(g)) ||
+        grantOverlapsSubscription(g, sub, this.access.descFor(g)) ||
         (unplaced &&
           !!g.rights.read &&
           sub.types.some((t) => g.types.includes(t)))
@@ -6947,7 +5549,7 @@ export class Core {
   }
 
   admitSub(senderId: string, msg: SubscribeMsg): boolean {
-    const grants = this.grantsFor(senderId);
+    const grants = this.access.grantsFor(senderId);
     const sub = this.scopeOf(msg.sub);
     if (!sub || !this.subCovered(grants, sub)) return false;
     const list = this.inSubs.get(senderId) ?? [];
@@ -7055,11 +5657,11 @@ export class Core {
           this.eachHeld(sub, (col, id, tombstoned) => {
             if (tombstoned || this.isLocal(col, id)) return;
             if (!this.inScopes(col.rtype, id, complete)) return;
-            if (!this.readable(peer, col.rtype, id)) return;
+            if (!this.access.readable(peer, col.rtype, id)) return;
             const hash = this.hashOf(
               col,
               id,
-              (ch) => this.channelOk(sub, ch) && this.readable(peer, col.rtype, id, ch)
+              (ch) => this.channelOk(sub, ch) && this.access.readable(peer, col.rtype, id, ch)
             );
             docs.push({ id, hash });
           });
@@ -7253,7 +5855,7 @@ export class Core {
     const wasActive = entry.status === 'active';
     entry.status = 'active';
     this.unsettledLegs.delete(entry);
-    if (senderId !== this.upstream) this.announceLinks();
+    if (senderId !== this.upstream) this.linking.announceLinks();
     // A sibling serves the subscription's messages and lossy values only: its
     // snapshot carries nothing, and the server's answers the subscribe().
     if (this.routes.isSibling(senderId)) return;
@@ -7325,12 +5927,12 @@ export class Core {
         );
       if (!col?.order.has(d.ch) || this.channels.get(d.ch)!.local) continue;
       if (
-        this.ownsAgainst(senderId, d) ||
-        this.ownsAgainst(senderId, d.at?.parent)
+        this.access.ownsAgainst(senderId, d) ||
+        this.access.ownsAgainst(senderId, d.at?.parent)
       )
         continue;
       if (isPlace(d.at)) this.yieldId(senderId, d.rtype, d.id, d.at.parent);
-      if (!this.maySay(senderId, { ...d, origin: '' }, d.at?.parent)) continue;
+      if (!this.access.maySay(senderId, { ...d, origin: '' }, d.at?.parent)) continue;
       const why = isPlace(d.at)
         ? this.placeRefusal(col, d.id, d.at)
         : 'no-place';
@@ -7479,7 +6081,7 @@ export class Core {
       if (
         !col.replica.has(t.id) ||
         !this.selects(entry.sub, t.rtype, t.id) ||
-        !this.maySay(senderId, { ...t, origin: '' })
+        !this.access.maySay(senderId, { ...t, origin: '' })
       )
         continue;
       const preRecipients = this.recipients(col, t.id);
@@ -7642,14 +6244,14 @@ export class Core {
         (bounded
           ? this.lazyState.isWhole(r.id)
           : this.lazyState.isCompleteFor(r.id, sub.types)) &&
-        this.lazyDecides(r)
+        this.loading.lazyDecides(r)
       )
         out.push({
           home: this.id,
           root: { rtype: r.rtype, id: r.id },
           ...(bounded ? { bounded } : {}),
         });
-      for (const tab of this.tabHomes.keys()) out.push({ home: tab, root: null });
+      for (const tab of this.granting.tabHomes.keys()) out.push({ home: tab, root: null });
     }
     if (this.upstream) return out;
     const seen = new Set<string>();
@@ -7861,7 +6463,7 @@ export class Core {
             subs.some((s) =>
               this.selects(s.sub, col.rtype, id, true)
             ) &&
-            this.readable(peer, col.rtype, id)
+            this.access.readable(peer, col.rtype, id)
         )
         .map(({ col, id }) => ({ rtype: col.rtype, id }));
       for (const { id } of out) this.shake(id);
@@ -7884,7 +6486,7 @@ export class Core {
       if (!d || typeof d.rtype !== 'string' || typeof d.id !== 'string')
         continue;
       const col = this.collections.get(d.rtype);
-      if (!col?.stores || !this.maySay(from, { ...d, origin: '' })) continue;
+      if (!col?.stores || !this.access.maySay(from, { ...d, origin: '' })) continue;
       if (msg.refused) {
         if (!this.pendingKeys().has(`${d.rtype}\0${d.id}`))
           out.push(...this.restBelow(d.id));
@@ -7944,9 +6546,9 @@ export class Core {
    *  its subscribers; any other peer keeps what an active subscription to
    *  someone else still serves — that peer tells it when it goes. */
   forgetShortLivedHome(tab: string): void {
-    const had = this.tabHomes.get(tab);
+    const had = this.granting.tabHomes.get(tab);
     if (had) {
-      this.tabHomes.delete(tab);
+      this.granting.tabHomes.delete(tab);
       for (const leg of [...had.legs.values()]) this.dropLeg(leg, false);
     }
     const own = this.isOwnParticipant(tab);
@@ -8386,7 +6988,7 @@ export class Core {
     col.notify(restored, preChain);
     moved?.(restored);
     if (!col.replica.has(id)) this.yieldMovesInto(id);
-    this.flushGrants();
+    this.granting.flushGrants();
     this.sharing.flushShares();
   }
 
@@ -8419,7 +7021,7 @@ export class Core {
     if (!env.v || this.firm.has(env)) return false;
     if (env.op === 'layer' || env.op === 'fields')
       return !(env.data as FieldWrite[]).some((w) => w.gone);
-    return this.isValue(env);
+    return this.linking.isValue(env);
   }
 
   /** A local write to a layer. */
@@ -8441,7 +7043,7 @@ export class Core {
     if (
       !local &&
       decider !== 'self' &&
-      !this.grantorOfWrite(decider, col.rtype, id, channel)
+      !this.access.grantorOfWrite(decider, col.rtype, id, channel)
     )
       return done({ status: 'rejected', reason: 'denied' });
     try {
@@ -8558,7 +7160,7 @@ export class Core {
   ): void {
     if (!isFieldWrites(env.data) || this.isLocal(col, env.id)) return;
     const arrived = env;
-    if (!this.isProven(senderId, env)) {
+    if (!this.keyBook.isProven(senderId, env)) {
       if (cameFrom(senderId, env) && !this.isLossy(env) && col.replica.has(env.id))
         this.answerLayer(senderId, env, col);
       return;
@@ -8623,7 +7225,7 @@ export class Core {
     const stack = col.replica.layersOf(env.id).get(env.ch);
     const writes = (env.data as LayerWrite[]).map(({ path }): LayerWrite => {
       const e = stack?.get(path);
-      return e && !e.gone && this.readable(peer, col.rtype, env.id, env.ch)
+      return e && !e.gone && this.access.readable(peer, col.rtype, env.id, env.ch)
         ? { path, value: e.value }
         : { path, gone: true };
     });
@@ -8643,7 +7245,7 @@ export class Core {
   ): void {
     if (env.op === 'fields' && !isFieldWrites(env.data)) return;
     if (env.op === 'upsert' && !env.path && !isObject(env.data)) return;
-    if (this.isLocal(col, env.id) || !this.isProven(senderId, env)) return;
+    if (this.isLocal(col, env.id) || !this.keyBook.isProven(senderId, env)) return;
     if (!this.admitOp(senderId, env, col)) return;
     const arrived = env;
     if (col.cfg.clockFields)
@@ -8788,7 +7390,7 @@ export class Core {
     const out: Record<string, LayerWrite[]> = {};
     for (const [ch, l] of col.replica.layersOf(id)) {
       if (this.channels.get(ch)!.local || !wants(ch)) continue;
-      if (!this.readable(peer, col.rtype, id, ch)) continue;
+      if (!this.access.readable(peer, col.rtype, id, ch)) continue;
       out[ch] = [...l].map(([path, e]) =>
         e.gone ? { path, gone: true, v: e.v } : { path, value: e.value, v: e.v }
       );
@@ -9055,7 +7657,7 @@ export class Core {
     for (const l of layers) {
       const col = this.collections.get(l.rtype)!;
       const to = this.recipients(col, l.id, l.ch).filter((p) =>
-        this.readable(p, l.rtype, l.id, l.ch)
+        this.access.readable(p, l.rtype, l.id, l.ch)
       );
       for (const p of new Set([...to, hop(l.rtype, l.id)]))
         tell(p)?.layers.push(l);
@@ -9438,7 +8040,7 @@ export class Core {
   /** The subscribers that are served document (col, id) as it sits now. */
   holders(col: AnyCollection, id: string): string[] {
     return this.recipients(col, id).filter((p) =>
-      this.readable(p, col.rtype, id)
+      this.access.readable(p, col.rtype, id)
     );
   }
 
@@ -9509,8 +8111,8 @@ export class Core {
       const signed =
         env.origin === this.id ||
         !!env.ack ||
-        !this.isSigned(env) ||
-        !!this.asSent.get(env)?.sig;
+        !this.keyBook.isSigned(env) ||
+        !!this.keyBook.asSent.get(env)?.sig;
       if (hop && signed) {
         targets.add(hop);
         this.towardDecider.set(env, hop);
@@ -9523,19 +8125,19 @@ export class Core {
     // relayed — it is the path that survives a direct link dropping silently.
     if (this.isLossy(env))
       for (const t of [...targets])
-        if (this.directLinks.get(t)?.has(env.origin)) targets.delete(t);
-    if (this.isDirect(env))
-      for (const t of targets) this.noteRelay(env.origin, t);
+        if (this.linking.directLinks.get(t)?.has(env.origin)) targets.delete(t);
+    if (this.linking.isDirect(env))
+      for (const t of targets) this.linking.noteRelay(env.origin, t);
     this.deliver(env, targets);
   }
 
   deliver(env: OpEnvelope, targets: Set<string>): void {
     const lossy = this.isLossy(env);
     // Before it goes to anyone: what was sent is not to change (encode).
-    if (!(this.txOut && env.v)) for (const t of targets) this.signMine([env], t);
+    if (!(this.txOut && env.v)) for (const t of targets) this.keyBook.signMine([env], t);
     for (const t of targets) {
       if (t === this.id) continue;
-      if (this.isDirect(env)) this.noteSiblingTraffic(t);
+      if (this.linking.isDirect(env)) this.linking.noteSiblingTraffic(t);
       // Inside a tx scope, stamped ops wait to go out together.
       if (this.txOut && env.v) {
         const list = this.txOut.get(t);
@@ -9544,37 +8146,11 @@ export class Core {
       } else this.transmit(t, env, lossy);
     }
   }
-
-  /** `op` for those who only read it. One for all of them, so it is turned into
-   *  text once (encode). */
-  unsigned(op: OpEnvelope): OpEnvelope {
-    let out = this.forReaders.get(op);
-    if (!out) {
-      out = { ...op, ack: undefined, sig: undefined, skew: undefined };
-      this.forReaders.set(op, out);
-    }
-    return out;
-  }
   readonly forReaders = new WeakMap<OpEnvelope, OpEnvelope>();
 
   /** What we send again for one of our participants (sendAgain): put together
    *  from several of its writes, so we sign it. */
   readonly again = new WeakSet<OpEnvelope>();
-
-  /** Sign those of `ops` that are writes of ours `peer` takes to their home:
-   *  the ones that want an ack as one, for they count as one. Each other one
-   *  alone, since each may be passed on alone. */
-  signMine(ops: readonly OpEnvelope[], peer: string): void {
-    const mine = ops.filter(
-      (op) =>
-        (op.origin === this.id || this.again.has(op)) &&
-        op.sig === undefined &&
-        this.towardDecider.get(op) === peer &&
-        this.isSigned(op)
-    );
-    this.signer.signWrites(mine.filter((op) => op.ack !== undefined));
-    for (const op of mine) if (!op.ack && op.v) this.signer.signWrites([op]);
-  }
 
   // --- egress ---------------------------------------------------------------------------------
   //
@@ -9603,7 +8179,7 @@ export class Core {
   /** What `peerId` may receive of `msg`, or null for nothing. */
   egress(peerId: string, msg: MeshMessage): MeshMessage | null {
     if (this.routes.isSibling(peerId)) {
-      const m = this.directOnly(msg);
+      const m = this.linking.directOnly(msg);
       if (!m) return null;
       msg = m;
     }
@@ -9614,13 +8190,13 @@ export class Core {
         // decides it, see towardDecider); everything else to those who may
         // read the document.
         if (this.towardDecider.get(msg) === peerId)
-          return this.asSent.get(msg) ?? msg;
+          return this.keyBook.asSent.get(msg) ?? msg;
         // Only the decider is asked for a verdict, and checks who asks.
-        if (msg.ack || msg.sig) msg = this.unsigned(msg);
+        if (msg.ack || msg.sig) msg = this.keyBook.unsigned(msg);
         {
           const layer = msg.op === 'layer' ? msg.ch : undefined;
-          return this.grantorOfWrite(peerId, msg.rtype, msg.id, layer) ||
-            this.readable(peerId, msg.rtype, msg.id, layer)
+          return this.access.grantorOfWrite(peerId, msg.rtype, msg.id, layer) ||
+            this.access.readable(peerId, msg.rtype, msg.id, layer)
             ? msg
             : null;
         }
@@ -9637,10 +8213,10 @@ export class Core {
       }
       case 'sub_ok': {
         const docs = msg.docs.filter((d) =>
-          this.readable(peerId, d.rtype, d.id)
+          this.access.readable(peerId, d.rtype, d.id)
         );
         const tombstones = msg.tombstones.filter((t) =>
-          this.readable(peerId, t.rtype, t.id)
+          this.access.readable(peerId, t.rtype, t.id)
         );
         return { ...msg, docs, tombstones };
       }
@@ -9653,7 +8229,7 @@ export class Core {
               const col = this.collections.get(d.rtype);
               return (
                 col &&
-                this.readable(peerId, d.rtype, d.id) &&
+                this.access.readable(peerId, d.rtype, d.id) &&
                 (!this.inSubs.has(peerId) ||
                   !col.replica.has(d.id) ||
                   this.holders(col, d.id).includes(peerId))
@@ -9664,7 +8240,7 @@ export class Core {
         // A rejected writer must not learn a value it cannot read.
         return msg.rtype !== undefined &&
           msg.id !== undefined &&
-          this.readable(peerId, msg.rtype, msg.id)
+          this.access.readable(peerId, msg.rtype, msg.id)
           ? msg
           : {
               ...msg,
@@ -9734,67 +8310,6 @@ export class Core {
     };
   }
 
-  // --- sibling links: no documents ---------------------------------------------------------
-  //
-  // Decided (user, 2026-12-25): a direct link between two tabs of one server
-  // carries what isn't a document (lossy layers, blobs), and the
-  // frames of a stream: writes to a document on a lossy channel that both
-  // have. Documents and mail keep going through the server. Both ends enforce it.
-
-  /** May `env` take a sibling link? */
-  isDirect(env: OpEnvelope): boolean {
-    return (
-      this.channels.get(env.ch)?.transport === 'lossy' &&
-      (env.op === 'layer' || this.isValue(env))
-    );
-  }
-
-  /** Is it a write of values (not a place, a removal, a verdict asked for)? */
-  isValue(env: OpEnvelope): boolean {
-    return (
-      !env.ack &&
-      !env.state &&
-      (env.op === 'upsert' || env.op === 'patch' || env.op === 'fields')
-    );
-  }
-
-  /** What of `msg` may go to a sibling, or null for nothing. */
-  directOnly(msg: MeshMessage): MeshMessage | null {
-    switch (msg.t) {
-      case 'op':
-        return this.isDirect(msg) ? msg : null;
-      case 'tx': {
-        const ops = msg.ops.filter((e) => this.isDirect(e));
-        if (!ops.length) return null;
-        return ops.length === msg.ops.length ? msg : { ...msg, ops };
-      }
-      case 'sub_ok':
-        // The subscription itself (its layers) stands;
-        // its documents come from the server, and so does any claim that a
-        // snapshot is complete.
-        return { ...msg, docs: [], tombstones: [], complete: [] };
-      case 'drop':
-      case 'gone':
-      case 'ack':
-      case 'sum':
-      case 'sums':
-      case 'sum_ask':
-        return null;
-      default:
-        return msg;
-    }
-  }
-
-  /** May this op from a sibling be handled at all? Its own (a tab passes
-   *  nothing on), and no news of a document. */
-  siblingOpOk(senderId: string, env: OpEnvelope): boolean {
-    return (
-      env.origin === senderId &&
-      this.isDirect(env) &&
-      !!this.collections.get(env.rtype)?.replica.has(env.id)
-    );
-  }
-
   // --- addressed delivery ------------------------------------------------
   //
   // The routing seam: `nextHop` is where a destination participant becomes a
@@ -9819,7 +8334,7 @@ export class Core {
    *  forgetUnreadable). */
   revalidateInSubs(): void {
     for (const [peerId, subs] of [...this.inSubs]) {
-      const grants = this.grantsFor(peerId);
+      const grants = this.access.grantsFor(peerId);
       const key = grantsKey(grants);
       const kept = subs.filter((s) => this.subCovered(grants, s.sub));
       if (kept.length) this.inSubs.set(peerId, kept);

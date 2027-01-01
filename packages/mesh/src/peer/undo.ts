@@ -1,26 +1,8 @@
-import {
-  deepEqual,
-  deletePath,
-  fieldWrites,
-  getPath,
-  setPath,
-} from '../paths.js';
+import { deepEqual, deletePath, fieldWrites, getPath, setPath } from '../paths.js';
 import type { NodeRef } from '../sync.js';
 import type { UnsaveRequest } from '../wire.js';
 import type { Core } from './core.js';
-import type {
-  AnyCollection,
-  OpenBatch,
-  OpenSet,
-  Replayed,
-  Resolved,
-  Spot,
-  UndoEntry,
-  UndoGroup,
-  UndoPolicy,
-  UndoStatus,
-  UndoStep,
-} from './types.js';
+import type { AnyCollection, OpenBatch, OpenSet, Replayed, Resolved, Spot, UndoEntry, UndoGroup, UndoPolicy, UndoStatus, UndoStep } from './types.js';
 import { errMsg, removalKey, resolveEntry } from './util.js';
 
 /** Undo and redo of what this peer wrote. */
@@ -110,7 +92,7 @@ export class UndoLog {
       const { mode, group } = next;
       let why = await this.bringIn([
         ...this.awayFor(mode, group).map((r) =>
-          this.core.lazyFind([r.rtype], r.id)
+          this.core.loading.lazyFind([r.rtype], r.id)
         ),
         ...this.recallFor(mode, group).map((e) =>
           this.core.recall(e, e.removal)
@@ -169,7 +151,7 @@ export class UndoLog {
       if (!ref || this.core.index.has(ref.id)) return;
       const { rtype, id } = ref;
       if (
-        this.core.lazyUnknown(rtype, id) ||
+        this.core.loading.lazyUnknown(rtype, id) ||
         this.core.toSubscribe([rtype], id, false).length
       )
         out.set(id, { rtype, id });

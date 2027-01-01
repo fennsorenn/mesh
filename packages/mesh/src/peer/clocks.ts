@@ -2,13 +2,7 @@ import type { FieldWrite } from '../paths.js';
 import type { PongMsg } from '../wire.js';
 import type { Core } from './core.js';
 import type { AnyCollection, ClockState } from './types.js';
-import {
-  CLOCK_BURST,
-  CLOCK_BURST_MS,
-  CLOCK_HANDSHAKE_TIMEOUT_MS,
-  CLOCK_INTERVAL_MS,
-  CLOCK_WINDOW,
-} from './util.js';
+import { CLOCK_BURST, CLOCK_BURST_MS, CLOCK_HANDSHAKE_TIMEOUT_MS, CLOCK_INTERVAL_MS, CLOCK_WINDOW } from './util.js';
 
 /** How far the clocks of linked peers are off, and values told in their time. */
 export class PeerClocks {
@@ -99,7 +93,7 @@ export class PeerClocks {
     const ended = state.ended.get(msg.seq);
     if (state.ended.delete(msg.seq)) {
       // (What waits to be loaded came before this, too.)
-      const queued = this.core.lazyQueues.get(senderId);
+      const queued = this.core.loading.lazyQueues.get(senderId);
       const forget = () =>
         void (this.core.closed || this.core.forgetLate(ended!));
       if (queued) void queued.then(forget, forget);
@@ -116,9 +110,9 @@ export class PeerClocks {
     state.rtt = best.rtt;
     this.clockReady(senderId, state);
     // A new RTT for a sibling link (or for the relay leg) may flip routing.
-    if (senderId === this.core.upstream) this.core.reevaluateRoutes();
+    if (senderId === this.core.upstream) this.core.linking.reevaluateRoutes();
     else if (this.core.routes.isSibling(senderId))
-      this.core.reevaluateRoutes(senderId);
+      this.core.linking.reevaluateRoutes(senderId);
   }
 
   /** The handshake's clock step is done for a link: subscribe over it. */

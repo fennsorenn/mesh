@@ -216,7 +216,7 @@ describe('the home checks who wrote it', () => {
     ['a document', { op: 'upsert', data: { id: 'n', x: 9 }, at: { parent: home('H'), order: 'V' } }],
   ])('asking for no ack is no way around it: %s', async (_, o) => {
     const w = await world();
-    w.h['core'].onMessage('S', {
+    w.h['core'].linking.onMessage('S', {
       t: 'op',
       rtype: 'node',
       id: 'n',
@@ -413,8 +413,8 @@ describe('which key counts', () => {
       const from = Date.now();
       const st = (who: string) =>
         t.state({ who, key: t.keys.public, from, until: from + 1000 });
-      w.h['core'].onMessage('S', { t: 'keys', keys: [st('T'), st('T#a')] });
-      w.h['core'].onMessage('S', {
+      w.h['core'].linking.onMessage('S', { t: 'keys', keys: [st('T'), st('T#a')] });
+      w.h['core'].linking.onMessage('S', {
         t: 'version',
         protocol: MESH_PROTOCOL,
         models: w.h['core'].modelsHash,
@@ -433,7 +433,7 @@ describe('which key counts', () => {
         ack: '1',
       };
       t.signWrites([op]);
-      w.h['core'].onMessage('S', op);
+      w.h['core'].linking.onMessage('S', op);
       await w.flush();
       expect(keyOf(w.h, 'toT')).toBeUndefined();
       expect(keyOf(w.h)).toBe(w.s.keys.public);
@@ -522,7 +522,7 @@ describe('which key counts', () => {
     expect(keys(start + STATEMENT_MS)).toEqual([w.a.keys.public]);
     expect(keys(start + STATEMENT_MS + 1)).toEqual([]);
     t += STATEMENT_MS / 2;
-    w.s['core'].renewKeys();
+    w.s['core'].keyBook.renewKeys();
     await w.flush();
     expect(keys(t + STATEMENT_MS)).toEqual([w.a.keys.public]);
 
@@ -538,10 +538,10 @@ describe('which key counts', () => {
     w.links['S-S#a'].disconnect();
     const end = t + STATEMENT_MS;
     t = end + 1;
-    w.s['core'].renewKeys();
+    w.s['core'].keyBook.renewKeys();
     await w.flush();
     expect(keys(t)).toEqual([]);
-    w.h['core'].onMessage('S', signed[0]);
+    w.h['core'].linking.onMessage('S', signed[0]);
     expect(nodes(w.h).get('n')?.x).toBe(1);
     w.toH.on = (m) => m;
     // Back, it is stated anew, and its next write counts.

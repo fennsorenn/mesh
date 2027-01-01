@@ -55,7 +55,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
  *  doesn't arrive. */
 function listen(p: MeshPeer, lose: (m: any) => boolean = () => false) {
   const got: any[] = [];
-  const inner = p['core'];
+  const inner = p['core'].linking;
   const take = inner.onMessage.bind(inner);
   inner.onMessage = (from, m) => {
     if (lose(m)) return;
@@ -198,7 +198,7 @@ describe('on a live link', () => {
     const { a, b, flush } = await two({ compareAfterMs: 20 });
     const sub = [...b['core'].outSubs.keys()][0];
     const take = (p: MeshPeer, from: string, m: object) =>
-      p['core'].onMessage(from, m as never);
+      p['core'].linking.onMessage(from, m as never);
     for (const bad of [undefined, null, 5, 'x', {}, [5], [null]]) {
       for (const subId of [sub, 'none', bad]) {
         take(b, 'A', { t: 'sum', subId, hash: bad, complete: bad, except: bad });

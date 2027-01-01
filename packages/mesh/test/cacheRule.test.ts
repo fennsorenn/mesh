@@ -467,7 +467,7 @@ describe('drops (DropMsg)', () => {
       x.note(x.a).create({ id: 'n1' });
       await x.flush();
       // B serves its tab, and subscribes to nothing there.
-      x.b['core'].onMessage('B#t', { t: 'drop', docs: [{ rtype: 'note', id: 'n1' }] });
+      x.b['core'].linking.onMessage('B#t', { t: 'drop', docs: [{ rtype: 'note', id: 'n1' }] });
       await x.flush();
       expect(x.note(x.b).get('n1')).toBeDefined();
     } finally {

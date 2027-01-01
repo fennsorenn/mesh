@@ -242,12 +242,12 @@ describe('below a parent the subscriber isn’t shown', () => {
     w.join(t, w.s);
     await w.flush();
     const say = (of: string, ...up: [string, string][]) =>
-      w.s['core'].onMessage('T', {
+      w.s['core'].linking.onMessage('T', {
         t: 'above',
         docs: [{ of: { rtype: 'folder', id: of }, up: up.map(([rtype, id]) => ({ rtype, id })) }],
       });
     const op = (id: string, parent: string, x: number) =>
-      w.s['core'].onMessage('T', {
+      w.s['core'].linking.onMessage('T', {
         t: 'op', op: 'upsert', rtype: 'node', id, data: { id, x }, ch: 'committed', origin: 'T',
         v: { t: Date.now() + 50, c: 0, n: 'T' }, at: { parent: { rtype: 'folder', id: parent }, order: 'V' },
       });
@@ -257,7 +257,7 @@ describe('below a parent the subscriber isn’t shown', () => {
     say('f8', ['folder', 'f7']);
     say('f8');
     // A tab's own home is the tab's to know.
-    w.a['core'].onMessage('S', {
+    w.a['core'].linking.onMessage('S', {
       t: 'above',
       docs: [{ of: { rtype: 'folder', id: 'f8' }, up: [{ rtype: 'home', id: 'S#a' }] }],
     });

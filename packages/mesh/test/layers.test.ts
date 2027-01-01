@@ -1079,7 +1079,7 @@ describe('layers: local channels (decision 19)', () => {
     const w = await world();
     w.s.nodes.create({ id: 'n', x: 1 });
     await w.flush();
-    const s = w.s.peer['core'] as unknown as {
+    const s = w.s.peer['core'].linking as unknown as {
       onMessage(from: string, m: unknown): void;
     };
     s.onMessage('S#a', {
@@ -1202,7 +1202,7 @@ describe('layers: rights by channel (decision 15)', () => {
     // Nor by saying the write is on a channel it isn't.
     const say = (m: object) =>
       (
-        w.s.peer['core'] as unknown as { onMessage(from: string, m: unknown): void }
+        w.s.peer['core'].linking as unknown as { onMessage(from: string, m: unknown): void }
       ).onMessage('S#a', {
         t: 'op',
         rtype: 'node',
@@ -1277,7 +1277,7 @@ describe('layers: rights by channel (decision 15)', () => {
     await w.flush();
     expect(w.a.nodes.get('n')).toBeUndefined();
     w.sent.length = 0;
-    const s = w.s.peer['core'] as unknown as {
+    const s = w.s.peer['core'].linking as unknown as {
       onMessage(from: string, m: unknown): void;
     };
     const signed = (op: object) => {

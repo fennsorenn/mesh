@@ -344,7 +344,7 @@ export class MeshPeer {
   /** PeerCore: grant document `id` was written, or went. The ones of this
    *  peer's home are the grants it issued. */
   noteGrant(id: string): void {
-    this.core.noteGrant(id);
+    this.core.granting.noteGrant(id);
   }
 
   noteRemoved(id: string, chain: string[]): void {
@@ -415,39 +415,39 @@ export class MeshPeer {
 
   /** Loading on demand: ensure, retain, unload, completeness. */
   get lazy(): LazyApi {
-    return this.core.lazy;
+    return this.core.loading.lazy;
   }
 
   lazyRead(id: string): void {
-    this.core.lazyRead(id);
+    this.core.loading.lazyRead(id);
   }
 
   /** PeerCore: a read of `id` missed. One we decide starts loading, one of a
    *  type we don't load has its unit subscribed; observers hear when it
    *  arrives. */
   lazyMiss(rtypes: string[], id: string): void {
-    this.core.lazyMiss(rtypes, id);
+    this.core.loading.lazyMiss(rtypes, id);
   }
 
   /** PeerCore: something listed below `id`; an incomplete node we decide
    *  starts loading its subtree, else its unit is subscribed. */
   lazyList(rtypes: string[], id: string): void {
-    this.core.lazyList(rtypes, id);
+    this.core.loading.lazyList(rtypes, id);
   }
 
   /** PeerCore: an observer watches `id`, or what is below it. */
   lazyWatch(rtypes: string[], id: string, below: boolean): void {
-    this.core.lazyWatch(rtypes, id, below);
+    this.core.loading.lazyWatch(rtypes, id, below);
   }
 
   /** PeerCore: load document `id`, of one of `rtypes`, now (see
    *  Collection.load). */
   async lazyFind(rtypes: string[], id: string): Promise<void> {
-    return this.core.lazyFind(rtypes, id);
+    return this.core.loading.lazyFind(rtypes, id);
   }
 
   lazyUnknown(rtype: string, id: string): boolean {
-    return this.core.lazyUnknown(rtype, id);
+    return this.core.loading.lazyUnknown(rtype, id);
   }
 
   get inSet(): boolean {
@@ -455,11 +455,11 @@ export class MeshPeer {
   }
 
   lazyIsLoading(id: string): boolean {
-    return this.core.lazyIsLoading(id);
+    return this.core.loading.lazyIsLoading(id);
   }
 
   lazyIsComplete(rtypes: string[], id: string): boolean {
-    return this.core.lazyIsComplete(rtypes, id);
+    return this.core.loading.lazyIsComplete(rtypes, id);
   }
 
   /** The committed documents this peer holds, as `validate` sees them
