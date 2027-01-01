@@ -169,6 +169,28 @@ describe('a share subscribes while a mount points at it', () => {
     }
   });
 
+  // Known limit (modules/mesh.md, "Dropping a subtree"): its server answers for
+  // nothing there any more, so no comparison covers the copy. (If this starts
+  // to pass, make it a plain test.)
+  it.fails('a tab that is offline as the last mount goes lets go of its copy when it is back', async () => {
+    const x = await linked();
+    try {
+      await x.flush();
+      expect(x.tDocs.get('leaf')).toBeTruthy();
+      x.st.disconnect();
+      await x.flush();
+      x.sDocs.remove(x.mountId);
+      await x.flush();
+      expect(x.sDocs.get('leaf')).toBeUndefined();
+      x.st.connect();
+      await x.flush();
+      for (const id of ['space', 'inner', 'leaf'])
+        expect(x.tDocs.get(id)).toBeUndefined();
+    } finally {
+      x.close();
+    }
+  });
+
   it('a mount made before the share subscribes when the grant arrives', async () => {
     const x = await linked({ mount: false });
     try {

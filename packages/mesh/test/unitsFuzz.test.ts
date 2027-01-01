@@ -55,6 +55,7 @@ async function run(seed: number) {
       models,
       unitIdleMs: 1000,
       ackTimeoutMs: 60_000,
+      compareAfterMs: 6,
       now: () => time.now,
     });
   const s = peer('S');
@@ -139,6 +140,12 @@ async function run(seed: number) {
     }
     for (const [k, l] of links.entries()) if (!up[k]) l.connect();
     await flush(12);
+    // What crossed a dropped link they find by comparing (repair.ts).
+    for (let calm = 0, n = 0; calm < 3 && n < 300; n++) {
+      await new Promise((r) => setTimeout(r, 7));
+      await flush(3);
+      calm = all.some((p) => p.comparisons.due) ? 0 : calm + 1;
+    }
     // What nothing covers (made or moved by the tab itself) goes with time or
     // is subscribed; units still read stay.
     const state = (p: MeshPeer, unit?: string) =>
@@ -165,5 +172,8 @@ async function run(seed: number) {
   }
 }
 
-for (let seed = FROM; seed < FROM + SEEDS; seed++)
+// 80741: units that a tab lost with its link, found only by comparing.
+const seeds = process.env.UNITS_FUZZ_FROM ? [] : [80741];
+for (let seed = FROM; seed < FROM + SEEDS; seed++) seeds.push(seed);
+for (const seed of seeds)
   it(`seed ${seed}`, () => run(seed), 20_000);
