@@ -9136,8 +9136,13 @@ export class MeshPeer implements PeerCore {
 
     // From now on what it sends comes in order with its snapshots.
     entry.since = Infinity;
-    if (!part || this.unsent.size) this.sendAgain(senderId, !!part);
+    const sent = this.unsent.size > 0;
+    if (!part || sent) this.sendAgain(senderId, !!part);
     this.unsent.clear();
+    // Were they refused, nothing says so (a lossy channel's aren't answered)
+    // but the next comparison, which we'd wait for until the link comes back.
+    if (part && sent && this.cfg.compareAfterMs === 0)
+      this.sendTo(senderId, { t: 'sum_ask', subId: msg.subId });
     this.startBeat();
     // Those we pass it on to may have compared with what we had before.
     if (!wasActive && !this.upstream) this.repair.caughtUp();

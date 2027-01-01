@@ -177,6 +177,18 @@ describe('on a live link', () => {
     await vi.waitFor(() => expect(atB.types()).toContain('sum'));
     await vi.waitFor(() => expect(a.comparisons.due || b.comparisons.due).toBe(false));
     expect(b.comparisons).toMatchObject({ unequal: 0 });
+    // Nor while it changes, which leaves it out of the comparison.
+    let x = 0;
+    const stream = setInterval(() => colOf<Doc>(a, 'part').set('secret', 'x', ++x), 3);
+    try {
+      const before = atB.got.length;
+      node(a).set('n1', 'x', 6);
+      await vi.waitFor(() =>
+        expect(atB.got.slice(before).map((m) => m.t)).toContain('sum')
+      );
+    } finally {
+      clearInterval(stream);
+    }
     expect(JSON.stringify(atB.got)).not.toMatch(/secret/);
   });
 
@@ -239,10 +251,10 @@ describe('when a link comes back', () => {
     expect(b.comparisons.last.every((r) => r.back)).toBe(true);
   });
 
-  it('an unsaved value its writer set or cleared while away is sent again; one that is refused goes', async () => {
+  it.each([20, 0])('an unsaved value its writer set or cleared while away is sent again; one that is refused goes (compareAfterMs: %i)', async (compareAfterMs) => {
     quiet();
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { a, b, link, flush, grant } = await two({ compareAfterMs: 20 });
+    const { a, b, link, flush, grant } = await two({ compareAfterMs });
     const live = (p: MeshPeer, id: string) => node(p).get(id)?.x;
     node(a).create({ id: 'n2', x: 0 });
     await flush();

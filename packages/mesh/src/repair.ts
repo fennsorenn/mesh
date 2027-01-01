@@ -253,9 +253,12 @@ export class Repair {
     const given = this.host.given(peer, sub);
     if (!given) return;
     const now = Date.now();
-    const except = new Set(
-      this.back.has(sub) ? [] : [...this.recent.keys(), ...skip]
-    );
+    const except = new Set<string>();
+    if (!this.back.has(sub)) {
+      for (const id of skip) except.add(id);
+      // (Only those it gets: of others it isn't to hear.)
+      for (const { id } of given.docs) if (this.recent.has(id)) except.add(id);
+    }
     // (What is left out for longer has its time in `offers`.)
     const at = this.offers.get(sub);
     if (at !== undefined && now >= at) this.offers.delete(sub);
