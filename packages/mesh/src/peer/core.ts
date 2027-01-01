@@ -5,18 +5,17 @@
 import { BlobService, MemoryBlobStore, type MeshBlobs } from '../blobs.js';
 import { type ChannelProps, ChannelRegistry, MESSAGE_CHANNELS } from '../channels.js';
 import { HlcClock } from '../clock.js';
-import { Collection, type LocalWrite, type ModelDecl, type RemovedDoc, type ReportedOutcome, type StoreView, type ValidateContext, type WriteHandle, type WriteInfo, type WriteOutcome } from '../collection.js';
-import { ContainmentIndex, idInUse, type Place, type Position, type TreeApi } from '../containment.js';
-import { keyAfter, keyBefore, keyBetween, keysBetween } from '../fracIndex.js';
+import { Collection, type LocalWrite, type ModelDecl, type ReportedOutcome, type StoreView, type ValidateContext, type WriteHandle, type WriteInfo, type WriteOutcome } from '../collection.js';
+import { ContainmentIndex, idInUse, type Place } from '../containment.js';
 import { GRANT_MODEL, GRANT_RTYPE, type GrantDoc } from '../grant.js';
 import { grantOverlapsSubscription, GrantStore } from '../grants.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from '../home.js';
-import { Lazy, type StoredSibling } from '../lazy.js';
+import { Lazy } from '../lazy.js';
 import { MAILBOX_RTYPE, type Mailboxes, mailboxModel } from '../mailbox.js';
 import { compileModels, declarationHash, type ModelClass, modelOf, type ModelRead, sameModel } from '../model.js';
 import { deepEqual, deletePath, type FieldWrite, fieldWrites, flattenToLeaves, getPath, hasPath, pathAtOrAbove, setPath } from '../paths.js';
 import { type ComparisonStats, Repair, type Summed } from '../repair.js';
-import { addHash, type AppliedChange, type Creator, type DocState, docWrites, type LayerValue, type LayerWrite, withoutWrite } from '../replica.js';
+import { addHash, type AppliedChange, type Creator, type DocState, docWrites, type LayerValue, type LayerWrite } from '../replica.js';
 import { roundFloats, Shapes } from '../shapes.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from '../share.js';
 import { DirectRoutes, SIBLING_DEFAULTS, SiblingPairs } from '../siblings.js';
@@ -28,15 +27,20 @@ import type { AboveMsg, AckMsg, DocOp, DropMsg, GoneMsg, MeshMessage, OpEnvelope
 import { Access } from './access.js';
 import { PeerClocks } from './clocks.js';
 import { GrantDelivery } from './grants.js';
+import { Homes } from './homes.js';
 import { CollectionHost } from './host.js';
 import { Keys } from './keys.js';
 import { Links } from './links.js';
 import { Loading } from './loading.js';
 import { MailLinks } from './mail.js';
+import { Moves } from './moves.js';
+import { Ordering } from './order.js';
+import { Places } from './places.js';
+import { Removals } from './removals.js';
 import { Shares } from './shares.js';
-import type { AnyCollection, ExpiredAck, ForwardedAck, InSub, Interest, LivePlaces, MeshPeerConfig, MeshStatus, MeshSubscription, OpenBatch, OpenSet, OutSub, PendingAck, RemovedTree, SetEntry, Spot, TombPlace, UndoEntry, UndoGroup, UndoStep, Waiting } from './types.js';
+import type { AnyCollection, ExpiredAck, ForwardedAck, InSub, Interest, LivePlaces, MeshPeerConfig, MeshStatus, MeshSubscription, OpenBatch, OpenSet, OutSub, PendingAck, SetEntry, TombPlace, UndoGroup, Waiting } from './types.js';
 import { UndoLog } from './undo.js';
-import { besideKey, cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, grantsKey, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isStamp, isUnsave, LATE_ACK_GRACE, makeUndoEntry, MAX_LAST_HOMES, MAX_ORDER_KEY, newest, NO_UNIT_YET, parentsFirst, removalKey, SetRefused, settledStamp, SIBLING_TICK_MS, uuid, wholeWrites } from './util.js';
+import { cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, grantsKey, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isUnsave, LATE_ACK_GRACE, makeUndoEntry, newest, NO_UNIT_YET, parentsFirst, removalKey, SetRefused, SIBLING_TICK_MS, uuid, wholeWrites } from './util.js';
 import { MeshValue } from './value.js';
 
 export class Core {
@@ -65,10 +69,6 @@ export class Core {
   readonly grantStore: GrantStore;
   readonly signer: Signer;
   readonly keyRing: KeyRing;
-  /** Removed id → [id, ...ancestors] as they were at removal. The containment
-   *  index forgets a removed entity; grants scoped to a subtree still need to
-   *  know whether a tombstone falls inside it. */
-  readonly tombChains = new Map<string, string[]>();
   readonly links = new Map<string, PeerLink>();
   /** participant → admitted incoming subscriptions (what we fan out to them). */
   readonly inSubs = new Map<string, InSub[]>();
@@ -85,15 +85,6 @@ export class Core {
    *  waited for its answer: forgotten once none does (settleOwed). `gone`:
    *  its home had no such document, until it takes a write to it. */
   readonly owedDrops = new Map<string, 'gone' | 'unserved'>();
-  /** Subtrees whose removal this peer decided, by their root's id and the
-   *  removal's stamp (see removalKey): the persisted documents as they were,
-   *  for `restore` (undo). In memory only, oldest dropped first. */
-  readonly removedTrees = new Map<
-    string,
-    RemovedTree
-  >();
-  /** What `removedTrees` holds, by document. */
-  readonly removedBodies = new Map<string, Set<RemovedDoc>>();
   readonly pendingAcks = new Map<string, PendingAck>();
   readonly expiredAcks = new Map<string, ExpiredAck>();
   readonly statusObservers: ((s: MeshStatus) => void)[] = [];
@@ -101,12 +92,6 @@ export class Core {
   readonly repair: Repair;
   /** Legs not active yet (pending or waiting): what `noteTouched` marks. */
   readonly unsettledLegs = new Set<OutSub>();
-  /** Removed id → the home its tree ended at when it was removed (see
-   *  homeKey), beside `tombChains`. */
-  readonly tombHomes = new Map<string, string | undefined>();
-  /** Whose the documents were that are gone without a tombstone (see
-   *  `noteHome`), the last ones. */
-  readonly lastHomes = new Map<string, string>();
   /** Documents that came back from a removal here, or had a move without an
    *  ack refused → when. A writer below one may have let go of what it writes
    *  to (see answerUnacked). */
@@ -154,6 +139,11 @@ export class Core {
   readonly keyBook: Keys;
   readonly access: Access;
   readonly granting: GrantDelivery;
+  readonly homes: Homes;
+  readonly ordering: Ordering;
+  readonly places: Places;
+  readonly removals: Removals;
+  readonly moves: Moves;
 
   constructor(cfg: MeshPeerConfig) {
     this.cfg = cfg;
@@ -169,6 +159,11 @@ export class Core {
     this.keyBook = new Keys(this);
     this.access = new Access(this);
     this.granting = new GrantDelivery(this);
+    this.homes = new Homes(this);
+    this.ordering = new Ordering(this);
+    this.places = new Places(this);
+    this.removals = new Removals(this);
+    this.moves = new Moves(this);
     this.repair = this.newRepair();
     this.grantStore = new GrantStore(
       this.id,
@@ -206,7 +201,7 @@ export class Core {
         canRead: (p, rtype, id) =>
           this.access.grantorOfWrite(p, rtype, id) || this.access.readable(p, rtype, id),
         keeps: (p, rtype, id) => {
-          const home = this.homeKey(rtype, id);
+          const home = this.homes.homeKey(rtype, id);
           return home !== undefined && this.access.speaksFor(p, home);
         },
         now: () => this.now(),
@@ -634,7 +629,7 @@ export class Core {
       // its source hasn't said where that is (SubOkMsg.above).
       return (
         by.some((i) => i.sub.bounded) &&
-        this.homeKey(rtype, id) === undefined &&
+        this.homes.homeKey(rtype, id) === undefined &&
         grants.some((g) => g.types.includes(rtype))
       );
     };
@@ -734,7 +729,7 @@ export class Core {
     const ownServer = participantServer(this.id);
     // A root we don't hold yet can't be placed here: see subCovered.
     for (const g of this.access.receivedGrants()) {
-      if (this.isOwnParticipant(g.issuer) && g.issuer !== tabHome) continue;
+      if (this.homes.isOwnParticipant(g.issuer) && g.issuer !== tabHome) continue;
       if (tabHome !== undefined && g.issuer !== tabHome) continue;
       if (
         sub
@@ -944,7 +939,7 @@ export class Core {
     const failed = batch.parts.find((p) => p.failed !== undefined)?.failed;
     if (lost && failed !== undefined) return { refused: failed };
     return {
-      part: this.partOfHome(batch, known ?? this.deciderFor(col)),
+      part: this.partOfHome(batch, known ?? this.homes.deciderFor(col)),
       lost,
     };
   }
@@ -952,7 +947,7 @@ export class Core {
   /** The home of a document as a set's `decider`; of one just removed, the
    *  home it had. */
   partHome(rtype: string, id: string): string | undefined {
-    const home = this.homeOf(rtype, id) ?? this.knownHome(rtype, id);
+    const home = this.homes.homeOf(rtype, id) ?? this.homes.knownHome(rtype, id);
     return home === this.id ? 'self' : home;
   }
 
@@ -1065,8 +1060,8 @@ export class Core {
   closeSet(set: OpenSet): (() => void)[] {
     // Where the action left its documents: a later write of the set may have
     // changed who sits beside an earlier one.
-    for (const u of set.undos) u.end = this.spotOf(u.rtype, u.id);
-    this.spreadAfter(set);
+    for (const u of set.undos) u.end = this.ordering.spotOf(u.rtype, u.id);
+    this.ordering.spreadAfter(set);
     for (const s of set.settles) {
       if (s.undo) this.history.pushUndo(s.undo, s.undoGroup);
       s.resolve(s.outcome);
@@ -1094,7 +1089,7 @@ export class Core {
     const looseNow = () =>
       set.entries
         .filter((e) => e.pre.doc === undefined)
-        .flatMap((e) => this.unackedBelow(e.id).map((d) => ({ ...d, under: e })));
+        .flatMap((e) => this.removals.unackedBelow(e.id).map((d) => ({ ...d, under: e })));
     const had = new Map(
       looseNow().map((d) => [
         d.id,
@@ -1127,14 +1122,14 @@ export class Core {
       this.forgetDocs([{ rtype, id }]);
       if (!this.upstream)
         for (const p of had.get(id) ??
-          [...this.inSubs.keys()].filter((p) => this.isOwnParticipant(p)))
+          [...this.inSubs.keys()].filter((p) => this.homes.isOwnParticipant(p)))
           this.transmit(p, { t: 'drop', docs: [{ rtype, id }], refused: true });
     }
     for (const p of pending.reverse())
       p.resolve({ status: 'rejected', reason, current: p.col.get(p.id) });
     for (const s of set.settles) s.resolve({ status: 'rejected', reason });
     // Nothing went, so nothing is kept for an undo.
-    for (const key of set.kept.splice(0)) this.dropRemoved(key);
+    for (const key of set.kept.splice(0)) this.removals.dropRemoved(key);
     set.entries = [];
     set.settles = [];
     set.after = [];
@@ -1146,7 +1141,7 @@ export class Core {
    *  what another set of the batch wrote to the same documents (`others`). */
   takeOutWrite(p: PendingAck, others: readonly SetEntry[]): void {
     this.revertPending(p);
-    this.revertCarried(p.carried ?? []);
+    this.removals.revertCarried(p.carried ?? []);
     // What those go back to, if they are refused too, has changed.
     for (const o of others) {
       const w = o.opId === undefined ? undefined : this.pendingAcks.get(o.opId);
@@ -1157,9 +1152,9 @@ export class Core {
 
   /** Put a document back as it was before a write of a refused set. */
   restoreEntry(e: SetEntry, exact = false): void {
-    if (e.pre.doc !== undefined && this.idTaken(e.col, e.id, this.id)) return;
+    if (e.pre.doc !== undefined && this.places.idTaken(e.col, e.id, this.id)) return;
     const preChain = e.col.ancestorChain(e.id);
-    const moved = e.pre.place && this.beginMove(e.col.rtype, e.id, e.pre.place);
+    const moved = e.pre.place && this.moves.beginMove(e.col.rtype, e.id, e.pre.place);
     const restored = e.col.replica.restoreState(
       e.id,
       e.pre,
@@ -1183,12 +1178,12 @@ export class Core {
   ): void {
     const doc = col.replica.raw(id);
     const place = col.replica.placeOf(id);
-    if (doc !== undefined && place) this.indexUpsert(col.rtype, id, place);
+    if (doc !== undefined && place) this.places.indexUpsert(col.rtype, id, place);
     else {
-      if (unplace && this.index.rtypeOf(id) === col.rtype) this.indexRemove(id);
+      if (unplace && this.index.rtypeOf(id) === col.rtype) this.places.indexRemove(id);
       if (preTomb && col.replica.isTombstoned(id)) {
-        if (preTomb.chain) this.tombChains.set(id, preTomb.chain);
-        if (preTomb.hadHome) this.tombHomes.set(id, preTomb.home);
+        if (preTomb.chain) this.homes.tombChains.set(id, preTomb.chain);
+        if (preTomb.hadHome) this.homes.tombHomes.set(id, preTomb.home);
       }
     }
     if (col.cfg.mountOf) this.sharing.noteMount(col.rtype, id, doc);
@@ -1197,10 +1192,10 @@ export class Core {
 
   /** Where a removed `id` sits now (see TombPlace). */
   tombPlace(id: string): TombPlace | undefined {
-    const chain = this.tombChains.get(id);
-    const hadHome = this.tombHomes.has(id);
+    const chain = this.homes.tombChains.get(id);
+    const hadHome = this.homes.tombHomes.has(id);
     if (!chain && !hadHome) return undefined;
-    return { chain, home: this.tombHomes.get(id), hadHome };
+    return { chain, home: this.homes.tombHomes.get(id), hadHome };
   }
 
   /** Run `fn` once the set being committed on this peer is in (all of its
@@ -1378,964 +1373,23 @@ export class Core {
     return this.links.has(peerId);
   }
 
-  /** Where documents sit (see TreeApi). */
-  readonly tree: TreeApi = {
-    parentOf: (id) => this.index.parentRefOf(id) ?? null,
-    children: (id, rtype) => this.refs(this.index.childrenOf(id, rtype)),
-    subtree: (id) => this.refs(this.index.subtree(id)),
-    ancestors: (id) => {
-      const out: NodeRef[] = [];
-      const seen = new Set([id]);
-      for (
-        let p = this.index.parentRefOf(id);
-        p && !seen.has(p.id);
-        p = this.index.parentRefOf(p.id)
-      ) {
-        seen.add(p.id);
-        out.push(p);
-      }
-      return out;
-    },
-    isDescendant: (id, ancestorId) =>
-      this.index.isDescendant('', id, ancestorId),
-  };
-
-  refs(ids: string[]): NodeRef[] {
-    return ids.map((id) => ({ rtype: this.index.rtypeOf(id)!, id }));
-  }
-
-  idClash(rtype: string, id: string): string | undefined {
-    return this.index.clash(rtype, id);
-  }
-
-  /** Document `id` is to come back here (its removal was refused, say), but
-   *  one of another type took its id meanwhile, in another home: it stays away,
-   *  like any document whose id clashes. */
-  idTaken(col: AnyCollection, id: string, origin: string): boolean {
-    const other = this.index.clash(col.rtype, id);
-    if (other === undefined) return false;
-    console.error(`[mesh] not taken back: ${idInUse(col.rtype, id, other)}`);
-    col.forgetLocal(id, { origin, channel: col.baseOf(id) });
-    return true;
-  }
-
-  /** The home (reached through `senderId`) sent a document whose id one of
-   *  another type uses here, in the same tree: its word is that ours is not
-   *  there, a create of ours (or one we passed on) it is about to refuse.
-   *  Ours makes way at once: dropped, the home's document would be missing
-   *  here once the refusal took ours back. A clash with another home's
-   *  document stays one. */
-  yieldId(
-    senderId: string,
-    rtype: string,
-    id: string,
-    parent: NodeRef | null | undefined
-  ): void {
-    const other = this.index.clash(rtype, id);
-    const col = other === undefined ? undefined : this.collections.get(other);
-    if (!col || !parent) return;
-    const home = this.homeKey(col.rtype, id);
-    if (home === undefined || home === this.id) return;
-    if (home !== this.homeKey(parent.rtype, parent.id)) return;
-    if (this.hopToward(home) !== senderId) return;
-    this.announceDrops([{ col, id }], senderId);
-    col.forgetLocal(id, { origin: senderId, channel: col.baseOf(id) });
-    // Should the home accept ours after all (it removed its own meanwhile),
-    // the ack brings it back.
-    for (const p of this.pendingAcks.values())
-      if (p.col === col && p.id === id) p.yielded = true;
-  }
-
-  /** `id` goes (the home says so, or a write of ours is taken back) below a
-   *  document that an unanswered move of ours, or one we passed on, has below
-   *  `id`: the home will refuse that move. It makes way at once: in a loop, no
-   *  grant covers either document, and what the home sends about them would be
-   *  refused here. */
-  yieldMoves(id: string, parent: NodeRef | null | undefined): void {
-    const loop = (): Set<string> | undefined => {
-      const seen = new Set<string>();
-      let cur: string | null | undefined = parent?.id;
-      while (cur && !seen.has(cur)) {
-        seen.add(cur);
-        if (cur === id) return seen;
-        cur = this.index.parentOf(cur);
-      }
-      return undefined;
-    };
-    const moves = this.waitingMoves();
-    // One that goes back may close another loop, with one before it.
-    for (let on = loop(); on; on = loop()) {
-      const i = moves.findLastIndex((p) => on!.has(p.id));
-      if (i < 0) return;
-      const [p] = moves.splice(i, 1);
-      this.yieldMove(p);
-    }
-  }
-
-  /** Document `id` was only ever here: its create was refused. Unanswered
-   *  moves of ours below it will be too, and make way at once: below nothing,
-   *  no grant covers the document they moved. */
-  yieldMovesInto(id: string): void {
-    for (const p of this.waitingMoves().reverse())
-      if (p.write.place?.parent?.id === id) this.yieldMove(p);
-  }
-
-  /** Take an unanswered move back for now, at our subscribers too. */
-  yieldMove(p: Waiting): void {
-    const had = this.upstream ? [] : this.holders(p.col, p.id);
-    p.yielded = true;
-    this.revertPending(p);
-    this.restate(p.col, p.id, had);
-  }
-
-  /** Moves of ours, or passed on by us, that await their answer and show. */
-  waitingMoves(): Waiting[] {
-    return this.waiting().filter((p) => p.write.op === 'move' && !p.yielded);
-  }
-
   /** The writes that wait for their home's answer. */
   waiting(): Waiting[] {
     if (!this.pendingAcks.size && !this.forwardedAcks.size) return [];
     return [...this.pendingAcks.values(), ...this.forwardedAcks.values()];
   }
 
-  indexUpsert(rtype: string, id: string, place: Place): void {
-    const at = this.placement(rtype, id, place);
-    // (One that is awaited may have been placed ahead: placeUnstored.)
-    if (
-      this.unitsAwaited.has(id) ||
-      this.index.parentOf(id) !== at.parent?.id
-    )
-      this.unitsShift(id);
-    this.index.set(rtype, id, at.parent, at.order);
-    if (this.tombChains.delete(id)) this.shake(id);
-    this.tombHomes.delete(id);
-    if (rtype === SHARE_RTYPE) this.sharing.shareHeld(id);
-    this.mail?.changed();
-  }
-
-  /** Where this peer places document (rtype, id) whose writer placed it at
-   *  `place`: the root of a share this peer holds sits under its share
-   *  document (see share.ts); everything else where its writer put it. */
-  placement(rtype: string, id: string, place: Place): Place {
-    const shareId = this.sharing.shareByRoot.get(id);
-    if (shareId !== undefined && this.sharing.shareRoots.get(shareId)?.rtype === rtype)
-      return { parent: { rtype: SHARE_RTYPE, id: shareId }, order: '' };
-    return place;
-  }
-
-  /** Where a local write puts its document, or why it can't go there. A
-   *  held document stays where it is unless the write says otherwise. */
-  resolvePlace(
-    col: AnyCollection,
-    w: LocalWrite
-  ): Place | { refused: string } {
-    if (w.place) return w.place;
-    const held = col.replica.placeOf(w.id);
-    if (held && !w.at) return held;
-    const { at: end, before, after } = w.at ?? {};
-    if ([end, before, after].filter((x) => x !== undefined).length > 1)
-      return { refused: "two-positions: give one of 'at', 'before', 'after'" };
-    const sibling = before ?? after;
-    let parent: NodeRef | null | undefined = w.at?.parent;
-    if (sibling !== undefined) {
-      const at = this.index.parentRefOf(sibling);
-      if (!at || sibling === w.id || (parent && parent.id !== at.id))
-        return {
-          refused: `not-a-sibling: '${sibling}' is not a child of ${parent ? `${parent.rtype} '${parent.id}'` : 'any document here'}`,
-        };
-      parent ??= at;
-    }
-    parent ??= held?.parent ?? this.defaultParent(col.rtype);
-    if (!parent) return { parent: null, order: '' };
-    const ref = { rtype: parent.rtype, id: parent.id };
-    if (!this.isOrdered(col)) return { parent: ref, order: '' };
-    const where: Position =
-      before !== undefined
-        ? { before }
-        : after !== undefined
-          ? { after }
-          : (end ?? 'end');
-    return { parent: ref, order: this.orderAt(ref.id, w.id, where), where };
-  }
-
-  /** A document that names no parent goes under the writing peer's home
-   *  (Decided, user, 2026-12-30: a tab's own home for a tab). */
-  defaultParent(rtype: string): NodeRef | null {
-    return rtype === HOME_RTYPE ? null : { rtype: HOME_RTYPE, id: this.id };
-  }
-
-  isOrdered(col: AnyCollection): boolean {
-    return col.cfg.ordered !== false && col.stores;
-  }
-
-  /** The order key for `id` at position `where` among the children of
-   *  `parentId`: `key`, if it sorts there, else a new one. */
-  orderAt(
-    parentId: string,
-    id: string,
-    where: Position,
-    key?: string
-  ): string {
-    const stored = this.storedBeside(parentId, id, where);
-    const keyOf = (sib: string | undefined): string | null =>
-      (sib !== undefined &&
-        (this.index.orderOf(sib) || stored.find((s) => s.id === sib)?.order)) ||
-      null;
-    let lo: string | null = null;
-    let hi: string | null = null;
-    if (where === 'start') hi = keyOf(this.index.firstChild(parentId, id));
-    else if (where === 'end') lo = keyOf(this.index.lastChild(parentId, id));
-    else if ('before' in where) {
-      hi = keyOf(where.before);
-      lo = keyOf(
-        this.index.has(where.before) || hi === null
-          ? this.index.neighbours(where.before, id).prev
-          : this.index.around(parentId, hi, id).prev
-      );
-    } else {
-      lo = keyOf(where.after);
-      hi = keyOf(
-        this.index.has(where.after) || lo === null
-          ? this.index.neighbours(where.after, id).next
-          : this.index.around(parentId, lo, id).next
-      );
-    }
-    // Those that are only stored may be nearer.
-    const named =
-      typeof where === 'string'
-        ? undefined
-        : 'before' in where
-          ? where.before
-          : where.after;
-    for (const s of stored) {
-      if (s.id === named) continue;
-      if (where === 'start' || (named && 'after' in (where as object))) {
-        if ((lo === null || s.order > lo) && (hi === null || s.order < hi))
-          hi = s.order;
-      } else if ((hi === null || s.order < hi) && (lo === null || s.order > lo))
-        lo = s.order;
-    }
-    if (key && (lo === null || lo < key) && (hi === null || key < hi))
-      return key;
-    if (hi === null) return keyAfter(lo);
-    if (lo === null) return keyBefore(hi);
-    // Two siblings with one key (concurrent inserts, until the home spreads
-    // them): the nearest key there is.
-    return lo < hi ? keyBetween(lo, hi) : lo;
-  }
-
-  /** The siblings next to `where` below `parentId` that are in storage only,
-   *  as far as they are known now: told by the loader at once, or looked up
-   *  before the write was decided (`findBeside`). */
-  storedBeside(
-    parentId: string,
-    id: string,
-    where: Position
-  ): StoredSibling[] {
-    const found = this.lookBeside(parentId, id, where);
-    const list = Array.isArray(found)
-      ? found
-      : (this.beside.get(besideKey(parentId, id, where)) ?? []);
-    // What is in memory (or was removed there) is known better.
-    return list.filter(
-      (s) => s.order !== '' && s.id !== id && !this.index.has(s.id) &&
-        !this.tombChains.has(s.id)
-    );
-  }
-
-  /** What `findBeside` found, for the write that waited for it. */
-  readonly beside = new Map<string, StoredSibling[]>();
-
-  lookBeside(
-    parentId: string,
-    id: string,
-    where: Position
-  ): StoredSibling[] | Promise<StoredSibling[]> {
-    const { loader } = this.cfg;
-    const rtype = this.index.rtypeOf(parentId);
-    if (
-      !loader?.siblings ||
-      !rtype ||
-      this.lazyState.isComplete(parentId) ||
-      !this.mayHideChildren(rtype) ||
-      this.homeKey(rtype, parentId) !== this.id
-    )
-      return [];
-    return loader.siblings({ rtype, id: parentId }, where, id);
-  }
-
-  /** Can a document of `rtype` have children that aren't in memory? */
-  mayHideChildren(rtype: string): boolean {
-    for (const [t, m] of this.models)
-      if (
-        (m.parents ?? [HOME_RTYPE]).includes(rtype) &&
-        this.lazyState.affected(t)
-      )
-        return true;
-    return false;
-  }
-
-  /** Look the siblings up a write to `id` is to go beside, if that takes time
-   *  (see `storedBeside`). They are forgotten with the returned function. */
-  findBeside(
-    parentId: string,
-    id: string,
-    where: Position
-  ): Promise<() => void> | undefined {
-    const found = this.lookBeside(parentId, id, where);
-    if (Array.isArray(found)) return undefined;
-    const key = besideKey(parentId, id, where);
-    return found.then((list) => {
-      this.beside.set(key, list);
-      return () => {
-        if (this.beside.get(key) === list) this.beside.delete(key);
-      };
-    });
-  }
-
-  /** `env`, a create or move this peer decides as the home of the tree, says
-   *  where among its siblings the document goes; its order key is what its
-   *  writer made of those it sees. Where that key isn't right among all of
-   *  them, `env` with one that is (*inferred*: next to a sibling that is gone
-   *  from there by now, the writer's key stands).
-   *
-   *  The new place is stamped a hair above the write: it wins over the
-   *  writer's wherever that is shown already (`tellPlace`), and loses to
-   *  whatever its writer does next. */
-  settlePlace(col: AnyCollection, env: OpEnvelope): OpEnvelope {
-    if (!env.at?.where) return env;
-    const { parent, order, v, where } = env.at;
-    const at: Place = { parent, order, v };
-    const stamp = v ?? env.v;
-    const sibling =
-      typeof where === 'string'
-        ? undefined
-        : 'before' in where
-          ? where.before
-          : where.after;
-    if (
-      parent &&
-      stamp &&
-      this.isOrdered(col) &&
-      this.homeKey(parent.rtype, parent.id) === this.id &&
-      this.placeWins(col, env) &&
-      (sibling === undefined ||
-        (sibling !== env.id &&
-          (this.index.parentOf(sibling) === parent.id ||
-            this.storedBeside(parent.id, env.id, where).some(
-              (s) => s.id === sibling
-            ))))
-    ) {
-      at.order = this.orderAt(parent.id, env.id, where, order);
-      if (at.order !== order) at.v = settledStamp(stamp);
-    }
-    return { ...env, at };
-  }
-
-  /** This peer took `env` from `peer` with another order key than it came
-   *  with: tell it (everyone else hears of the write only now). */
-  tellPlace(peer: string, col: AnyCollection, env: OpEnvelope): void {
-    const at = env.at;
-    if (!at?.v || !isSettled(at)) return;
-    if (compareHLC(col.replica.placeOf(env.id)?.v ?? at.v, at.v) !== 0) return;
-    this.deliver(
-      {
-        ...this.snapshotEnv(col, 'move', env.id, undefined, at.v, this.id),
-        at,
-      },
-      new Set([peer])
-    );
-  }
-
-  /** The home gave a write of ours another order key (settlePlace): what undo
-   *  remembers of where that write put the document is that place now. */
-  noteSettled({ id, rtype, at }: OpEnvelope): void {
-    if (!at || !isSettled(at)) return;
-    const place: Place = { parent: at.parent, order: at.order, v: at.v };
-    const fix = (e: UndoEntry | UndoStep): void => {
-      if (!('id' in e) || e.id !== id || e.rtype !== rtype) return;
-      for (const k of ['from', 'to', 'end'] as const) {
-        const was = e[k]?.place.v;
-        if (was && compareHLC(settledStamp(was), at.v!) === 0)
-          e[k] = { ...e[k], place };
-      }
-    };
-    for (const g of [...this.history.undoStack, ...this.history.redoStack])
-      g.entries.forEach(fix);
-    for (const p of this.pendingAcks.values()) if (p.undo) fix(p.undo);
-  }
-
-  /** Why (rtype, id) can't be placed at `place`, if it can't: its id is
-   *  another type's, or its type may not sit there. With `live` (a write
-   *  that puts it there, not a restored or received state) also: the parent
-   *  is gone or sits below the document, or a held document would leave its
-   *  home's tree. */
-  placeRefusal(
-    col: AnyCollection,
-    id: string,
-    place: Place,
-    live?: LivePlaces
-  ): string | undefined {
-    if (col.cfg.abstract)
-      return `abstract: '${id}' has to be of a type that extends '${col.rtype}'`;
-    const other = this.index.clash(col.rtype, id);
-    if (other !== undefined) return idInUse(col.rtype, id, other);
-    const p = place.parent;
-    if (col.rtype === HOME_RTYPE)
-      return p ? 'parent-not-allowed: a home has no parent' : undefined;
-    const allowed = col.cfg.parents ?? [HOME_RTYPE];
-    if (!p || !allowed.includes(p.rtype))
-      return `parent-not-allowed: ${col.rtype} '${id}' can't sit under ${p ? `a ${p.rtype}` : 'nothing'} (allowed: ${allowed.join(', ')})`;
-    const actual = this.index.clash(p.rtype, p.id);
-    if (actual !== undefined)
-      return `parent-mismatch: '${p.id}' is a ${actual}, not a ${p.rtype}`;
-    if (!live) return undefined;
-    if (live.removed(p)) return `parent-removed: ${p.rtype} '${p.id}'`;
-    // What it takes along sits there too.
-    const on = [
-      live.base,
-      ...(live.base !== undefined && col.replica.has(id)
-        ? this.below(id).map((d) => d.col.baseOf(d.id))
-        : []),
-    ].flatMap((c) => (c === undefined ? [] : [this.channels.get(c)!]));
-    const saved = on.some((c) => c.persisted);
-    const sent = on.some((c) => !c.local);
-    const seen = new Set<string>();
-    for (
-      let cur: string | null | undefined = p.id;
-      cur && !seen.has(cur);
-      cur = live.parentOf?.(cur) ?? this.index.parentOf(cur)
-    ) {
-      if (cur === id)
-        return `cycle: ${p.rtype} '${p.id}' is below ${col.rtype} '${id}'`;
-      seen.add(cur);
-      const base =
-        live.baseOf?.(cur) ??
-        this.collections.get(this.index.rtypeOf(cur) ?? '')?.replica.baseOf(cur);
-      const above = base === undefined ? undefined : this.channels.get(base);
-      if (saved && above?.endsWithWriter)
-        return `parent-ends: '${cur}' goes with its creator, so a saved document can't be below it (save it first)`;
-      if (sent && above?.local)
-        return `parent-local: '${cur}' is on this peer only, so only local documents can be below it`;
-    }
-    // Only the home knows for sure what isn't in its tree. (Placed by an
-    // earlier op of the same set counts as held.)
-    if (
-      live.decides &&
-      p.rtype !== HOME_RTYPE &&
-      !this.collections.get(p.rtype)?.replica.has(p.id) &&
-      !live.parentOf?.(p.id)
-    )
-      return this.lazyState.needsLoad(p.rtype, p.id)
-        ? `incomplete: ${p.rtype} '${p.id}' is not loaded`
-        : `parent-unknown: ${p.rtype} '${p.id}'`;
-    if (!col.replica.has(id) && !live.parentOf?.(id)) return undefined;
-    const own = live.decides ? this.id : undefined;
-    const from = this.homeKey(col.rtype, id) ?? own;
-    const to = this.homeKey(p.rtype, p.id) ?? own;
-    if (from !== undefined && to !== undefined && from !== to)
-      return 'cross-home';
-    return undefined;
-  }
-
-  /** Was the document `p` names removed here? */
-  readonly isRemoved = (p: NodeRef): boolean =>
-    this.collections.get(p.rtype)?.replica.isTombstoned(p.id) ?? false;
-
-  // --- removing and restoring subtrees ----------------------------------------------
-  //
-  // A removal takes everything below the document. The writer sends one op;
-  // the home expands it to every document below, whatever its channel and
-  // whether or not the remover could see it, children first, and sends each
-  // subscriber the removals of what it was served. The writer, and a server
-  // that passes the write on, take what they hold at once and put it back if
-  // the home refuses. An undo asks the home to bring the subtree back.
-
-  /** What sits below `id`, parents first. Not below a share document: what
-   *  another home shares with this peer is only cached here. */
-  below(id: string): { col: AnyCollection; id: string }[] {
-    const out: { col: AnyCollection; id: string }[] = [];
-    const seen = new Set([id]);
-    const walk = (from: string[]): void => {
-      const next: string[] = [];
-      for (const p of from) {
-        if (this.index.rtypeOf(p) === SHARE_RTYPE) continue;
-        for (const c of this.index.childrenOf(p)) {
-          if (seen.has(c)) continue;
-          seen.add(c);
-          next.push(c);
-          const col = this.collections.get(this.index.rtypeOf(c)!);
-          if (col?.replica.has(c)) out.push({ col, id: c });
-        }
-      }
-      if (next.length) walk(next);
-    };
-    walk([id]);
-    return out;
-  }
-
-  /** What sits right below `id` that isn't saved. When `id` is gone
-   *  at the home, these are writes of ours it dropped without a word. (A
-   *  document with acks still there, and what is below it, gets a verdict of
-   *  its own.) */
-  unackedBelow(id: string): { rtype: string; id: string }[] {
-    const out: { rtype: string; id: string }[] = [];
-    const seen = new Set([id]);
-    const walk = (from: string): void => {
-      for (const c of this.index.childrenOf(from)) {
-        const col = this.collections.get(this.index.rtypeOf(c) ?? '');
-        if (seen.has(c) || !col?.stores) continue;
-        if (this.channels.get(col.baseOf(c))?.persisted) continue;
-        seen.add(c);
-        if (col.replica.has(c)) out.push({ rtype: col.rtype, id: c });
-        walk(c);
-      }
-    };
-    walk(id);
-    return out;
-  }
-
-  /** What is still held here below `id`, which is gone, and waits for no
-   *  answer. */
-  restBelow(id: string): { rtype: string; id: string }[] {
-    if (this.index.has(id)) return this.unackedBelow(id);
-    const out: { rtype: string; id: string }[] = [];
-    const seen = new Set([id]);
-    const walk = (from: string): void => {
-      for (const c of this.index.childrenOf(from)) {
-        const col = this.collections.get(this.index.rtypeOf(c) ?? '');
-        // What waits says itself where it and all below it go.
-        if (seen.has(c) || !col || this.isWaitedOn(col, c)) continue;
-        seen.add(c);
-        if (col.replica.has(c)) out.push({ rtype: col.rtype, id: c });
-        walk(c);
-      }
-    };
-    walk(id);
-    return out;
-  }
-
-  /** `id` and what sits below it, as a restore needs it: the persisted
-   *  documents (other values come back when their writer sets them). */
-  removedDocs(col: AnyCollection, id: string): RemovedDoc[] {
-    return [{ col, id }, ...this.below(id)].flatMap(({ col: c, id: d }) => {
-      const doc = c.replica.raw(d);
-      const place = c.replica.placeOf(d);
-      if (!doc || !place || !c.isSaved(d)) return [];
-      return [{ rtype: c.rtype, id: d, doc, place }];
-    });
-  }
-
-  /** Keep a removed subtree, and the blobs it refers to, for an undo; the
-   *  oldest goes. */
-  keepRemoved(key: string, tree: RemovedTree): void {
-    const trees = this.removedTrees;
-    this.dropRemoved(key);
-    trees.set(key, tree);
-    this.currentSet?.kept.push(key);
-    for (const d of tree.docs) {
-      const same = this.removedBodies.get(d.id);
-      if (same) same.add(d);
-      else this.removedBodies.set(d.id, new Set([d]));
-      this.mailing.noteBlobs(d.rtype, d.id);
-    }
-    if (trees.size > (this.cfg.undo?.keepRemoved ?? 1000))
-      this.dropRemoved(trees.keys().next().value!);
-  }
-
-  dropRemoved(key: string): void {
-    const docs = this.removedTrees.get(key)?.docs ?? [];
-    this.removedTrees.delete(key);
-    for (const d of docs) {
-      const same = this.removedBodies.get(d.id);
-      same?.delete(d);
-      if (!same?.size) this.removedBodies.delete(d.id);
-      this.mailing.noteBlobs(d.rtype, d.id);
-    }
-  }
-
-  /** This peer decided to remove `id`: keep the subtree for an undo, and
-   *  remove what sits below, as part of the open set. */
-  takeBelow(col: AnyCollection, id: string, v: HLC): void {
-    const docs = this.removedDocs(col, id);
-    const spot = this.spotOf(col.rtype, id);
-    if (spot && docs[0]?.id === id) {
-      const partial = this.lazyState.active && !this.lazyState.isComplete(id);
-      this.keepRemoved(removalKey(id, v), { spot, docs, partial });
-    }
-    const outer = this.removal;
-    this.removal = { id, v };
-    try {
-      for (const d of this.below(id).reverse()) {
-        this.localWrite(d.col, {
-          op: 'remove',
-          id: d.id,
-          channel: d.col.baseOf(d.id),
-          undo: false,
-          partOf: {},
-        });
-        if (this.currentSet?.failed !== undefined) return;
-      }
-    } finally {
-      this.removal = outer;
-    }
-  }
-
-  /** The removal whose documents are being removed (`takeBelow`). */
-  removal: { id: string; v: HLC } | undefined;
-
   /** PeerCore: what taps are told beside a change (see AppliedChange). */
   forTaps(c: AppliedChange<any>): Partial<AppliedChange<any>> {
     if (c.op === 'remove')
       return c.dropped || c.tombstoneCleared || c.cached || !c.v
         ? {}
-        : { removal: this.removal ?? { id: c.id, v: c.v } };
-    if (this.homeKey(c.rtype, c.id) === this.id) return {};
+        : { removal: this.removals.removal ?? { id: c.id, v: c.v } };
+    if (this.homes.homeKey(c.rtype, c.id) === this.id) return {};
     const share = [...this.index.chain(c.id)].find(
       (id) => this.index.rtypeOf(id) === SHARE_RTYPE
     );
     return { cached: true, ...(share === undefined ? {} : { share }) };
-  }
-
-  /** Have the storage say what a removal took, for an undo, if it may know
-   *  more than this peer has in memory. */
-  recall(ref: NodeRef, v: unknown): Promise<void> | undefined {
-    const { loader } = this.cfg;
-    if (!loader?.removed || !isStamp(v)) return undefined;
-    const key = removalKey(ref.id, v);
-    const had = this.removedTrees.get(key);
-    if (had && !had.partial) return undefined;
-    const run = async (): Promise<void> => {
-      const docs = await loader.removed!(ref, v);
-      const root = docs?.[0];
-      if (!docs || root?.id !== ref.id || root.rtype !== ref.rtype) return;
-      this.keepRemoved(key, { spot: had?.spot ?? { place: root.place }, docs });
-      const { parent } = root.place;
-      if (parent && parent.rtype !== HOME_RTYPE)
-        await this.loading.lazyFind([parent.rtype], parent.id);
-    };
-    return run();
-  }
-
-  /** Bring a removed subtree back, as part of the open set: its root at
-   *  `at`. What exists again by now, and what sat below something that can't
-   *  come back, stays out. */
-  bringBack(docs: readonly RemovedDoc[], at: Place, v?: HLC): void {
-    for (const [i, d] of docs.entries()) {
-      const col = this.collections.get(d.rtype);
-      if (!col?.stores || col.replica.has(d.id)) continue;
-      if (this.index.clash(d.rtype, d.id) !== undefined) continue;
-      const place = i === 0 ? at : d.place;
-      if (i > 0 && !this.index.has(place.parent?.id ?? '')) continue;
-      this.localWrite(col, {
-        op: 'upsert',
-        id: d.id,
-        data: d.doc,
-        channel: col.order.main!,
-        place: { parent: place.parent, order: place.order },
-        undo: false,
-        partOf: { v },
-      });
-      if (this.currentSet?.failed !== undefined) return;
-    }
-  }
-
-  /** The stamp of a write that is part of another: that one's `v`, unless
-   *  the document (or its tombstone) carries a newer one. */
-  partStamp(col: AnyCollection, id: string, v?: HLC): HLC {
-    const cur = col.replica.newestStamp(id);
-    return v && (!cur || compareHLC(v, cur) > 0) ? v : this.clock.tick();
-  }
-
-  /** Apply what a removal takes along (or a restore brings back) ahead of
-   *  the home's word, telling our own subscribers. */
-  applyCarried(
-    ops: {
-      op: 'upsert' | 'remove';
-      col: AnyCollection;
-      id: string;
-      doc?: unknown;
-      place?: Place;
-    }[],
-    v: HLC,
-    origin: string,
-    opts: { except?: string; envs?: Set<OpEnvelope> } = {}
-  ): SetEntry[] {
-    return ops.flatMap(({ op, col, id, doc, place }) => {
-      const channel = col.baseOf(id);
-      const entry: SetEntry = {
-        col,
-        id,
-        pre: col.replica.captureState(id),
-        channel,
-        unplace: !this.index.has(id),
-        preTomb: this.tombPlace(id),
-        stamp: v,
-      };
-      const before = this.holders(col, id);
-      const change = col.applyOp(
-        op,
-        id,
-        undefined,
-        doc,
-        v,
-        { origin, channel },
-        place
-      );
-      if (!change) return [];
-      entry.shown = before;
-      if (!this.upstream) {
-        const env = {
-          ...this.snapshotEnv(col, op, id, doc, v, origin),
-          ch: channel,
-          at: place,
-        };
-        opts.envs?.add(env);
-        const to = new Set(op === 'remove' ? before : this.holders(col, id));
-        to.delete(origin);
-        if (opts.except) to.delete(opts.except);
-        this.deliver(env, to);
-      }
-      return [entry];
-    });
-  }
-
-  /** The home refused a removal or a restore: undo what `applyCarried` did,
-   *  unless something newer was written since. Returns what was put back. */
-  revertCarried(carried: readonly SetEntry[]): SetEntry[] {
-    const out: SetEntry[] = [];
-    for (const e of [...carried].reverse()) {
-      if (!e.stamp) continue;
-      const pre = this.takeOut(e, e.stamp);
-      if (!pre) continue;
-      this.restoreEntry({ ...e, pre });
-      for (const u of e.under ?? []) {
-        if (u.op === 'layer') {
-          this.applyLayerEnv(e.col, u);
-          continue;
-        }
-        const change = e.col.applyOp(
-          u.op,
-          u.id,
-          u.path,
-          u.data,
-          u.v!,
-          { origin: u.origin, channel: u.ch, by: u.by },
-          u.at
-        );
-        if (change) this.safeTaps(e.col, change);
-      }
-      out.push(e);
-    }
-    return out;
-  }
-
-  /** The write `e`, stamped `stamp`, is taken back: the state the document
-   *  goes to, or undefined when nothing of it is left there. Unanswered
-   *  writes made on top of it no longer go back to what it wrote. */
-  takeOut(
-    e: Pick<SetEntry, 'col' | 'id' | 'pre' | 'unplace' | 'preTomb' | 'under'>,
-    stamp: HLC
-  ): SetEntry['pre'] | undefined {
-    const waiting = this.waiting().flatMap((p) => [p, ...(p.carried ?? [])]);
-    for (const o of waiting) {
-      if (o === e || o.col !== e.col || o.id !== e.id) continue;
-      const pre = withoutWrite(o.pre, e.pre, stamp);
-      if (!pre) continue;
-      o.pre = pre;
-      if (!('write' in o)) o.rebased = true;
-      if (pre === e.pre) {
-        o.unplace = e.unplace;
-        o.preTomb = e.preTomb;
-      }
-      if (e.under) o.under = [...e.under, ...(o.under ?? [])];
-    }
-    e.col.replica.unpark(e.id, stamp);
-    const now = e.col.replica.captureState(e.id);
-    return withoutWrite(now, e.pre, stamp) ?? undefined;
-  }
-
-  /** `env` arrived for a document that an unanswered removal (or restore)
-   *  took along here: keep it in case that is taken back. */
-  noteUnder(env: OpEnvelope): void {
-    const v = env.at?.v ?? env.v;
-    for (const w of this.waiting()) {
-      for (const e of w.carried ?? [])
-        if (e.id === env.id && e.col.rtype === env.rtype)
-          (e.under ??= []).push(env);
-      // What an unanswered field write goes back to: the document replaced
-      // under it (one with fields newer than that is left to the home).
-      if (
-        isFieldWrite(w) &&
-        w.id === env.id &&
-        env.op === 'upsert' &&
-        !env.path &&
-        env.v &&
-        env.data &&
-        compareHLC(env.v, w.stamp) < 0 &&
-        w.pre.root &&
-        compareHLC(env.v, w.pre.root) > 0 &&
-        ![...w.pre.paths.values()].some((p) => compareHLC(p, env.v!) > 0)
-      )
-        w.pre = {
-          ...w.pre,
-          doc: env.data as Record<string, unknown>,
-          root: env.v,
-          paths: new Map(),
-        };
-      // Where an unanswered move goes back to.
-      if (w.write.op !== 'move' || w.id !== env.id || !env.at || !v) continue;
-      const was = w.pre.place?.v;
-      if (compareHLC(v, w.stamp) < 0 && (!was || compareHLC(v, was) > 0))
-        w.pre = {
-          ...w.pre,
-          place: { parent: env.at.parent, order: env.at.order, v },
-        };
-    }
-  }
-
-  /** The home took our removal of `id`. What it had moved out from below
-   *  before that (we heard, but hid it) is still there: show it. Or, where
-   *  another unanswered removal hides what it is below now, leave it to that
-   *  one's answer. */
-  showSpared(id: string, carried: readonly SetEntry[]): SetEntry[] {
-    const byId = new Map(carried.map((e) => [e.id, e]));
-    const nowBelow = (e: SetEntry): NodeRef | null | undefined => {
-      let place = e.pre.place;
-      for (const u of e.under ?? []) {
-        const v = u.at?.v ?? u.v;
-        if (u.at && v && (!place?.v || compareHLC(v, place.v) > 0))
-          place = { ...u.at, v };
-      }
-      return place?.parent;
-    };
-    /** What outside of the removed subtree `e` is in, or below, now. */
-    const outside = (e: SetEntry, seen = new Set<string>()): NodeRef | null => {
-      const p = nowBelow(e);
-      if (!p || p.id === id || seen.has(e.id)) return null;
-      const up = byId.get(p.id);
-      return up ? outside(up, seen.add(e.id)) : p;
-    };
-    const show: SetEntry[] = [];
-    const leave = new Map<{ carried?: SetEntry[] }, SetEntry[]>();
-    for (const e of carried) {
-      const p = e.id !== id && outside(e);
-      if (!p) continue;
-      if (p.rtype === HOME_RTYPE || this.index.has(p.id)) {
-        show.push(e);
-        continue;
-      }
-      const other = this.waiting().find(
-        (w) =>
-          w.carried?.some((c) => c.id === p.id) ||
-          (w.write.op === 'remove' && w.id === p.id)
-      );
-      if (other) leave.set(other, [...(leave.get(other) ?? []), e]);
-    }
-    // Children first, like the rest.
-    for (const [w, es] of leave) w.carried = [...es, ...(w.carried ?? [])];
-    return this.revertCarried(show);
-  }
-
-  /** Our write was refused, or never answered: put back the document and
-   *  what the write carried along. Returns what tells our subscribers, to
-   *  call once the document is as the home says. */
-  takeBack(p: Waiting, at?: Place, except?: string): () => void {
-    // What a removal took along is listed children first; they are told of a
-    // document after the one it sits under.
-    const all = [p, ...[...(p.carried ?? [])].reverse()].map((e) => ({
-      col: e.col,
-      id: e.id,
-      had: [...this.holders(e.col, e.id), ...(e.shown ?? [])],
-      // Its writer goes back to what it had: not what came since.
-      except:
-        !('write' in e) && (e.under?.length || e.rebased) ? undefined : except,
-    }));
-    this.revertPending(p, at);
-    this.revertCarried(p.carried ?? []);
-    return () => {
-      for (const e of all) this.restate(e.col, e.id, e.had, e.except);
-      if (p.write.op !== 'remove' || this.upstream) return;
-      // What came below them while they were away, nobody has.
-      const known = new Set(all.map((e) => e.id));
-      for (const { col, id } of this.below(p.id))
-        if (!known.has(id)) this.restate(col, id);
-    };
-  }
-
-  /** A `restore` this peer issues (undo of a removal), its place checked. */
-  writeRestore(
-    col: AnyCollection,
-    w: LocalWrite,
-    set: OpenSet,
-    decider: string,
-    reject: (reason: string) => WriteHandle,
-    unplace: () => void
-  ): WriteHandle {
-    if (col.replica.has(w.id)) return reject('exists');
-    if (decider === 'self') {
-      const docs =
-        this.removedTrees.get(removalKey(w.id, w.data))?.docs ?? w.docs;
-      if (!docs?.length) return reject('not-restorable');
-      unplace();
-      this.bringBack(docs, w.place!);
-      if (set.failed !== undefined)
-        return done({ status: 'rejected', reason: set.failed });
-      const outcome: WriteOutcome = { status: 'acked' };
-      return {
-        ack: new Promise((resolve) => set.settles.push({ resolve, outcome })),
-      };
-    }
-    if (!this.hopToward(decider)) return reject('authority-offline');
-    const server = participantServer(decider);
-    const grants = this.access.receivedGrants().filter(
-      (g) => g.issuer === decider || g.issuer === server
-    );
-    if (!this.access.allows(grants, col.rtype, w.id, 'create')) return reject('denied');
-    const v = this.clock.tick();
-    const opId = uuid();
-    const env = this.envelope(col, w, v, opId);
-    set.envs.add(env);
-    const hop = this.hopToward(decider)!;
-    this.towardDecider.set(env, hop);
-    this.deliver(env, new Set([hop]));
-    unplace();
-    // Shown here at once as this peer knew it, a hair older than the home's
-    // answer, which stamps the root `v` and may know more.
-    const mine = { ...v, n: '' };
-    const carried = this.applyCarried(
-      (w.docs ?? []).flatMap((d, i) => {
-        const c = this.collections.get(d.rtype);
-        if (!c || c.replica.has(d.id) || this.index.clash(d.rtype, d.id))
-          return [];
-        const place = i === 0 ? w.place! : d.place;
-        return [{ op: 'upsert' as const, col: c, id: d.id, doc: d.doc, place }];
-      }),
-      mine,
-      this.id,
-      { envs: set.envs }
-    );
-    const [root, ...rest] = carried;
-    if (!root) return reject('not-restorable');
-    set.entries.push({ ...root, opId }, ...rest);
-    return {
-      ack: this.awaitAck(opId, {
-        col,
-        id: w.id,
-        hop,
-        stamp: mine,
-        pre: root.pre,
-        unplace: root.unplace,
-        preTomb: root.preTomb,
-        carried: rest,
-        write: {
-          op: 'restore',
-          data: w.data,
-          meta: { origin: this.id, channel: w.channel },
-        },
-      }),
-    };
   }
 
   /** An `unsave` this peer issues (undo of a save). Its home says what
@@ -2356,7 +1410,7 @@ export class Core {
         ack: new Promise((resolve) => set.settles.push({ resolve, outcome })),
       };
     }
-    const hop = this.hopToward(decider);
+    const hop = this.homes.hopToward(decider);
     if (!hop) return reject('authority-offline');
     if (!this.access.grantorOfWrite(decider, col.rtype, w.id)) return reject('denied');
     const opId = uuid();
@@ -2405,7 +1459,7 @@ export class Core {
     const direct = this.links.has(by);
     if (ends && !former && by !== this.id && by !== origin && !direct) {
       // Its creator is gone, and it would have gone along.
-      this.takeBelow(col, id, v);
+      this.removals.takeBelow(col, id, v);
       this.localWrite(col, {
         op: 'remove',
         id,
@@ -2415,7 +1469,7 @@ export class Core {
       });
       return this.currentSet?.failed;
     }
-    if (ends && this.below(id).some((d) => d.col.isSaved(d.id)))
+    if (ends && this.removals.below(id).some((d) => d.col.isSaved(d.id)))
       return `parent-ends: '${id}' would go with its creator, and saved documents lie below it`;
     let writes = req.writes;
     const pre = col.replica.captureState(id);
@@ -2515,347 +1569,6 @@ export class Core {
     });
   }
 
-  // --- moves ----------------------------------------------------------------------
-  //
-  // A move carries a whole subtree somewhere else, and with it what grants and
-  // subscriptions cover. Everyone who was served the moved document and still
-  // is gets the move itself; who no longer is, is told to forget the
-  // subtree's documents (DropMsg); who newly is, gets them whole. The mover
-  // cleans up after itself once the home took the move (forgetLeft).
-
-  /** PeerCore: before (rtype, id) goes to `place`. When that changes its
-   *  parent here: what to call once it is there, to tell the observers and
-   *  subscribers of what it carries along. */
-  beginMove(
-    rtype: string,
-    id: string,
-    place: Place
-  ): ((change: AppliedChange<any>) => void) | undefined {
-    const from = this.index.parentOf(id);
-    const to = this.placement(rtype, id, place).parent;
-    if (from === undefined || !to || from === to.id) return undefined;
-    const ids = this.index.subtree(id);
-    const refs = this.refs(ids);
-    const above = new Set(this.tree.ancestors(id).map((a) => a.id));
-    const was = this.servedAmong(ids);
-    return (change) => {
-      if (this.index.parentOf(id) === from) return; // a newer move stands
-      this.lazyState.moved(id);
-      const now = new Set(this.tree.ancestors(id).map((a) => a.id));
-      const changed = new Set(
-        [...above, ...now].filter((a) => above.has(a) !== now.has(a))
-      );
-      this.notifyLater(() => {
-        for (const d of ids.slice(1)) {
-          const t = this.index.rtypeOf(d);
-          if (t) this.collections.get(t)?.notifyCarried(d, changed, change);
-        }
-      });
-      const heard = this.servedAmong([id]);
-      const serve = () => this.serveMoved(refs, was, heard);
-      // Without an ack it stands even if the set it is in is refused.
-      if (this.collections.get(rtype)?.isSaved(id)) this.afterCommit(serve);
-      else this.afterTx(serve);
-    };
-  }
-
-  /** Which of `ids` each subscriber is served: subscribed, and readable. An
-   *  endpoint (a tab) serves only its own home. */
-  servedAmong(ids: readonly string[]): Map<string, Set<string>> {
-    const out = new Map<string, Set<string>>();
-    if (!this.inSubs.size) return out;
-    const docs = ids.flatMap((id) => {
-      const rtype = this.index.rtypeOf(id);
-      const col = rtype ? this.collections.get(rtype) : undefined;
-      if (!col?.replica.has(id) || this.isLocal(col, id)) return [];
-      if (this.upstream && this.homeKey(col.rtype, id) !== this.id) return [];
-      return [{ col, id }];
-    });
-    for (const [peer, subs] of this.inSubs) {
-      if (!this.links.has(peer) || this.routes.isSibling(peer)) continue;
-      const mine = docs.filter(
-        ({ col, id }) =>
-          subs.some(
-            (s) =>
-              this.selects(s.sub, col.rtype, id)
-          ) && this.access.readable(peer, col.rtype, id)
-      );
-      out.set(peer, new Set(mine.map((d) => d.id)));
-    }
-    return out;
-  }
-
-  /** The documents `refs` moved: bring each subscriber from what it was
-   *  served (`was`) to what it is served now. One removed since, in the same
-   *  set, was removed where the move put it: who isn't served there (`heard`:
-   *  who is) hears of it here only. */
-  serveMoved(
-    refs: readonly NodeRef[],
-    was: Map<string, Set<string>>,
-    heard: Map<string, Set<string>>
-  ): void {
-    // And what the same set created below them after the move: it went out
-    // before the documents it sits under.
-    const seen = new Set(refs.map((r) => r.id));
-    const more = this.refs(this.index.subtree(refs[0].id));
-    refs = [...refs, ...more.filter((r) => !seen.has(r.id))];
-    const ids = refs.map((r) => r.id);
-    this.tellAbove(refs);
-    const now = this.servedAmong(ids);
-    this.txScope(() => {
-      for (const [peer, is] of now) {
-        const had = was.get(peer) ?? new Set();
-        const docs = refs.filter(
-          ({ id }) =>
-            had.has(id) &&
-            !is.has(id) &&
-            (this.index.has(id) || !heard.get(peer)?.size)
-        );
-        if (docs.length) this.transmit(peer, { t: 'drop', docs });
-        for (const id of ids)
-          if (is.has(id) && !had.has(id)) this.sendWhole(id, peer);
-      }
-    });
-  }
-
-  /** Send `peer` a held document as it is here: value, place and stamps. */
-  sendWhole(id: string, peer: string): void {
-    const col = this.collections.get(this.index.rtypeOf(id) ?? '');
-    const v = col?.replica.rootStamp(id);
-    if (!col || !v) return;
-    const doc = col.replica.raw(id);
-    const to = new Set([peer]);
-    this.deliver(
-      {
-        ...this.snapshotEnv(col, 'upsert', id, doc, v, this.id),
-        at: col.replica.placeOf(id),
-      },
-      to
-    );
-    for (const [path, pv] of Object.entries(col.replica.pathStampsOf(id) ?? {}))
-      this.deliver(
-        this.snapshotEnv(col, 'fields', id, fieldAt(doc, path), pv, this.id),
-        to
-      );
-    this.sendLayers(col, id, peer);
-  }
-
-  /** The home took our move of `id` away from `from`: forget what of its
-   *  subtree a subscription of ours covered there and none covers now. */
-  forgetLeft(id: string, from: NodeRef | null | undefined): void {
-    if (!from || this.index.parentOf(id) === from.id) return;
-    const covered = this.coveredNow();
-    const pending = this.pendingKeys();
-    const roots = [...this.interests.values(), ...this.granting.tabHomes.values()];
-    const out = this.refs(this.index.subtree(id)).filter(({ rtype, id: d }) => {
-      const col = this.collections.get(rtype);
-      if (!col || this.isKept(col, d, pending) || covered(rtype, d))
-        return false;
-      return roots.some(
-        ({ sub }) =>
-          sub.types.includes(rtype) &&
-          (!sub.root ||
-            sub.root.id === from.id ||
-            this.isDescendantOrWas(from.rtype, from.id, sub.root.id))
-      );
-    });
-    if (out.length) this.forgetDocs(out);
-  }
-
-  /** Where (rtype, id) sits, by its neighbours too (see Spot). */
-  spotOf(rtype: string, id: string): Spot | undefined {
-    const place = this.collections.get(rtype)?.replica.placeOf(id);
-    return place && { place, ...this.index.neighbours(id) };
-  }
-
-  /** The place that puts `id` back at `spot`: as it was, or, where the
-   *  siblings got other keys since, next to the same ones. */
-  placeAt(id: string, spot: Spot): Place {
-    const { parent, order } = spot.place;
-    const key = (sib: string | undefined): string | undefined =>
-      sib !== undefined && this.index.parentOf(sib) === parent?.id
-        ? this.index.orderOf(sib)
-        : undefined;
-    const lo = key(spot.prev);
-    const hi = key(spot.next);
-    if (
-      !parent ||
-      order === '' ||
-      ((lo === undefined || lo < order) && (hi === undefined || order < hi))
-    )
-      return { parent, order };
-    const where: Position =
-      lo !== undefined ? { after: spot.prev! } : { before: spot.next! };
-    return { parent, order: this.orderAt(parent.id, id, where), where };
-  }
-
-  /** Does (rtype, id) still sit at `spot`: under the same parent, by the
-   *  same key or between the same siblings? */
-  sitsAt(rtype: string, id: string, spot: Spot): boolean {
-    const cur = this.spotOf(rtype, id);
-    return (
-      cur?.place.parent?.id === spot.place.parent?.id &&
-      (cur?.place.order === spot.place.order ||
-        (cur?.prev === spot.prev && cur?.next === spot.next))
-    );
-  }
-
-  /** The set being closed put documents among siblings: where an order key
-   *  has grown long, or is a sibling's too, set it right (rebalance) once
-   *  the set is out. The home of the tree does it. */
-  spreadAfter(set: OpenSet): void {
-    const due = new Set<string>();
-    for (const { col, id } of set.entries) {
-      const parent = this.index.parentOf(id);
-      if (!parent || due.has(parent) || !this.crowded(id)) continue;
-      if (this.deciderFor(col, id) === 'self') due.add(parent);
-    }
-    for (const p of due) set.after.push(() => this.rebalance(p));
-  }
-
-  crowded(id: string): boolean {
-    const key = this.index.orderOf(id);
-    if (!key) return false;
-    if (key.length > MAX_ORDER_KEY) return true;
-    const { prev, next } = this.index.neighbours(id);
-    return [prev, next].some(
-      (s) => s !== undefined && this.index.orderOf(s) === key
-    );
-  }
-
-  /** Set the order keys right among the children of `parentId`, keeping their
-   *  order. Siblings that share a key: all but the first get one right above
-   *  it, so appends still on their way, keyed after it, stay last. A key grown
-   *  long: all get short, even keys. Not anybody's action: off the undo
-   *  stack. */
-  rebalance(parentId: string): void {
-    // Keys of siblings that are only in storage can't be seen.
-    if (this.lazyState.active && !this.lazyState.isComplete(parentId)) return;
-    const kids = this.refs(this.index.childrenOf(parentId)).flatMap((k) => {
-      const order = this.index.orderOf(k.id);
-      return order && k.rtype !== SHARE_RTYPE ? [{ ...k, order }] : [];
-    });
-    const keys = new Map<string, string>();
-    if (kids.some((k) => k.order.length > MAX_ORDER_KEY)) {
-      let key: string | null = null;
-      for (const { id } of kids) keys.set(id, (key = keyAfter(key)));
-    } else
-      for (let i = 0, j; i < kids.length; i = j) {
-        const { order } = kids[i];
-        for (j = i + 1; j < kids.length && kids[j].order === order; ) j++;
-        if (j === i + 1) continue;
-        const next = kids[j]?.order;
-        const top = keyAfter(order);
-        const room = keysBetween(
-          order,
-          next !== undefined && next < top ? next : top,
-          j - i - 1
-        );
-        room.forEach((key, n) => keys.set(kids[i + 1 + n].id, key));
-      }
-    if (!keys.size) return;
-    this.batch(() => {
-      for (const { rtype, id, order } of kids) {
-        const key = keys.get(id);
-        const col = this.collections.get(rtype);
-        const parent = col?.replica.placeOf(id)?.parent;
-        if (!col || !parent || key === undefined || key === order) continue;
-        this.localWrite(col, {
-          op: 'move',
-          id,
-          channel: col.baseOf(id),
-          place: { parent, order: key },
-          undo: false,
-        });
-      }
-    });
-  }
-
-  noteRemoved(id: string, chain: string[]): void {
-    // The home, worked out while the index still places the document (a
-    // hydrated tombstone has no place: homeKey walks its chain instead).
-    const rtype = this.index.rtypeOf(id);
-    // Removed already: where it sat then is known.
-    if (chain.length < 2 && this.tombChains.has(id)) return;
-    if (rtype !== undefined) this.tombHomes.set(id, this.homeKey(rtype, id));
-    this.tombChains.set(id, chain);
-  }
-
-  /** @internal The chain (`id` first) a removed document had when it was
-   *  removed; empty if none is recorded. */
-  removedChainOf(id: string): readonly string[] {
-    return this.tombChains.get(id) ?? [];
-  }
-
-  /** Containment check that also places tombstoned ids where they were:
-   *  `childId` itself, or the first removed id on its way up (a document
-   *  placed under a parent removed a moment ago, in the same set). */
-  readonly isDescendantOrWas = (
-    rtype: string,
-    childId: string,
-    ancestorId: string
-  ): boolean => {
-    if (this.index.isDescendant(rtype, childId, ancestorId)) return true;
-    const seen = new Set<string>();
-    let cur: string | null | undefined = childId;
-    while (cur && !seen.has(cur)) {
-      seen.add(cur);
-      const up = this.index.parentOf(cur);
-      const chain = up ? undefined : this.tombChains.get(cur);
-      if (chain) {
-        if (chain.slice(cur === childId ? 1 : 0).includes(ancestorId))
-          return true;
-        // It goes on at the server of a participant's home, or above a parent
-        // this peer isn't shown.
-        const top = chain[chain.length - 1];
-        return (
-          top !== undefined && this.index.isDescendant(rtype, top, ancestorId)
-        );
-      }
-      cur = up;
-    }
-    return false;
-  };
-
-  indexRemove(id: string, only?: string): void {
-    // What it leaves below nothing is to be compared, too.
-    for (const c of this.index.childrenOf(id)) {
-      const t = this.index.rtypeOf(c);
-      if (t !== undefined) this.repair.touched(t, c);
-    }
-    const rtype = this.index.rtypeOf(id);
-    if (only !== undefined && rtype !== undefined && rtype !== only) return;
-    if (rtype !== undefined) this.noteHome(id, this.homeKey(rtype, id) ?? this.lastHome(id));
-    this.unplace(id);
-  }
-
-  /** Remember whose `id` was, now that it goes: what is still here below it
-   *  is theirs. */
-  noteHome(id: string, home: string | undefined): void {
-    if (home === undefined) return;
-    this.lastHomes.delete(id);
-    this.lastHomes.set(id, home);
-    if (this.lastHomes.size > MAX_LAST_HOMES)
-      this.lastHomes.delete(this.lastHomes.keys().next().value!);
-  }
-
-  /** Take `id` out of the index. */
-  unplace(id: string): void {
-    const rtype = this.index.rtypeOf(id);
-    if (rtype !== undefined) this.unitsShift(id);
-    this.index.remove(id);
-    if (rtype === SHARE_RTYPE) this.sharing.shareGone(id);
-    this.mail?.changed();
-  }
-
-  /** PeerCore: is this peer the home of (rtype, id)? Its tree ends at this
-   *  peer's home — or at no home this peer can find (an orphan, e.g. a
-   *  child applied before its parent), which counts as ours. */
-  isOwnHome(rtype: string, id: string): boolean {
-    const h = this.homeKey(rtype, id);
-    return h === undefined || h === this.id;
-  }
-
   /** PeerCore: a stamped change to (rtype, id) was applied here. Each leg
    *  not active yet whose subscription selects it notes it (OutSub.touched). */
   noteTouched(rtype: string, id: string): void {
@@ -2864,21 +1577,6 @@ export class Core {
     for (const leg of this.unsettledLegs)
       if (leg.sub === NO_UNIT_YET || this.selects(leg.sub, rtype, id, true))
         leg.touched.add(key);
-  }
-
-  /** @internal Place a document the replica does not hold (an unstored one,
-   *  or a create not applied yet) where its op puts it. An id another type
-   *  uses is left alone. Returns whether this call created the entry: only
-   *  then may the caller take it out again. A removed document's recorded
-   *  place (tombChains, tombHomes) stays: the write may lose to its
-   *  tombstone, and that tombstone must still sit where it was (applying the
-   *  write clears it, through indexUpsert). */
-  placeUnstored(rtype: string, id: string, place: Place): boolean {
-    if (this.index.clash(rtype, id) !== undefined) return false;
-    const fresh = !this.index.has(id);
-    const at = this.placement(rtype, id, place);
-    this.index.set(rtype, id, at.parent, at.order);
-    return fresh;
   }
 
   /** The committed document a write would leave behind, or undefined when
@@ -2986,126 +1684,6 @@ export class Core {
     return server === this.id ? undefined : server;
   }
 
-  /** The home of the tree document (rtype, id) sits in: the id of the
-   *  `home` document its ancestor chain ends at, or — for a subtree another
-   *  home shared with this peer, placed under its share document — that
-   *  share's `home` (the walk stops at the share; see share.ts). Undefined
-   *  when the chain ends elsewhere: at a parent this peer does not hold that
-   *  isn't a home (a shared root whose share document is not here yet), at
-   *  a root that isn't a home, or at a document the index doesn't hold. A
-   *  participant's home is not walked on to its server here (that hop counts
-   *  for grant coverage only). */
-  homeOf(rtype: string, id: string): string | undefined {
-    let cur = id;
-    let curType: string | undefined = rtype;
-    const seen = new Set<string>();
-    for (;;) {
-      if (curType === HOME_RTYPE) return cur;
-      if (seen.has(cur)) return undefined;
-      seen.add(cur);
-      const p = this.index.has(cur)
-        ? this.index.parentRefOf(cur)
-        : this.aboveUnheld(cur);
-      if (!p) return undefined;
-      if (p.rtype === HOME_RTYPE) return p.id;
-      if (p.rtype === SHARE_RTYPE) {
-        const share = this.sharing.shareDoc(p.id);
-        if (share) return share.home;
-      }
-      cur = p.id;
-      curType = this.index.rtypeOf(p.id) ?? p.rtype;
-    }
-  }
-
-  /** Who decides a committed write to (col, id): 'self' or a peer address.
-   *  It is the home of the document's tree (`homeOf`), a short-lived one (a
-   *  tab's) included: a tab decides its own home tree, its presence there;
-   *  a subtree another home shared with us is decided by that home. With no
-   *  home found, and with no `id` (what `canWrite()` asks): a participant's
-   *  server, else this peer. */
-  deciderFor(col: Collection<any>, id?: string): string {
-    const fallback = this.upstream ?? 'self';
-    if (id === undefined) return fallback;
-    const h =
-      this.homeOf(col.rtype, id) ??
-      (this.upstream ? undefined : this.knownHome(col.rtype, id));
-    if (h === undefined) return fallback;
-    return h === this.id ? 'self' : h;
-  }
-
-  /** The home of a document that is gone here, sits below something that is,
-   *  or whose create waits for its home. */
-  knownHome(rtype: string, id: string): string | undefined {
-    const home = this.homeKey(rtype, id);
-    if (home !== undefined) return home;
-    for (const f of this.forwardedAcks.values())
-      if (f.id === id && f.col.rtype === rtype) return f.home;
-    return undefined;
-  }
-
-  /** The home a document this peer holds (or held: a tombstone) belongs to,
-   *  for what this peer keeps and drops: the home its tree ends at
-   *  (`homeOf`). For a removed document, the home recorded when it was
-   *  removed, or found from the ancestors it had: the first one held here
-   *  (a share document among them names the home), else the top of the
-   *  chain, where a tree ends at its home (*inferred*: a hydrated tombstone
-   *  whose home this peer does not hold). Undefined when no home is
-   *  known. */
-  homeKey(rtype: string, id: string): string | undefined {
-    if (this.index.has(id)) {
-      const home = this.homeOf(rtype, id);
-      if (home !== undefined) return home;
-      // Below something that is gone here: what that was in.
-      const seen = new Set<string>();
-      let up: NodeRef | null | undefined = { rtype, id };
-      while (up && this.index.has(up.id) && !seen.has(up.id)) {
-        seen.add(up.id);
-        up = this.index.parentRefOf(up.id);
-      }
-      return up && !this.index.has(up.id) ? this.homeKey(up.rtype, up.id) : undefined;
-    }
-    if (this.hiddenAbove.has(id)) return this.homeOf(rtype, id);
-    if (this.tombHomes.has(id)) return this.tombHomes.get(id);
-    const ancestors = (this.tombChains.get(id) ?? []).slice(1);
-    for (const a of ancestors) {
-      const t = this.index.rtypeOf(a);
-      if (t === SHARE_RTYPE) {
-        const share = this.sharing.shareDoc(a);
-        if (share) return share.home;
-      }
-      if (t !== undefined) return this.homeOf(t, a);
-    }
-    return ancestors[ancestors.length - 1];
-  }
-
-  /** Whose `id` was, by the nearest above it that is gone (see `noteHome`). */
-  lastHome(id: string): string | undefined {
-    const seen = new Set<string>();
-    let up: string | null | undefined = id;
-    while (up && this.index.has(up) && !seen.has(up)) {
-      seen.add(up);
-      up = this.index.parentRefOf(up)?.id;
-    }
-    return up ? this.lastHomes.get(up) : undefined;
-  }
-
-  /** Is `peer` one of this server's own participants? */
-  isOwnParticipant(peer: string): boolean {
-    return peer !== this.id && participantServer(peer) === this.id;
-  }
-
-  /** The link a write to `decider` goes out on, or undefined when it can't
-   *  be reached (or this peer decides it). Writes travel hop by hop toward
-   *  their decider: a tab reaches another server's home through its own. */
-  hopToward(decider: string, exclude?: string): string | undefined {
-    return decider === 'self' ? undefined : this.nextHop(decider, exclude);
-  }
-
-  /** PeerCore: can a write to `decider` leave this peer right now? */
-  reachable(decider: string): boolean {
-    return decider === 'self' || this.hopToward(decider) !== undefined;
-  }
-
   get inSet(): boolean {
     return this.currentSet !== null;
   }
@@ -3140,7 +1718,7 @@ export class Core {
         sub,
         rtype,
         id,
-        was ? this.isDescendantOrWas : this.index.isDescendant
+        was ? this.homes.isDescendantOrWas : this.index.isDescendant
       ) &&
       (!sub.bounded || !this.lazyBetween(rtype, id, sub.root!.id))
     );
@@ -3157,7 +1735,7 @@ export class Core {
     let cur: string | null | undefined = id;
     for (;;) {
       const up: string | null | undefined =
-        this.index.parentOf(cur) ?? this.tombChains.get(cur)?.[1];
+        this.index.parentOf(cur) ?? this.homes.tombChains.get(cur)?.[1];
       if (!up || up === root || seen.has(up)) return false;
       seen.add(up);
       if (isLazy(this.index.rtypeOf(up) ?? this.removedType(up))) return true;
@@ -3259,7 +1837,7 @@ export class Core {
       out.push({ rtype, id });
       cur = up;
     }
-    const home = this.homeOf(cur.rtype, cur.id);
+    const home = this.homes.homeOf(cur.rtype, cur.id);
     if (home !== undefined) out.push({ rtype: HOME_RTYPE, id: home });
     return out;
   }
@@ -3364,7 +1942,7 @@ export class Core {
       // Another home's stay as that says.
       if (
         chain.some(({ rtype, id }) => {
-          const is = this.homeKey(rtype, id);
+          const is = this.homes.homeKey(rtype, id);
           return is !== undefined && is !== home.id && !this.access.speaksFor(from, is);
         })
       )
@@ -3383,12 +1961,12 @@ export class Core {
     const refs = [...moved].flatMap((id) =>
       this.index.has(id)
         ? []
-        : this.index.childrenOf(id).flatMap((c) => this.refs(this.index.subtree(c)))
+        : this.index.childrenOf(id).flatMap((c) => this.places.refs(this.index.subtree(c)))
     );
-    const was = this.servedAmong(refs.map((r) => r.id));
+    const was = this.moves.servedAmong(refs.map((r) => r.id));
     for (const [id, up] of put) this.hiddenAbove.set(id, up);
     this.tellHidden(() => true);
-    if (refs.length) this.serveMoved(refs, was, new Map());
+    if (refs.length) this.moves.serveMoved(refs, was, new Map());
   }
 
   typesNamed(sub: UnitRequest): string[] {
@@ -3411,8 +1989,8 @@ export class Core {
   toSubscribe(rtypes: string[], id: string, below: boolean): string[] {
     const held = this.index.rtypeOf(id);
     // (Of a removed one, whoever serves it says when it is back.)
-    if (held !== undefined ? !below : this.tombChains.has(id)) return [];
-    if (held !== undefined && this.homeKey(held, id) === this.id) return [];
+    if (held !== undefined ? !below : this.homes.tombChains.has(id)) return [];
+    if (held !== undefined && this.homes.homeKey(held, id) === this.id) return [];
     return rtypes.filter(
       (t) =>
         this.lazyState.onDemand(t) &&
@@ -3458,9 +2036,9 @@ export class Core {
     return (
       this.lazyState.onDemand(rtype) &&
       !this.lazyState.loads(rtype) &&
-      !this.isOwnParticipant(from) &&
+      !this.homes.isOwnParticipant(from) &&
       env.origin !== this.id &&
-      this.homeKey(rtype, id) !== this.id &&
+      this.homes.homeKey(rtype, id) !== this.id &&
       !this.isSubscribed(rtype, id)
     );
   }
@@ -3478,7 +2056,7 @@ export class Core {
     if (this.closed || w.hydrateV || !this.lazyState.onDemand(rtype)) return;
     if (this.lazyState.loads(rtype)) return;
     if (!this.index.has(id) && w.op !== 'restore') return;
-    if (this.homeKey(rtype, id) === this.id) return;
+    if (this.homes.homeKey(rtype, id) === this.id) return;
     if (this.isLocal(this.collections.get(rtype)!, id)) return;
     if (!this.isSubscribed(rtype, id)) this.units.want({ rtype, id }, []);
   }
@@ -3504,7 +2082,7 @@ export class Core {
     const up = env.at?.parent;
     const type = up && this.index.rtypeOf(up.id);
     if (!type || this.collections.get(env.rtype)?.cfg.lazy) return;
-    if (this.index.has(env.id) || this.tombChains.has(env.id)) return;
+    if (this.index.has(env.id) || this.homes.tombChains.has(env.id)) return;
     this.askAgain(from, type, up.id);
   }
 
@@ -3514,7 +2092,7 @@ export class Core {
   missedInUnit(from: string, env: OpEnvelope): void {
     const id = this.index.has(env.id) ? env.id : env.at?.parent?.id;
     const type = id === undefined ? undefined : this.index.rtypeOf(id);
-    if (id === undefined || !type || this.homeKey(type, id) !== undefined) return;
+    if (id === undefined || !type || this.homes.homeKey(type, id) !== undefined) return;
     for (const { sub, above, legs } of this.interests.values()) {
       const leg = legs.get(from);
       if (!leg || !sub.bounded || !this.selects(sub, type, id)) continue;
@@ -3528,7 +2106,7 @@ export class Core {
     for (const leg of [...this.outSubs.values()]) {
       const { root } = leg.sub;
       if (!leg.missed || !root) continue;
-      if (this.homeKey(root.rtype, root.id) === undefined) continue;
+      if (this.homes.homeKey(root.rtype, root.id) === undefined) continue;
       this.dropLeg(leg, true);
       this.reconcileInterest(leg.interest);
     }
@@ -3564,7 +2142,7 @@ export class Core {
     if (
       interest.request.unit &&
       root &&
-      this.homeKey(root.rtype, root.id) === leg.peer
+      this.homes.homeKey(root.rtype, root.id) === leg.peer
     )
       this.unplaceUnit(interest);
     this.unitAnswered(interest);
@@ -3642,7 +2220,7 @@ export class Core {
         if (
           rtype !== undefined
             ? this.selects(i.sub, rtype, ref)
-            : this.tombChains.has(ref)
+            : this.homes.tombChains.has(ref)
         )
           continue;
         for (const leg of [...i.legs.values()]) this.dropLeg(leg, true);
@@ -3768,7 +2346,7 @@ export class Core {
             (w.at ?? w.place)?.parent ??
               this.index.parentRefOf(before ?? after ?? '') ??
               (w.op === 'upsert' && !w.path && !this.index.has(w.id)
-                ? this.defaultParent(col.rtype)
+                ? this.ordering.defaultParent(col.rtype)
                 : undefined),
             w.place
               ? w.place.where
@@ -3870,19 +2448,19 @@ export class Core {
       const at =
         w.op === 'move' && !held
           ? { refused: `not-found: ${col.rtype} '${w.id}'` }
-          : this.resolvePlace(col, w);
+          : this.ordering.resolvePlace(col, w);
       const why =
         'refused' in at
           ? at.refused
-          : this.placeRefusal(
+          : this.places.placeRefusal(
               col,
               w.id,
               at,
               w.hydrateV || (at === held && !promotes)
                 ? undefined
                 : {
-                    decides: this.deciderFor(col, w.id) === 'self',
-                    removed: this.isRemoved,
+                    decides: this.homes.deciderFor(col, w.id) === 'self',
+                    removed: this.places.isRemoved,
                     base: w.channel,
                   }
             );
@@ -3893,19 +2471,19 @@ export class Core {
       }
       w = { ...w, place: at as Place };
       if (!col.replica.has(w.id))
-        placed = this.placeUnstored(col.rtype, w.id, w.place!);
+        placed = this.places.placeUnstored(col.rtype, w.id, w.place!);
       // Settled here and now, unless another home decides.
       const { parent, order, where } = w.place!;
-      if (where && this.deciderFor(col, w.id) === 'self')
+      if (where && this.homes.deciderFor(col, w.id) === 'self')
         w.place = { parent, order };
     }
     const unplace = () => {
-      if (placed) this.indexRemove(w.id);
+      if (placed) this.places.indexRemove(w.id);
     };
     // A write that may bring a removed document back clears its recorded
     // place: kept to put back if the write is taken back.
     const preTomb = set ? this.tombPlace(w.id) : undefined;
-    const decider = this.deciderFor(col, w.id);
+    const decider = this.homes.deciderFor(col, w.id);
     // A refused write of a set refuses the set (see batch).
     const reject = (reason: string, current?: unknown): WriteHandle => {
       unplace();
@@ -3925,7 +2503,7 @@ export class Core {
         );
     }
     if (w.op === 'restore')
-      return this.writeRestore(col, w, set!, decider, reject, unplace);
+      return this.removals.writeRestore(col, w, set!, decider, reject, unplace);
     if (w.op === 'unsave')
       return this.writeUnsave(col, w, set!, decider, reject);
 
@@ -3973,7 +2551,7 @@ export class Core {
 
     if (guarded && decider !== 'self') {
       const had = col.replica.has(w.id);
-      if (!this.hopToward(decider)) return reject('authority-offline');
+      if (!this.homes.hopToward(decider)) return reject('authority-offline');
       // Nobody let us make this write: it would never leave this peer.
       // (Who issues a grant of our server, it decides by what we hold.)
       if (
@@ -3989,8 +2567,8 @@ export class Core {
       !w.hydrateV &&
       !w.partOf &&
       col.replica.has(w.id);
-    const docs = takes ? this.removedDocs(col, w.id) : undefined;
-    const removedFrom = takes ? this.spotOf(col.rtype, w.id) : undefined;
+    const docs = takes ? this.removals.removedDocs(col, w.id) : undefined;
+    const removedFrom = takes ? this.ordering.spotOf(col.rtype, w.id) : undefined;
     const removal = takes ? this.clock.tick() : undefined;
     if (takes && decider === 'self') {
       // An unsaved one is no part of the set, which may be refused already:
@@ -3998,7 +2576,7 @@ export class Core {
       const outer = this.currentSet;
       if (!set) this.currentSet = null;
       try {
-        this.takeBelow(col, w.id, removal!);
+        this.removals.takeBelow(col, w.id, removal!);
       } finally {
         this.currentSet = outer;
       }
@@ -4010,12 +2588,12 @@ export class Core {
     const v =
       w.hydrateV ??
       (w.partOf
-        ? this.partStamp(col, w.id, w.partOf.v)
+        ? this.removals.partStamp(col, w.id, w.partOf.v)
         : (removal ?? this.clock.tick()));
     const carried =
       takes && guarded && decider !== 'self'
-        ? this.applyCarried(
-            this.below(w.id)
+        ? this.removals.applyCarried(
+            this.removals.below(w.id)
               .reverse()
               .map((d) => ({ op: 'remove' as const, ...d })),
             v,
@@ -4052,7 +2630,7 @@ export class Core {
         }
       : undefined;
     const from = loggable && !promotes
-      ? (removedFrom ?? this.spotOf(col.rtype, w.id))
+      ? (removedFrom ?? this.ordering.spotOf(col.rtype, w.id))
       : undefined;
 
     // For removes, routing/ancestry must be resolved before the index entry dies.
@@ -4075,7 +2653,7 @@ export class Core {
           col.rtype,
           w.id,
           { doc: before, spot: from },
-          { doc: col.replica.raw(w.id), spot: this.spotOf(col.rtype, w.id) }
+          { doc: col.replica.raw(w.id), spot: this.ordering.spotOf(col.rtype, w.id) }
         )
       : undefined;
     if (undoEntry && wasUnsaved) undoEntry.unsaved = wasUnsaved;
@@ -4144,7 +2722,7 @@ export class Core {
       ack: this.awaitAck(opId!, {
         col,
         id: w.id,
-        hop: this.hopToward(decider)!,
+        hop: this.homes.hopToward(decider)!,
         stamp: v,
         pre: pre!,
         undo: undoEntry,
@@ -4198,7 +2776,7 @@ export class Core {
         rtype: env.rtype,
         id: env.id,
       });
-    if (!env.ack && this.deciderFor(col, env.id) === 'self') {
+    if (!env.ack && this.homes.deciderFor(col, env.id) === 'self') {
       // Never here, and its writer is told so (tellIfGone): nothing to say.
       if (
         cameFrom(senderId, env) &&
@@ -4234,7 +2812,7 @@ export class Core {
    *  while there was no document count now, and nobody else has them. */
   tellParked(col: AnyCollection, id: string): void {
     if (this.upstream || !col.replica.pathStampsOf(id)) return;
-    for (const p of this.holders(col, id)) this.sendWhole(id, p);
+    for (const p of this.holders(col, id)) this.moves.sendWhole(id, p);
   }
 
   shake(id: string): void {
@@ -4302,7 +2880,7 @@ export class Core {
       this.holders(col, env.id).includes(peer)
     ) {
       this.shake(env.id);
-      this.sendWhole(env.id, peer);
+      this.moves.sendWhole(env.id, peer);
     }
   }
 
@@ -4462,7 +3040,7 @@ export class Core {
     const kept = (env: OpEnvelope) => {
       const k =
         env.op === 'restore'
-          ? this.removedTrees.get(removalKey(env.id, env.data))
+          ? this.removals.removedTrees.get(removalKey(env.id, env.data))
           : undefined;
       return k?.docs[0].rtype === env.rtype ? k : undefined;
     };
@@ -4474,7 +3052,7 @@ export class Core {
         if (!col || !ch) return [];
         const arrived = env;
         const back = kept(env);
-        if (back) env = { ...env, at: this.placeAt(env.id, back.spot) };
+        if (back) env = { ...env, at: this.ordering.placeAt(env.id, back.spot) };
         // Saved here since its writer moved or removed it.
         if ((env.op === 'move' || env.op === 'remove') && col.isSaved(env.id))
           env = { ...env, ch: col.baseOf(env.id) };
@@ -4573,7 +3151,7 @@ export class Core {
       const { col, env } = it;
       if (it.provisional || col.replica.has(env.id)) return;
       if (env.op !== 'upsert' && env.op !== 'restore') return;
-      if (isPlace(env.at) && this.placeUnstored(env.rtype, env.id, env.at)) {
+      if (isPlace(env.at) && this.places.placeUnstored(env.rtype, env.id, env.at)) {
         provisional.push(env.id);
         it.provisional = true;
       }
@@ -4587,7 +3165,7 @@ export class Core {
         const k = `${p.rtype}\0${p.id}`;
         return staged.has(k)
           ? staged.get(k) === undefined
-          : this.isRemoved(p);
+          : this.places.isRemoved(p);
       },
     };
     // Restated before the provisional places go: a create that a forwarder
@@ -4597,14 +3175,14 @@ export class Core {
       // Nobody awaits a verdict: news of what was decided elsewhere. What we
       // can't take of it must not cost us the rest.
       if (items.length > 1 && !items.some((it) => it.guarded)) {
-        for (const id of provisional) this.unplace(id);
+        for (const id of provisional) this.places.unplace(id);
         return items.flatMap((it) => this.applyTx(senderId, [it.arrived]));
       }
       for (const it of items) this.missedInUnit(senderId, it.env);
       for (const it of items) place(it);
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
       for (const { col, env } of items) this.layersAgain(col, env.id, senderId);
-      for (const id of provisional) this.unplace(id);
+      for (const id of provisional) this.places.unplace(id);
       const told = new Set<string>();
       for (const { col, env, decider: d } of items) {
         if (!env.ack && !cameFrom(senderId, env)) continue;
@@ -4637,18 +3215,18 @@ export class Core {
     let decider: string | undefined;
     for (const it of items) {
       if (it.env.op === 'upsert' || it.env.op === 'restore')
-        this.yieldId(senderId, it.env.rtype, it.env.id, it.env.at?.parent);
+        this.places.yieldId(senderId, it.env.rtype, it.env.id, it.env.at?.parent);
       place(it);
-      it.decider = this.deciderFor(it.col, it.env.id);
+      it.decider = this.homes.deciderFor(it.col, it.env.id);
       // Below something forgotten here: the home of where it goes now.
       const to = it.env.at?.parent;
       const toCol = to && this.collections.get(to.rtype);
       if (
         toCol &&
         it.decider === 'self' &&
-        this.homeKey(it.env.rtype, it.env.id) === undefined
+        this.homes.homeKey(it.env.rtype, it.env.id) === undefined
       )
-        it.decider = this.deciderFor(toCol, to.id);
+        it.decider = this.homes.deciderFor(toCol, to.id);
       if (!it.guarded) continue;
       if (decider === undefined) decider = it.decider;
       else if (decider !== it.decider) return refuse('cross-home');
@@ -4671,7 +3249,7 @@ export class Core {
         it.guarded ||
         it.decider !== 'self' ||
         !this.keyBook.isSigned(it.arrived) ||
-        this.homeKey(it.env.rtype, it.env.id) !== this.id
+        this.homes.homeKey(it.env.rtype, it.env.id) !== this.id
       )
         continue;
       const why = this.keyBook.unproven([it.arrived]);
@@ -4751,7 +3329,7 @@ export class Core {
         const moves = this.placeWins(col, env);
         const why =
           (moves || (promotes && env.op === 'upsert')) &&
-          this.placeRefusal(
+          this.places.placeRefusal(
             col,
             env.id,
             to,
@@ -4869,7 +3447,7 @@ export class Core {
     // the writer's chosen hop refuses, so a peer that got the write as a
     // subscriber never nacks it).
     if (decider !== undefined && !decides) {
-      const hop = this.hopToward(decider, senderId);
+      const hop = this.homes.hopToward(decider, senderId);
       const origin = items.find((it) => it.guarded)?.env.origin;
       if (
         !hop &&
@@ -4903,7 +3481,7 @@ export class Core {
         for (const it of items) {
           const { col, data } = it;
           const env = (it.env =
-            it.decider === 'self' ? this.settlePlace(col, it.env) : it.env);
+            it.decider === 'self' ? this.ordering.settlePlace(col, it.env) : it.env);
           // Observed op by op, as they apply: a correction's fresh stamp then
           // sits between the op it corrects and the ones after it, as it
           // would had the ops come one by one.
@@ -4911,11 +3489,11 @@ export class Core {
           if (env.at?.v) this.clock.observe(env.at.v);
           if (env.op === 'restore') {
             // Its place is taken by the documents themselves.
-            if (it.provisional) this.unplace(env.id);
+            if (it.provisional) this.places.unplace(env.id);
             it.provisional = false;
             const { docs, spot } = kept(env)!;
             // Beside its siblings as the set's earlier ops left them.
-            this.bringBack(docs, this.placeAt(env.id, spot), env.v);
+            this.removals.bringBack(docs, this.ordering.placeAt(env.id, spot), env.v);
             it.back = docs
               .filter((d) => this.collections.get(d.rtype)?.replica.has(d.id))
               .map((d) => ({ rtype: d.rtype, id: d.id }));
@@ -4939,7 +3517,7 @@ export class Core {
             const at = col.replica.rootStamp(env.id);
             // Not when the document was written again since.
             if (at && compareHLC(env.v!, at) > 0)
-              this.takeBelow(col, env.id, env.v!);
+              this.removals.takeBelow(col, env.id, env.v!);
             if (set.failed !== undefined) throw new SetRefused(set.failed);
           }
           if (env.op === 'remove')
@@ -5028,14 +3606,14 @@ export class Core {
             : {}),
         });
       if (!change) {
-        if (it.provisional) this.unplace(env.id);
+        if (it.provisional) this.places.unplace(env.id);
         if (env.op === 'remove')
           this.layersBefore(senderId, col, env, it.preRecipients);
         else if (env.op === 'upsert') this.layersAgain(col, env.id, senderId);
         // Written again since: its remover let go of all it knew of it,
         // the place too, which may be newer than that write.
         if (lost && this.holders(col, env.id).includes(senderId))
-          this.sendWhole(env.id, senderId);
+          this.moves.sendWhole(env.id, senderId);
         this.answerUnacked(senderId, it);
         continue;
       }
@@ -5061,7 +3639,7 @@ export class Core {
       );
       if (env.op === 'upsert') this.layersAfter(col, env.id);
       if (it.fresh) this.tellParked(col, env.id);
-      this.tellPlace(senderId, col, env);
+      this.ordering.tellPlace(senderId, col, env);
       this.answerUnacked(senderId, it);
     }
     queue();
@@ -5084,19 +3662,19 @@ export class Core {
   ): void {
     const { col, data } = it;
     const env =
-      it.decider === 'self' ? this.settlePlace(col, it.env) : it.env;
+      it.decider === 'self' ? this.ordering.settlePlace(col, it.env) : it.env;
     this.clock.observe(env.v!);
     if (env.at?.v) this.clock.observe(env.at.v);
-    this.noteUnder(env);
-    this.noteSettled(env);
-    if (env.at && !it.guarded) this.yieldMoves(env.id, env.at.parent);
+    this.removals.noteUnder(env);
+    this.ordering.noteSettled(env);
+    if (env.at && !it.guarded) this.places.yieldMoves(env.id, env.at.parent);
     const hop =
-      it.decider === 'self' ? undefined : this.hopToward(it.decider, senderId);
+      it.decider === 'self' ? undefined : this.homes.hopToward(it.decider, senderId);
     if (it.guarded && hop) return this.passOn(senderId, it, hop);
     if (hop && it.arrived.sig) this.passAsSent(senderId, col, env, it.arrived);
     if (env.op === 'restore') {
       // Only the home knows what comes back: it sends us the documents.
-      if (it.provisional) this.unplace(env.id);
+      if (it.provisional) this.places.unplace(env.id);
       return;
     }
     if (env.state) {
@@ -5111,15 +3689,15 @@ export class Core {
       });
       this.owedDrops.delete(`${env.rtype}\0${env.id}`);
       // An unanswered removal of ours still hides it.
-      if (it.provisional && !col.replica.has(env.id)) this.unplace(env.id);
+      if (it.provisional && !col.replica.has(env.id)) this.places.unplace(env.id);
       return this.restate(col, env.id, had, senderId);
     }
     if (
       env.op === 'remove' &&
       !it.guarded &&
-      this.homeOf(col.rtype, env.id) === this.id
+      this.homes.homeOf(col.rtype, env.id) === this.id
     )
-      this.takeBelow(col, env.id, env.v!);
+      this.removals.takeBelow(col, env.id, env.v!);
     const preRecipients =
       env.op === 'remove'
         ? this.recipients(col, env.id)
@@ -5131,7 +3709,7 @@ export class Core {
     const anew = !it.guarded && col.replica.isTombstoned(env.id);
     const fresh = env.op === 'upsert' && !col.replica.has(env.id);
     if (fresh && this.isStray(senderId, env)) {
-      if (it.provisional) this.unplace(env.id);
+      if (it.provisional) this.places.unplace(env.id);
       return;
     }
     const wasUnder = this.index.parentRefOf(env.id);
@@ -5146,7 +3724,7 @@ export class Core {
     );
     if (change) this.startBeat();
     if (!change) {
-      if (it.provisional) this.unplace(env.id);
+      if (it.provisional) this.places.unplace(env.id);
       if (env.op === 'remove') this.layersBefore(senderId, col, env, preRecipients);
       if (env.op === 'move') this.movedInUnheld(senderId, env);
       // Its writer moved it on meanwhile, and still has to hear (noteSettled).
@@ -5164,7 +3742,7 @@ export class Core {
     // Of one that isn't persisted, its home may not have heard yet, and says
     // what goes along: some of it may have been moved out there.
     if (env.op === 'remove' && !it.guarded && this.channels.get(env.ch)!.persisted)
-      this.forgetDocs(this.unackedBelow(env.id), { except: senderId });
+      this.forgetDocs(this.removals.unackedBelow(env.id), { except: senderId });
     // Non-deciding peers persist remote committed state through taps too
     // (the symmetric-mount case); failures here can't nack, so they log.
     try {
@@ -5189,10 +3767,10 @@ export class Core {
       this.restate(col, env.id, undefined, senderId);
     // Nor has anyone what sat below it while it was away.
     if (fresh && !this.upstream)
-      for (const d of this.below(env.id)) this.restate(d.col, d.id);
+      for (const d of this.removals.below(env.id)) this.restate(d.col, d.id);
     if (anew && change.op === 'upsert' && it.decider === 'self')
       this.placeAnew(col, env.id);
-    if (it.decider === 'self') this.tellPlace(senderId, col, env);
+    if (it.decider === 'self') this.ordering.tellPlace(senderId, col, env);
     // (Below a parent we aren't shown, we can't tell which unit it is in.)
     const up = env.op === 'move' ? env.at?.parent?.rtype : undefined;
     if (
@@ -5200,7 +3778,7 @@ export class Core {
       this.access.receivedGrants().some((g) => g.rights.read && g.types.includes(up)) &&
       this.isStray(senderId, env)
     )
-      this.forgetLeft(env.id, wasUnder);
+      this.moves.forgetLeft(env.id, wasUnder);
     this.answerUnacked(senderId, it);
   }
 
@@ -5251,13 +3829,13 @@ export class Core {
         !this.standsHere(col, env.id, env.at!))
     ) {
       w.yielded = env.op !== 'restore';
-      if (it.provisional) this.unplace(env.id);
+      if (it.provisional) this.places.unplace(env.id);
       this.forwardAck(env.ack!, w);
       return this.deliver(env, new Set([hop]));
     }
     if (env.op === 'remove') {
-      w.carried = this.applyCarried(
-        this.below(env.id)
+      w.carried = this.removals.applyCarried(
+        this.removals.below(env.id)
           .reverse()
           .map((d) => ({ op: 'remove' as const, ...d })),
         v,
@@ -5293,7 +3871,7 @@ export class Core {
     w.shown = [...(before ?? []), ...this.holders(col, env.id)];
     this.forwardAck(env.ack!, w);
     if (!change) {
-      if (it.provisional) this.unplace(env.id);
+      if (it.provisional) this.places.unplace(env.id);
       return this.deliver(env, new Set([hop]));
     }
     this.safeTaps(col, change);
@@ -5311,7 +3889,7 @@ export class Core {
     arrived: OpEnvelope
   ): void {
     // (After a sleep, the timer that renews it may not have run yet.)
-    if (this.isOwnParticipant(env.origin) && this.keyBook.stateKey(env.origin))
+    if (this.homes.isOwnParticipant(env.origin) && this.keyBook.stateKey(env.origin))
       this.keyBook.sendKeys();
     this.keyBook.asSent.set(env, {
       ...arrived,
@@ -5326,9 +3904,9 @@ export class Core {
     const p = place.parent;
     return (
       (!p || p.rtype === HOME_RTYPE || this.index.has(p.id)) &&
-      this.placeRefusal(col, id, place, {
+      this.places.placeRefusal(col, id, place, {
         decides: false,
-        removed: this.isRemoved,
+        removed: this.places.isRemoved,
       }) === undefined
     );
   }
@@ -5359,7 +3937,7 @@ export class Core {
         // Below something that is gone here, no grant covers it: where the
         // source has it counts.
         (!!parent &&
-          this.homeOf(env.rtype, env.id) === undefined &&
+          this.homes.homeOf(env.rtype, env.id) === undefined &&
           this.access.isSourceFor(senderId, env.rtype, env.id, parent)))
     )
       return true;
@@ -5369,17 +3947,17 @@ export class Core {
     // came from elsewhere.
     if (
       senderId !== env.origin &&
-      this.isOwnParticipant(env.origin) &&
+      this.homes.isOwnParticipant(env.origin) &&
       !(env.ack
-        ? this.deciderFor(col, env.id) === 'self'
+        ? this.homes.deciderFor(col, env.id) === 'self'
         : this.keyBook.isSigned(env) &&
-          this.homeKey(env.rtype, env.id) === this.id)
+          this.homes.homeKey(env.rtype, env.id) === this.id)
     )
       return false;
     // Grants: only its own participants issue for a home, and by what they hold
     // (applyTx, once what the write leaves is known).
     if (env.rtype === GRANT_RTYPE) {
-      const at = exists ? this.homeKey(env.rtype, env.id) : parent?.id;
+      const at = exists ? this.homes.homeKey(env.rtype, env.id) : parent?.id;
       if (at !== this.id || participantServer(env.origin) !== this.id)
         return false;
       if (env.op === 'restore' || env.op === 'unsave') return false;
@@ -5590,7 +4168,7 @@ export class Core {
   ): void {
     const left = gone
       .filter((d) => !this.index.has(d.id))
-      .flatMap((d) => this.below(d.id))
+      .flatMap((d) => this.removals.below(d.id))
       .filter((d) => this.isLoose(d.col.rtype, d.id))
       .map((d) => ({ rtype: d.col.rtype, id: d.id }));
     if (left.length) this.forgetDocs(left, { origin: from });
@@ -5598,7 +4176,7 @@ export class Core {
 
   /** Does it sit below nothing, neither here nor as its source said? */
   isLoose(rtype: string, id: string): boolean {
-    return this.index.has(id) && this.homeOf(rtype, id) === undefined;
+    return this.index.has(id) && this.homes.homeOf(rtype, id) === undefined;
   }
 
   /** Documents of `sub`'s types that sit below none we know. */
@@ -5618,7 +4196,7 @@ export class Core {
     for (const [rtype, col] of this.collections) {
       if (!leg.sub.types.includes(rtype)) continue;
       for (const id of col.replica.ids())
-        if (this.selects(leg.sub, rtype, id) && this.homeKey(rtype, id) !== this.id)
+        if (this.selects(leg.sub, rtype, id) && this.homes.homeKey(rtype, id) !== this.id)
           return true;
     }
     return false;
@@ -5678,7 +4256,7 @@ export class Core {
               pending.has(`${col.rtype}\0${id}`) || this.isWaitedOn(col, id);
             if ((tombstoned && !waits) || this.isLocal(col, id)) return;
             if (!waits && this.isLoose(col.rtype, id)) return; // below
-            if (this.homeKey(col.rtype, id) === this.id) return;
+            if (this.homes.homeKey(col.rtype, id) === this.id) return;
             if (!this.inScopes(col.rtype, id, complete)) return;
             docs.push({
               id,
@@ -5874,7 +4452,7 @@ export class Core {
     const inside = (col: AnyCollection, id: string): boolean =>
       scopes.length > 0 &&
       this.inScopes(col.rtype, id, scopes) &&
-      !movedIn.some((m) => id === m || this.tree.isDescendant(id, m));
+      !movedIn.some((m) => id === m || this.places.tree.isDescendant(id, m));
     const kept = (col: AnyCollection, id: string): boolean =>
       this.isKept(col, id, pending) ||
       touched.has(`${col.rtype}\0${id}`) ||
@@ -5931,10 +4509,10 @@ export class Core {
         this.access.ownsAgainst(senderId, d.at?.parent)
       )
         continue;
-      if (isPlace(d.at)) this.yieldId(senderId, d.rtype, d.id, d.at.parent);
+      if (isPlace(d.at)) this.places.yieldId(senderId, d.rtype, d.id, d.at.parent);
       if (!this.access.maySay(senderId, { ...d, origin: '' }, d.at?.parent)) continue;
       const why = isPlace(d.at)
-        ? this.placeRefusal(col, d.id, d.at)
+        ? this.places.placeRefusal(col, d.id, d.at)
         : 'no-place';
       if (why !== undefined) {
         console.error(
@@ -5960,7 +4538,7 @@ export class Core {
         } catch {
           continue; // snapshot doc fails validation — skip it
         }
-      const decider = this.deciderFor(col, d.id);
+      const decider = this.homes.deciderFor(col, d.id);
       let anyApplied = false;
       const v = d.v ?? { t: 0, c: 0, n: senderId };
       // Our unanswered writes go back on top. The answer to one may have been
@@ -6086,7 +4664,7 @@ export class Core {
         continue;
       const preRecipients = this.recipients(col, t.id);
       const channel = col.baseOf(t.id);
-      const decider = this.deciderFor(col, t.id);
+      const decider = this.homes.deciderFor(col, t.id);
       const change = col.applyOp('remove', t.id, undefined, undefined, t.v, {
         origin: senderId,
         channel,
@@ -6140,7 +4718,7 @@ export class Core {
       // What would have stayed goes with what it sits below.
       const gone = new Set(absent.map((d) => d.id));
       for (const { id } of [...absent])
-        for (const d of this.below(id))
+        for (const d of this.removals.below(id))
           if (
             !gone.has(d.id) &&
             this.outlives(d.col, d.id, senderId)
@@ -6258,7 +4836,7 @@ export class Core {
     for (const interest of this.interests.values()) {
       const r = interest.sub.root;
       if (!r) continue;
-      const h = r.rtype === HOME_RTYPE ? r.id : this.homeKey(r.rtype, r.id);
+      const h = r.rtype === HOME_RTYPE ? r.id : this.homes.homeKey(r.rtype, r.id);
       if (h === undefined || h === this.id) continue;
       if (interest.legs.get(h)?.status !== 'active') continue;
       const { bounded } = interest.sub;
@@ -6285,13 +4863,13 @@ export class Core {
       if (sc.root) {
         if (
           (id === sc.root.id ||
-            this.isDescendantOrWas(rtype, id, sc.root.id)) &&
+            this.homes.isDescendantOrWas(rtype, id, sc.root.id)) &&
           (!sc.bounded || !this.lazyBetween(rtype, id, sc.root.id))
         )
           return true;
         continue;
       }
-      if (home === null) home = this.homeKey(rtype, id);
+      if (home === null) home = this.homes.homeKey(rtype, id);
       if (home === undefined) continue;
       if (
         home === sc.home ||
@@ -6308,7 +4886,7 @@ export class Core {
     sub: SubScope,
     scopes: readonly SnapshotScope[]
   ): string[] {
-    return this.waitingMoves().flatMap((w) => {
+    return this.places.waitingMoves().flatMap((w) => {
       const from = w.pre.place?.parent;
       if (!from) return [];
       const { rtype, id } = from;
@@ -6356,7 +4934,7 @@ export class Core {
     pending: Set<string> = this.pendingKeys()
   ): boolean {
     if (pending.has(`${col.rtype}\0${id}`)) return true;
-    return this.homeKey(col.rtype, id) === this.id;
+    return this.homes.homeKey(col.rtype, id) === this.id;
   }
 
   /** Is something in our copy of snapshot document `d` (the document, a
@@ -6407,7 +4985,7 @@ export class Core {
       if (opts.filter && !opts.filter(col, id)) return;
       const depth = col.replica.has(id)
         ? col.ancestorChain(id).length
-        : (this.tombChains.get(id)?.length ?? 1);
+        : (this.homes.tombChains.get(id)?.length ?? 1);
       picked.push({ col, id, depth });
     };
     for (const { rtype, id } of keys) {
@@ -6416,7 +4994,7 @@ export class Core {
           const t = this.index.rtypeOf(d);
           if (t !== undefined) add(t, d);
         }
-        for (const [tid, chain] of this.tombChains)
+        for (const [tid, chain] of this.homes.tombChains)
           if (chain.slice(1).includes(id)) {
             const t = [...this.collections.values()].find((c) =>
               c.replica.isTombstoned(tid)
@@ -6428,7 +5006,7 @@ export class Core {
     }
     // Nobody but us knows of these.
     for (const { id } of [...picked])
-      for (const d of this.below(id))
+      for (const d of this.removals.below(id))
         if (this.isLocal(d.col, d.id)) add(d.col.rtype, d.id);
     if (!picked.length) return;
     // Children before parents.
@@ -6440,9 +5018,9 @@ export class Core {
         origin: opts.origin ?? this.id,
         channel: col.baseOf(id),
       });
-      this.noteHome(id, this.tombHomes.get(id));
-      this.tombChains.delete(id);
-      this.tombHomes.delete(id);
+      this.homes.noteHome(id, this.homes.tombHomes.get(id));
+      this.homes.tombChains.delete(id);
+      this.homes.tombHomes.delete(id);
     }
   }
 
@@ -6489,7 +5067,7 @@ export class Core {
       if (!col?.stores || !this.access.maySay(from, { ...d, origin: '' })) continue;
       if (msg.refused) {
         if (!this.pendingKeys().has(`${d.rtype}\0${d.id}`))
-          out.push(...this.restBelow(d.id));
+          out.push(...this.removals.restBelow(d.id));
         if (!col.replica.has(d.id)) {
           if (!this.isWaitedOn(col, d.id)) col.replica.unparkAll(d.id);
           continue;
@@ -6508,7 +5086,7 @@ export class Core {
         );
         continue;
       }
-      const home = this.homeKey(d.rtype, d.id);
+      const home = this.homes.homeKey(d.rtype, d.id);
       if (home !== undefined && home !== from && this.servedBy(home, col, d.id))
         continue;
       out.push({ rtype: d.rtype, id: d.id });
@@ -6519,14 +5097,14 @@ export class Core {
       const still = this.coveredNow();
       const left = out
         .filter((d) => !this.index.has(d.id))
-        .flatMap((d) => this.unackedBelow(d.id))
+        .flatMap((d) => this.removals.unackedBelow(d.id))
         .filter((d) => !still(d.rtype, d.id));
       if (left.length) this.forgetDocs(left, { origin: from });
       this.forgetLeftBelow(out, from);
     }
     if (msg.refused)
       for (const d of msg.docs)
-        if (!this.index.has(d.id)) this.yieldMovesInto(d.id);
+        if (!this.index.has(d.id)) this.places.yieldMovesInto(d.id);
   }
 
   /** Does an active subscription leg to `peer` select (col, id)? */
@@ -6551,7 +5129,7 @@ export class Core {
       this.granting.tabHomes.delete(tab);
       for (const leg of [...had.legs.values()]) this.dropLeg(leg, false);
     }
-    const own = this.isOwnParticipant(tab);
+    const own = this.homes.isOwnParticipant(tab);
     this.forgetDocs([{ rtype: HOME_RTYPE, id: tab }], {
       expand: true,
       filter: own
@@ -6585,20 +5163,20 @@ export class Core {
     if (msg.status === 'acked') {
       // No longer there also when the document went for a while.
       if (p.yielded || isFieldWrite(p)) this.applyPendingAgain(p);
-      if (p.write.place) this.forgetLeft(p.id, p.pre.place?.parent);
+      if (p.write.place) this.moves.forgetLeft(p.id, p.pre.place?.parent);
       if (p.write.op === 'restore' && msg.back) {
         // What we showed that the home did not bring back.
         const back = new Set(msg.back.map((d) => d.id));
         const not = (p.carried ?? []).filter((e) => !back.has(e.id));
         const had = not.map((e) => this.holders(e.col, e.id));
-        if (back.has(p.id)) this.revertCarried(not);
-        else this.takeBack(p)();
+        if (back.has(p.id)) this.removals.revertCarried(not);
+        else this.removals.takeBack(p)();
         not.forEach((e, i) => this.restate(e.col, e.id, had[i]));
       }
       if (p.write.op === 'remove')
         for (const e of msg.lost
-          ? this.revertCarried(p.carried ?? [])
-          : this.showSpared(p.id, p.carried ?? []))
+          ? this.removals.revertCarried(p.carried ?? [])
+          : this.removals.showSpared(p.id, p.carried ?? []))
           this.restate(e.col, e.id);
       if (p.write.op === 'remove' && p.stamp)
         this.removedAt(p.col, p.id, p.stamp, this.id);
@@ -6625,7 +5203,7 @@ export class Core {
       // result so a later guarded undo matches the doc's real state.
       if (p.undo) {
         p.undo.after = p.col.replica.raw(p.id);
-        p.undo.to = this.spotOf(p.col.rtype, p.id);
+        p.undo.to = this.ordering.spotOf(p.col.rtype, p.id);
         this.history.pushUndo(p.undo, p.undoGroup);
       }
       this.settleOwed(p);
@@ -6634,7 +5212,7 @@ export class Core {
     }
     // rejected: roll back our optimistic write (recency-gated), then converge
     // on the decider's current value carried in the nack.
-    const tell = this.takeBack(p, msg.at);
+    const tell = this.removals.takeBack(p, msg.at);
     this.converge(senderId, p.col, p.id, msg);
     tell();
     this.settleOwed();
@@ -6666,8 +5244,8 @@ export class Core {
         this.sendState(col, id, to);
       if (fwd.write.op === 'remove')
         for (const e of msg.lost
-          ? this.revertCarried(fwd.carried ?? [])
-          : this.showSpared(id, fwd.carried ?? []))
+          ? this.removals.revertCarried(fwd.carried ?? [])
+          : this.removals.showSpared(id, fwd.carried ?? []))
           this.restate(e.col, e.id);
       if (fwd.write.op === 'remove')
         this.removedAt(col, id, fwd.stamp, fwd.write.meta.origin);
@@ -6679,7 +5257,7 @@ export class Core {
       if (fwd.write.op === 'unsave')
         msg = { ...msg, ...this.standing(col, id) };
     } else {
-      const tell = this.takeBack(fwd, msg.at, to);
+      const tell = this.removals.takeBack(fwd, msg.at, to);
       this.converge(from, col, id, msg);
       tell();
       // The writer goes back to what it is here: others' writes may wait.
@@ -6708,12 +5286,12 @@ export class Core {
     if (write.op === 'remove') {
       const below = [id, ...(carried ?? []).map((e) => e.id)]
         .filter((d) => !this.index.has(d))
-        .flatMap((d) => this.restBelow(d));
+        .flatMap((d) => this.removals.restBelow(d));
       if (below.length) this.forgetDocs(below);
       return;
     }
     if (write.op !== 'upsert' && write.op !== 'move') return;
-    if (!col.replica.has(id) || this.homeKey(col.rtype, id) !== undefined) return;
+    if (!col.replica.has(id) || this.homes.homeKey(col.rtype, id) !== undefined) return;
     if (this.coveredNow()(col.rtype, id)) return;
     this.forgetDocs([{ rtype: col.rtype, id }]);
   }
@@ -6743,7 +5321,7 @@ export class Core {
     const p = this.pendingAcks.get(opId);
     if (!p) return;
     this.pendingAcks.delete(opId);
-    this.takeBack(p)();
+    this.removals.takeBack(p)();
     this.settleOwed();
     if (p.replays) this.history.replayRefused(p.replays);
     p.resolve({ status: 'reverted' });
@@ -6826,8 +5404,8 @@ export class Core {
   ): void {
     for (const v of [state.root, state.place?.v, ...state.paths.values()])
       if (v) this.clock.observe(v);
-    if (state.doc !== undefined && this.idTaken(col, id, from)) return;
-    if (state.place) this.yieldMoves(id, state.place.parent);
+    if (state.doc !== undefined && this.places.idTaken(col, id, from)) return;
+    if (state.place) this.places.yieldMoves(id, state.place.parent);
     const meta = {
       origin: from,
       channel: state.base ?? col.baseOf(id),
@@ -6866,11 +5444,11 @@ export class Core {
     const now = col.replica.captureState(id);
     // Undone again, to go through the one place that moves documents.
     col.replica.restoreState(id, was, meta);
-    const moved = now.place && this.beginMove(col.rtype, id, now.place);
+    const moved = now.place && this.moves.beginMove(col.rtype, id, now.place);
     const { restored: _, ...change } = col.replica.restoreState(id, now, meta);
     if (now.doc === undefined && was.doc !== undefined) {
-      this.noteRemoved(id, preChain);
-      this.indexRemove(id, col.rtype);
+      this.homes.noteRemoved(id, preChain);
+      this.places.indexRemove(id, col.rtype);
     } else this.replaceRestored(col, id, false, undefined);
     if (
       deepEqual(was.doc, now.doc) &&
@@ -6892,7 +5470,7 @@ export class Core {
     const { op, path, data, meta, place } = p.write;
     // The home sent the documents.
     if (op === 'restore' || op === 'unsave') return false;
-    if (op === 'move') this.yieldMoves(p.id, place?.parent);
+    if (op === 'move') this.places.yieldMoves(p.id, place?.parent);
     const change = p.col.applyOp(op, p.id, path, data, p.stamp, meta, place);
     if (change) this.safeTaps(p.col, change);
     return !!change;
@@ -6967,15 +5545,15 @@ export class Core {
     at?: Place
   ): void {
     const { col, id } = p;
-    let pre = this.takeOut(p, p.stamp);
+    let pre = this.removals.takeOut(p, p.stamp);
     if (!pre) return;
     if (p.write.op === 'move' && at) pre = { ...pre, place: at };
     if (pre.doc !== undefined) {
-      if (this.idTaken(col, id, this.id)) return;
-      this.yieldMoves(id, pre.place?.parent);
+      if (this.places.idTaken(col, id, this.id)) return;
+      this.places.yieldMoves(id, pre.place?.parent);
     }
     const preChain = col.ancestorChain(id);
-    const moved = pre.place && this.beginMove(col.rtype, id, pre.place);
+    const moved = pre.place && this.moves.beginMove(col.rtype, id, pre.place);
     const was = col.replica.baseOf(id);
     const restored = col.replica.restoreState(id, pre, {
       origin: this.id,
@@ -6987,7 +5565,7 @@ export class Core {
     this.tellStanding(col, id);
     col.notify(restored, preChain);
     moved?.(restored);
-    if (!col.replica.has(id)) this.yieldMovesInto(id);
+    if (!col.replica.has(id)) this.places.yieldMovesInto(id);
     this.granting.flushGrants();
     this.sharing.flushShares();
   }
@@ -7039,7 +5617,7 @@ export class Core {
       writes = [{ path: '', value: { ...w.data, id } }];
     else writes = docWrites(w.data);
     const local = this.channels.get(channel)!.local;
-    const decider = this.deciderFor(col, id);
+    const decider = this.homes.deciderFor(col, id);
     if (
       !local &&
       decider !== 'self' &&
@@ -7123,7 +5701,7 @@ export class Core {
         col,
         this.layerEnv(col, id, channel, writes, v, this.id),
         undefined,
-        this.deciderFor(col, id)
+        this.homes.deciderFor(col, id)
       );
     this.startBeat();
   }
@@ -7170,10 +5748,10 @@ export class Core {
       // wait with it.
       if (!env.v || !this.admitOp(senderId, env, col, true)) return;
       this.layerVia.set(env, senderId);
-      this.noteUnder(env);
+      this.removals.noteUnder(env);
       this.applyLayerEnv(col, env);
       // Its home may well have the document.
-      const hop = this.hopToward(this.deciderFor(col, env.id), senderId);
+      const hop = this.homes.hopToward(this.homes.deciderFor(col, env.id), senderId);
       if (hop && cameFrom(senderId, env)) {
         this.towardDecider.set(env, hop);
         if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
@@ -7215,7 +5793,7 @@ export class Core {
       env,
       senderId,
       undefined,
-      this.deciderFor(col, env.id)
+      this.homes.deciderFor(col, env.id)
     );
   }
 
@@ -7297,7 +5875,7 @@ export class Core {
     if (!change) return;
     this.startBeat();
     if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
-    this.relay(col, env, senderId, undefined, this.deciderFor(col, env.id));
+    this.relay(col, env, senderId, undefined, this.homes.deciderFor(col, env.id));
   }
 
   // --- previews ---
@@ -7518,7 +6096,7 @@ export class Core {
       if (!col.applyLayer(d.id, ch, writes, v, meta)) continue;
       const env = this.layerEnv(col, d.id, ch, writes, v, senderId);
       this.firm.add(env);
-      this.relay(col, env, senderId, undefined, this.deciderFor(col, d.id));
+      this.relay(col, env, senderId, undefined, this.homes.deciderFor(col, d.id));
     }
     if (!complete) return;
     const drop: GoneMsg['layers'] = [];
@@ -7651,8 +6229,8 @@ export class Core {
       return m;
     };
     const hop = (rtype: string, id: string): string | undefined => {
-      const decider = this.deciderFor(this.collections.get(rtype)!, id);
-      return decider === 'self' ? undefined : this.hopToward(decider, from);
+      const decider = this.homes.deciderFor(this.collections.get(rtype)!, id);
+      return decider === 'self' ? undefined : this.homes.hopToward(decider, from);
     };
     for (const l of layers) {
       const col = this.collections.get(l.rtype)!;
@@ -7706,7 +6284,7 @@ export class Core {
     v: HLC,
     peer: string
   ): boolean {
-    if (v.n === peer || (v.n !== this.id && !this.isOwnParticipant(v.n)))
+    if (v.n === peer || (v.n !== this.id && !this.homes.isOwnParticipant(v.n)))
       return false;
     let sent = this.sentOnce.get(peer);
     if (!sent) this.sentOnce.set(peer, (sent = new Set()));
@@ -7771,7 +6349,7 @@ export class Core {
   sendAgain(peer: string, onlyUnsent = false): void {
     if (this.routes.isSibling(peer)) return;
     const to = new Set([peer]);
-    const ours = (who: string) => who === this.id || this.isOwnParticipant(who);
+    const ours = (who: string) => who === this.id || this.homes.isOwnParticipant(who);
     const send = (env: OpEnvelope): void => {
       if (!ours(env.origin)) return;
       this.again.add(env);
@@ -7791,8 +6369,8 @@ export class Core {
         ...(this.unsent.get(col)?.keys() ?? []),
       ])) {
         if (this.isLocal(col, id)) continue;
-        const decider = this.deciderFor(col, id);
-        if (decider === 'self' || this.hopToward(decider) !== peer) continue;
+        const decider = this.homes.deciderFor(col, id);
+        if (decider === 'self' || this.homes.hopToward(decider) !== peer) continue;
         due.push({ col, id, depth: col.ancestorChain(id).length });
       }
     due.sort((a, b) => a.depth - b.depth);
@@ -7901,7 +6479,7 @@ export class Core {
           };
           this.firm.add(env);
           if (!this.isLocal(col, id))
-            this.fanout(col, env, undefined, this.deciderFor(col, id));
+            this.fanout(col, env, undefined, this.homes.deciderFor(col, id));
         } else if (over(c.at))
           this.forgetDocs([{ rtype: col.rtype, id }], { expand: true, all: true });
         continue;
@@ -7962,7 +6540,7 @@ export class Core {
     const timer = setTimeout(() => {
       // Its writer has given up on it, too. A late answer still counts: it is
       // shown again if the home took it.
-      const tell = this.takeBack(w);
+      const tell = this.removals.takeBack(w);
       w.yielded = w.expired = true;
       w.carried = undefined;
       tell();
@@ -8072,7 +6650,7 @@ export class Core {
     decider: string
   ): void {
     const targets = this.targetsOf(col, env, preRecipients);
-    const hop = this.hopToward(decider);
+    const hop = this.homes.hopToward(decider);
     if (hop) {
       targets.add(hop);
       this.towardDecider.set(env, hop);
@@ -8105,7 +6683,7 @@ export class Core {
     const targets = this.targetsOf(col, env, preRecipients);
     // A write whose home is elsewhere goes on toward it.
     if (env.v && decider !== undefined) {
-      const hop = this.hopToward(decider, senderId);
+      const hop = this.homes.hopToward(decider, senderId);
       // Its writer didn't sign it for us to pass on: its home takes it from
       // the writer only (and says so, if it was asked).
       const signed =

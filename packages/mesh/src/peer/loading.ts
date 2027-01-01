@@ -30,7 +30,7 @@ export class Loading {
     const col = this.core.collections.get(ref.rtype);
     if (!col) return false;
     if (!this.core.index.has(ref.id) && !this.core.upstream) return true;
-    return this.core.deciderFor(col, ref.id) === 'self';
+    return this.core.homes.deciderFor(col, ref.id) === 'self';
   }
 
   /** What a write we decide waits for before it is decided, or undefined
@@ -48,7 +48,7 @@ export class Loading {
     if (!this.lazyDecides({ rtype: col.rtype, id })) return undefined;
     const waits: (Promise<(() => void) | void> | undefined)[] = [
       w.op === 'restore'
-        ? this.core.recall({ rtype: col.rtype, id }, data)
+        ? this.core.removals.recall({ rtype: col.rtype, id }, data)
         : undefined,
       this.lazyLoads(
         col,
@@ -61,10 +61,10 @@ export class Loading {
     ];
     const parent = named ?? this.core.index.parentRefOf(id);
     const places = w.op === 'move' || (w.op === 'upsert' && !path);
-    if (places && where !== undefined && parent && this.core.isOrdered(col)) {
+    if (places && where !== undefined && parent && this.core.ordering.isOrdered(col)) {
       // (The parent may have to be loaded first to know whether it is ours.)
       const before = waits[1];
-      const find = () => this.core.findBeside(parent.id, id, where);
+      const find = () => this.core.ordering.findBeside(parent.id, id, where);
       waits.push(before ? before.then(find) : find());
     }
     const due = waits.filter((p) => p !== undefined);
@@ -140,7 +140,7 @@ export class Loading {
     // Another home's: this peer's storage isn't asked for those, and what
     // brought them doesn't bring them twice.
     const rtype = this.core.index.rtypeOf(root);
-    if (!rtype || this.core.homeKey(rtype, root) !== this.core.id) return true;
+    if (!rtype || this.core.homes.homeKey(rtype, root) !== this.core.id) return true;
     for (const list of this.core.inSubs.values())
       for (const { sub } of list) {
         if (sub.bounded) {
@@ -148,7 +148,7 @@ export class Loading {
         } else if (sub.root) {
           if (
             ids.has(sub.root.id) ||
-            this.core.tree.isDescendant(root, sub.root.id)
+            this.core.places.tree.isDescendant(root, sub.root.id)
           )
             return true;
         } else
@@ -182,7 +182,7 @@ export class Loading {
   lazyUnloadLocal(rtype: string, id: string): void {
     const col = this.core.collections.get(rtype);
     col?.replica.forget(id, { origin: this.core.id, channel: col.baseOf(id) });
-    this.core.indexRemove(id, rtype);
+    this.core.places.indexRemove(id, rtype);
     this.core.blobService.noteUnloaded(id);
     if (rtype === MAILBOX_RTYPE) this.core.mail.unloaded(id);
   }

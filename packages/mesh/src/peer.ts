@@ -76,7 +76,7 @@ export class MeshPeer {
     this.channels = this.core.channels;
     this.now = this.core.now;
     this.grants = this.core.grants;
-    this.tree = this.core.tree;
+    this.tree = this.core.places.tree;
     this.mailboxes = this.core.mailing.mailboxes;
   }
 
@@ -299,11 +299,11 @@ export class MeshPeer {
   }
 
   idClash(rtype: string, id: string): string | undefined {
-    return this.core.idClash(rtype, id);
+    return this.core.places.idClash(rtype, id);
   }
 
   indexUpsert(rtype: string, id: string, place: Place): void {
-    this.core.indexUpsert(rtype, id, place);
+    this.core.places.indexUpsert(rtype, id, place);
   }
 
   /** PeerCore: what taps are told beside a change (see AppliedChange). */
@@ -325,7 +325,7 @@ export class MeshPeer {
     id: string,
     place: Place
   ): ((change: AppliedChange<any>) => void) | undefined {
-    return this.core.beginMove(rtype, id, place);
+    return this.core.moves.beginMove(rtype, id, place);
   }
 
   /** PeerCore: a document of a type with `mountOf` changed. On a server,
@@ -348,24 +348,24 @@ export class MeshPeer {
   }
 
   noteRemoved(id: string, chain: string[]): void {
-    this.core.noteRemoved(id, chain);
+    this.core.homes.noteRemoved(id, chain);
   }
 
   /** @internal The chain (`id` first) a removed document had when it was
    *  removed; empty if none is recorded. */
   removedChainOf(id: string): readonly string[] {
-    return this.core.removedChainOf(id);
+    return this.core.homes.removedChainOf(id);
   }
 
   indexRemove(id: string, only?: string): void {
-    this.core.indexRemove(id, only);
+    this.core.places.indexRemove(id, only);
   }
 
   /** PeerCore: is this peer the home of (rtype, id)? Its tree ends at this
    *  peer's home — or at no home this peer can find (an orphan, e.g. a
    *  child applied before its parent), which counts as ours. */
   isOwnHome(rtype: string, id: string): boolean {
-    return this.core.isOwnHome(rtype, id);
+    return this.core.homes.isOwnHome(rtype, id);
   }
 
   /** PeerCore: a stamped change to (rtype, id) was applied here. Each leg
@@ -382,7 +382,7 @@ export class MeshPeer {
    *  tombstone, and that tombstone must still sit where it was (applying the
    *  write clears it, through indexUpsert). */
   placeUnstored(rtype: string, id: string, place: Place): boolean {
-    return this.core.placeUnstored(rtype, id, place);
+    return this.core.places.placeUnstored(rtype, id, place);
   }
 
   /** The home of the tree document (rtype, id) sits in: the id of the
@@ -395,7 +395,7 @@ export class MeshPeer {
    *  participant's home is not walked on to its server here (that hop counts
    *  for grant coverage only). */
   homeOf(rtype: string, id: string): string | undefined {
-    return this.core.homeOf(rtype, id);
+    return this.core.homes.homeOf(rtype, id);
   }
 
   /** Who decides a committed write to (col, id): 'self' or a peer address.
@@ -405,12 +405,12 @@ export class MeshPeer {
    *  home found, and with no `id` (what `canWrite()` asks): a participant's
    *  server, else this peer. */
   deciderFor(col: Collection<any>, id?: string): string {
-    return this.core.deciderFor(col, id);
+    return this.core.homes.deciderFor(col, id);
   }
 
   /** PeerCore: can a write to `decider` leave this peer right now? */
   reachable(decider: string): boolean {
-    return this.core.reachable(decider);
+    return this.core.homes.reachable(decider);
   }
 
   /** Loading on demand: ensure, retain, unload, completeness. */

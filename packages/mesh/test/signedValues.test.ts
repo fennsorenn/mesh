@@ -392,9 +392,9 @@ describe('what is above a document is gone here', () => {
     await w.flush();
     const p = w[forget];
     nodes(p).forgetLocal('n', { origin: p.id, channel: 'committed' });
-    if (!known) p['core'].lastHomes.clear();
+    if (!known) p['core'].homes.lastHomes.clear();
     expect(nodes(p).get('low')?.x).toBe(1);
-    expect(p['core'].homeKey('node', 'low')).toBeUndefined();
+    expect(p['core'].homes.homeKey('node', 'low')).toBeUndefined();
     const from = (sender: MeshPeer) => {
       p['core'].linking.onMessage(sender.id, { t: 'drop', docs: [{ rtype: 'node', id: 'low' }] });
       return nodes(p).get('low')?.x;
@@ -414,7 +414,7 @@ describe('what is above a document is gone here', () => {
     // What it is in is back, and says whose it is.
     void s.subscribe({ types: ['node'], root: home('H') });
     await flush();
-    expect(s['core'].homeKey('node', 'low')).toBe('H');
+    expect(s['core'].homes.homeKey('node', 'low')).toBe('H');
     nodes(h).set('low', 'x', 2);
     await flush();
     expect(nodes(s).get('low')?.x).toBe(2);
@@ -431,13 +431,13 @@ describe('what is above a document is gone here', () => {
       t: 'op', rtype: 'node', op: 'upsert', id: 'n', data: { id: 'n', x: 9 }, origin: 'T', ch: 'committed',
       v: { t: 1, c: 0, n: 'T' }, at: { parent: home('H'), order: 'V' },
     } as OpEnvelope);
-    expect(s['core'].lastHomes.get('n')).toBe('H');
+    expect(s['core'].homes.lastHomes.get('n')).toBe('H');
     s['core'].linking.onMessage('T', {
       t: 'op', rtype: 'node', op: 'upsert', id: 'zz', data: { id: 'zz', x: 9 }, origin: 'T', ch: 'committed',
       v: { t: 1, c: 0, n: 'T' }, at: { parent: home('H'), order: 'V' },
     } as OpEnvelope);
     expect(nodes(s).get('zz')).toBeUndefined();
-    expect(s['core'].lastHomes.has('zz')).toBe(false);
+    expect(s['core'].homes.lastHomes.has('zz')).toBe(false);
     expect(t.id).toBe('T');
   });
 });

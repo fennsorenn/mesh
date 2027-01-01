@@ -1,13 +1,7 @@
 import { GRANT_RTYPE, type GrantDoc, grantOf, grantProblem } from '../grant.js';
 import { grantWithin } from '../grants.js';
 import { HOME_RTYPE } from '../home.js';
-import {
-  type Grant,
-  granteeCandidates,
-  type GrantInput,
-  isClientParticipant,
-  participantServer,
-} from '../sync.js';
+import { type Grant, granteeCandidates, type GrantInput, isClientParticipant, participantServer } from '../sync.js';
 import type { DeliveredGrant } from '../wire.js';
 import type { Core } from './core.js';
 import type { Interest } from './types.js';
@@ -113,7 +107,7 @@ export class GrantDelivery {
       for (const g of this.core.access.receivedGrants())
         if (
           candidates.includes(g.grantee) &&
-          !this.core.isOwnParticipant(g.issuer)
+          !this.core.homes.isOwnParticipant(g.issuer)
         )
           out.push(g);
       for (const g of this.core.access.chainGrants())
@@ -261,7 +255,7 @@ export class GrantDelivery {
       this.core.revalidateInSubs();
       this.core.mail.recheck();
     }
-    if (this.core.isOwnParticipant(senderId)) this.syncTabHome(senderId);
+    if (this.core.homes.isOwnParticipant(senderId)) this.syncTabHome(senderId);
     this.core.reconcileInterests();
     // Who gets a snapshot from it first compares with that (handleSubOk).
     if (![...this.core.outSubs.values()].some((l) => l.peer === senderId))

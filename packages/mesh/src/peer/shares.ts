@@ -108,7 +108,7 @@ export class Shares {
       .get(root.rtype)
       ?.replica.placeOf(root.id);
     if (!place) return;
-    const at = this.core.placement(root.rtype, root.id, place);
+    const at = this.core.places.placement(root.rtype, root.id, place);
     this.core.index.set(root.rtype, root.id, at.parent, at.order);
   }
 
@@ -128,7 +128,7 @@ export class Shares {
       } catch {
         m = null;
       }
-      if (m && m.home !== this.core.id && this.core.isOwnHome(rtype, id))
+      if (m && m.home !== this.core.id && this.core.homes.isOwnHome(rtype, id))
         next = shareIdFor(m.home, m.root.id);
     }
     const prev = this.mountShare.get(key);

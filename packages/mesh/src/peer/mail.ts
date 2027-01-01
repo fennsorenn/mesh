@@ -72,7 +72,7 @@ export class MailLinks {
           ? this.core.loading.lazyFind([MAILBOX_RTYPE], id)
           : undefined,
       homeOf: (id) => {
-        const d = this.core.deciderFor(col, id);
+        const d = this.core.homes.deciderFor(col, id);
         return d === 'self' ? this.core.id : d;
       },
       channel: (name) => this.core.channels.get(name),
@@ -136,10 +136,10 @@ export class MailLinks {
   noteBlobs(rtype: string, id: string): void {
     const col = this.core.collections.get(rtype)!;
     const saved = col.replica.has(id) && col.isSaved(id);
-    const home = saved ? this.core.homeKey(rtype, id) : undefined;
+    const home = saved ? this.core.homes.homeKey(rtype, id) : undefined;
     if (saved && home === undefined) this.homeless.add(id);
     else this.homeless.delete(id);
-    const bodies = [...(this.core.removedBodies.get(id) ?? [])].map(
+    const bodies = [...(this.core.removals.removedBodies.get(id) ?? [])].map(
       (d) => d.doc
     );
     if (saved && home === this.core.id) bodies.push(col.replica.raw(id));
@@ -190,13 +190,13 @@ export class MailLinks {
         this.core.timing.toLocalTime(senderId, t + skew)
       );
     // Between: only for our own participants.
-    if (!this.core.isOwnParticipant(from) && !this.core.isOwnParticipant(to))
+    if (!this.core.homes.isOwnParticipant(from) && !this.core.homes.isOwnParticipant(to))
       return;
     if (body.k === 'sub') this.mailRelay.note(to, from);
     // (After a sleep, the timer that renews its key may not have run yet.)
     if (
       body.k === 'send' &&
-      this.core.isOwnParticipant(from) &&
+      this.core.homes.isOwnParticipant(from) &&
       this.core.keyBook.stateKey(from)
     )
       this.core.keyBook.sendKeys();

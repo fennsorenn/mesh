@@ -43,15 +43,15 @@ export class CollectionHost implements PeerCore {
   }
 
   deciderFor(col: Collection<any>, id?: string): string {
-    return this.core.deciderFor(col, id);
+    return this.core.homes.deciderFor(col, id);
   }
 
   reachable(decider: string): boolean {
-    return this.core.reachable(decider);
+    return this.core.homes.reachable(decider);
   }
 
   get tree(): TreeApi {
-    return this.core.tree;
+    return this.core.places.tree;
   }
 
   cancelPreview(col: Collection<any>, id: string, path: string): void {
@@ -63,7 +63,7 @@ export class CollectionHost implements PeerCore {
   }
 
   isOwnHome(rtype: string, id: string): boolean {
-    return this.core.isOwnHome(rtype, id);
+    return this.core.homes.isOwnHome(rtype, id);
   }
 
   noteTouched(rtype: string, id: string): void {
@@ -75,7 +75,7 @@ export class CollectionHost implements PeerCore {
   }
 
   indexUpsert(rtype: string, id: string, place: Place): void {
-    this.core.indexUpsert(rtype, id, place);
+    this.core.places.indexUpsert(rtype, id, place);
   }
 
   beginMove(
@@ -83,27 +83,27 @@ export class CollectionHost implements PeerCore {
     id: string,
     place: Place
   ): ((change: AppliedChange<any>) => void) | undefined {
-    return this.core.beginMove(rtype, id, place);
+    return this.core.moves.beginMove(rtype, id, place);
   }
 
   placeUnstored(rtype: string, id: string, place: Place): boolean {
-    return this.core.placeUnstored(rtype, id, place);
+    return this.core.places.placeUnstored(rtype, id, place);
   }
 
   idClash(rtype: string, id: string): string | undefined {
-    return this.core.idClash(rtype, id);
+    return this.core.places.idClash(rtype, id);
   }
 
   indexRemove(id: string, rtype?: string): void {
-    this.core.indexRemove(id, rtype);
+    this.core.places.indexRemove(id, rtype);
   }
 
   noteRemoved(id: string, chain: string[]): void {
-    this.core.noteRemoved(id, chain);
+    this.core.homes.noteRemoved(id, chain);
   }
 
   removedChainOf(id: string): readonly string[] {
-    return this.core.removedChainOf(id);
+    return this.core.homes.removedChainOf(id);
   }
 
   noteMount(rtype: string, id: string, doc: unknown, at?: number): void {

@@ -1,15 +1,7 @@
 import { applyChains } from '../grants.js';
 import { HOME_RTYPE } from '../home.js';
 import { SHARE_RTYPE } from '../share.js';
-import {
-  type Grant,
-  grantAllows,
-  granteeCandidates,
-  type IsDescendant,
-  type NodeRef,
-  participantServer,
-  type Right,
-} from '../sync.js';
+import { type Grant, grantAllows, granteeCandidates, type IsDescendant, type NodeRef, participantServer, type Right } from '../sync.js';
 import type { DeliveredGrant, OpEnvelope } from '../wire.js';
 import type { Core } from './core.js';
 import { writesEntity } from './util.js';
@@ -71,7 +63,7 @@ export class Access {
       base,
       this.chainGrants(),
       participant,
-      this.core.isDescendantOrWas
+      this.core.homes.isDescendantOrWas
     );
   }
 
@@ -90,9 +82,9 @@ export class Access {
    *  its own participants. What was shared with a server is not shared on
    *  (Decided: no re-sharing). */
   descFor(g: Grant): IsDescendant {
-    if (!this.core.sharing.shareRoots.size) return this.core.isDescendantOrWas;
+    if (!this.core.sharing.shareRoots.size) return this.core.homes.isDescendantOrWas;
     return (rtype, childId, ancestorId) =>
-      this.core.isDescendantOrWas(rtype, childId, ancestorId) &&
+      this.core.homes.isDescendantOrWas(rtype, childId, ancestorId) &&
       this.sharesBetween(childId, ancestorId).every(
         (holder) => holder === g.grantee
       );
@@ -117,7 +109,7 @@ export class Access {
     for (;;) {
       const p = this.core.index.parentOf(cur) ?? this.core.aboveUnheld(cur)?.id;
       if (p === undefined) {
-        for (const a of (this.core.tombChains.get(cur) ?? []).slice(1))
+        for (const a of (this.core.homes.tombChains.get(cur) ?? []).slice(1))
           if (!visit(a)) break;
         break;
       }
@@ -153,7 +145,7 @@ export class Access {
     if (!ref || sender === this.core.upstream) return false;
     return ref.rtype === HOME_RTYPE
       ? ref.id === this.core.id
-      : this.core.homeKey(ref.rtype, ref.id) === this.core.id;
+      : this.core.homes.homeKey(ref.rtype, ref.id) === this.core.id;
   }
 
   /** Does `sender` speak for `home`: what it says of the documents there counts
@@ -185,21 +177,21 @@ export class Access {
     if (
       origin === sender &&
       !state &&
-      (this.core.isOwnParticipant(sender) ||
+      (this.core.homes.isOwnParticipant(sender) ||
         !this.core.channels.get(ch!)?.persisted)
     )
       return true;
     const home =
       rtype === HOME_RTYPE
         ? id
-        : (this.core.homeKey(rtype, id) ??
+        : (this.core.homes.homeKey(rtype, id) ??
           (parent?.rtype === HOME_RTYPE
             ? parent.id
             : parent
-              ? this.core.homeKey(parent.rtype, parent.id)
+              ? this.core.homes.homeKey(parent.rtype, parent.id)
               : undefined) ??
-          this.core.lastHome(id) ??
-          (parent ? this.core.lastHome(parent.id) : undefined));
+          this.core.homes.lastHome(id) ??
+          (parent ? this.core.homes.lastHome(parent.id) : undefined));
     // Nobody knows: a tab believes its own server, others nobody.
     if (home === undefined) return sender === this.core.upstream;
     return home === this.core.id || this.speaksFor(sender, home);

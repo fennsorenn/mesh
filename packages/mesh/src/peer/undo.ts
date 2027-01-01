@@ -95,7 +95,7 @@ export class UndoLog {
           this.core.loading.lazyFind([r.rtype], r.id)
         ),
         ...this.recallFor(mode, group).map((e) =>
-          this.core.recall(e, e.removal)
+          this.core.removals.recall(e, e.removal)
         ),
       ]);
       // (The history was cleared meanwhile.)
@@ -176,7 +176,7 @@ export class UndoLog {
       (e): e is UndoEntry =>
         'rtype' in e &&
         e.op === 'removed' &&
-        !!this.core.removedTrees.get(removalKey(e.id, e.removal))?.partial
+        !!this.core.removals.removedTrees.get(removalKey(e.id, e.removal))?.partial
     );
   }
 
@@ -326,7 +326,7 @@ export class UndoLog {
         channel: col.order.main!,
         docs: e.docs,
         data: e.removal,
-        place: e.from && this.core.placeAt(e.id, e.from),
+        place: e.from && this.core.ordering.placeAt(e.id, e.from),
       });
     else this.putBack(col, e.id, e.after, e.before, e.to, e.from);
   }
@@ -362,7 +362,7 @@ export class UndoLog {
   /** created/modified → re-apply the new doc; removed → remove again. */
   applyForward(col: AnyCollection, e: UndoEntry): void {
     if (e.op === 'removed') {
-      e.docs = this.core.removedDocs(col, e.id);
+      e.docs = this.core.removals.removedDocs(col, e.id);
       col.remove(e.id);
       e.removal = col.replica.captureState(e.id).tomb?.v;
     } else if (e.op === 'created') {
@@ -386,7 +386,7 @@ export class UndoLog {
         id: e.id,
         data: e.after,
         channel: col.order.main!,
-        place: e.to && this.core.placeAt(e.id, e.to),
+        place: e.to && this.core.ordering.placeAt(e.id, e.to),
       });
     } else this.putBack(col, e.id, e.before, e.after, e.from, e.to);
   }
@@ -413,7 +413,7 @@ export class UndoLog {
         cur.place.order === back.place.order)
     )
       return;
-    const place = this.core.placeAt(id, back);
+    const place = this.core.ordering.placeAt(id, back);
     const now = col.replica.placeOf(id);
     if (now?.parent?.id !== place.parent?.id || now?.order !== place.order)
       this.core.localWrite(col, { op: 'move', id, channel, place });
@@ -468,7 +468,7 @@ export class UndoLog {
         was &&
         is &&
         was.place !== is.place &&
-        !this.core.sitsAt(e.rtype, e.id, is)
+        !this.core.ordering.sitsAt(e.rtype, e.id, is)
       )
         return false;
       // Undoing a create would take what others have put below it.
@@ -484,7 +484,7 @@ export class UndoLog {
 
   /** Did another participant put persisted documents below `id`? */
   othersBelow(id: string, mine: ReadonlySet<string>): boolean {
-    return this.core
+    return this.core.removals
       .below(id)
       .some(
         ({ col, id: d }) =>

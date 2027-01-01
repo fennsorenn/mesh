@@ -32,7 +32,7 @@ export class Keys {
    *  who wrote it, if it is to our home, or may `sender` say it? */
   isProven(sender: string, env: OpEnvelope): boolean {
     if (this.core.routes.isSibling(sender)) return true;
-    const mine = this.core.homeKey(env.rtype, env.id) === this.core.id;
+    const mine = this.core.homes.homeKey(env.rtype, env.id) === this.core.id;
     if (!mine) return this.core.access.maySay(sender, env);
     return !this.isSigned(env) || this.unproven([env]) === undefined;
   }
@@ -123,7 +123,7 @@ export class Keys {
         due = (all ??= this.core.keyRing.statements()).filter(
           (s) => s.who === this.core.id
         );
-      else if (this.core.isOwnParticipant(peer))
+      else if (this.core.homes.isOwnParticipant(peer))
         due = [...mine, ...(all ??= this.core.keyRing.statements())];
       else due = this.core.linking.sharesWith(peer) ? mine : [];
       let sent = this.keysSent.get(peer);

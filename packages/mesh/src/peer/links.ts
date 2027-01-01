@@ -266,7 +266,7 @@ export class Links {
     this.warnOtherKey(peerId);
     this.core.timing.startClockSync(peerId);
     this.core.keyBook.keysSent.delete(peerId);
-    if (this.core.isOwnParticipant(peerId)) this.core.keyBook.stateKey(peerId);
+    if (this.core.homes.isOwnParticipant(peerId)) this.core.keyBook.stateKey(peerId);
     this.core.keyBook.sendKeys();
     this.core.granting.deliverGrants(peerId);
     this.rosterSent.delete(peerId);
@@ -400,7 +400,7 @@ export class Links {
       case 'links':
         this.directLinks.set(senderId, new Set(msg.peers));
         if (
-          this.core.isOwnParticipant(senderId) &&
+          this.core.homes.isOwnParticipant(senderId) &&
           this.core.pairs?.setKept(senderId, msg.keep)
         )
           this.sendRosters();
