@@ -75,7 +75,7 @@ export class PeerClocks {
 
   ping(peerId: string, state: ClockState): number {
     const seq = ++state.seq;
-    this.core.sendTo(peerId, { t: 'ping', seq, tSent: this.core.now() });
+    this.core.routing.sendTo(peerId, { t: 'ping', seq, tSent: this.core.now() });
     return seq;
   }
 

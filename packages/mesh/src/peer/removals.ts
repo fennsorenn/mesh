@@ -237,7 +237,7 @@ export class Removals {
         preTomb: this.core.tombPlace(id),
         stamp: v,
       };
-      const before = this.core.holders(col, id);
+      const before = this.core.routing.holders(col, id);
       const change = col.applyOp(
         op,
         id,
@@ -251,17 +251,17 @@ export class Removals {
       entry.shown = before;
       if (!this.core.upstream) {
         const env = {
-          ...this.core.snapshotEnv(col, op, id, doc, v, origin),
+          ...this.core.routing.snapshotEnv(col, op, id, doc, v, origin),
           ch: channel,
           at: place,
         };
         opts.envs?.add(env);
         const to = new Set(
-          op === 'remove' ? before : this.core.holders(col, id)
+          op === 'remove' ? before : this.core.routing.holders(col, id)
         );
         to.delete(origin);
         if (opts.except) to.delete(opts.except);
-        this.core.deliver(env, to);
+        this.core.routing.deliver(env, to);
       }
       return [entry];
     });
@@ -278,7 +278,7 @@ export class Removals {
       this.core.restoreEntry({ ...e, pre });
       for (const u of e.under ?? []) {
         if (u.op === 'layer') {
-          this.core.applyLayerEnv(e.col, u);
+          this.core.layering.applyLayerEnv(e.col, u);
           continue;
         }
         const change = e.col.applyOp(
@@ -304,7 +304,7 @@ export class Removals {
     e: Pick<SetEntry, 'col' | 'id' | 'pre' | 'unplace' | 'preTomb' | 'under'>,
     stamp: HLC
   ): SetEntry['pre'] | undefined {
-    const waiting = this.core
+    const waiting = this.core.acks
       .waiting()
       .flatMap((p) => [p, ...(p.carried ?? [])]);
     for (const o of waiting) {
@@ -328,7 +328,7 @@ export class Removals {
    *  took along here: keep it in case that is taken back. */
   noteUnder(env: OpEnvelope): void {
     const v = env.at?.v ?? env.v;
-    for (const w of this.core.waiting()) {
+    for (const w of this.core.acks.waiting()) {
       for (const e of w.carried ?? [])
         if (e.id === env.id && e.col.rtype === env.rtype)
           (e.under ??= []).push(env);
@@ -394,7 +394,7 @@ export class Removals {
         show.push(e);
         continue;
       }
-      const other = this.core
+      const other = this.core.acks
         .waiting()
         .find(
           (w) =>
@@ -417,20 +417,20 @@ export class Removals {
     const all = [p, ...[...(p.carried ?? [])].reverse()].map((e) => ({
       col: e.col,
       id: e.id,
-      had: [...this.core.holders(e.col, e.id), ...(e.shown ?? [])],
+      had: [...this.core.routing.holders(e.col, e.id), ...(e.shown ?? [])],
       // Its writer goes back to what it had: not what came since.
       except:
         !('write' in e) && (e.under?.length || e.rebased) ? undefined : except,
     }));
-    this.core.revertPending(p, at);
+    this.core.acks.revertPending(p, at);
     this.revertCarried(p.carried ?? []);
     return () => {
-      for (const e of all) this.core.restate(e.col, e.id, e.had, e.except);
+      for (const e of all) this.core.acks.restate(e.col, e.id, e.had, e.except);
       if (p.write.op !== 'remove' || this.core.upstream) return;
       // What came below them while they were away, nobody has.
       const known = new Set(all.map((e) => e.id));
       for (const { col, id } of this.below(p.id))
-        if (!known.has(id)) this.core.restate(col, id);
+        if (!known.has(id)) this.core.acks.restate(col, id);
     };
   }
 
@@ -466,11 +466,11 @@ export class Removals {
       return reject('denied');
     const v = this.core.clock.tick();
     const opId = uuid();
-    const env = this.core.envelope(col, w, v, opId);
+    const env = this.core.routing.envelope(col, w, v, opId);
     set.envs.add(env);
     const hop = this.core.homes.hopToward(decider)!;
-    this.core.towardDecider.set(env, hop);
-    this.core.deliver(env, new Set([hop]));
+    this.core.routing.towardDecider.set(env, hop);
+    this.core.routing.deliver(env, new Set([hop]));
     unplace();
     // Shown here at once as this peer knew it, a hair older than the home's
     // answer, which stamps the root `v` and may know more.
@@ -491,7 +491,7 @@ export class Removals {
     if (!root) return reject('not-restorable');
     set.entries.push({ ...root, opId }, ...rest);
     return {
-      ack: this.core.awaitAck(opId, {
+      ack: this.core.acks.awaitAck(opId, {
         col,
         id: w.id,
         hop,

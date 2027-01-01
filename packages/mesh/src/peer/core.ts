@@ -13,9 +13,9 @@ import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from '../home.js';
 import { Lazy } from '../lazy.js';
 import { MAILBOX_RTYPE, type Mailboxes, mailboxModel } from '../mailbox.js';
 import { compileModels, declarationHash, type ModelClass, modelOf, type ModelRead, sameModel } from '../model.js';
-import { deepEqual, deletePath, type FieldWrite, fieldWrites, flattenToLeaves, getPath, hasPath, pathAtOrAbove, setPath } from '../paths.js';
+import { deepEqual, deletePath, type FieldWrite, fieldWrites, flattenToLeaves, setPath } from '../paths.js';
 import type { Repair } from '../repair.js';
-import { type AppliedChange, type Creator, type DocState, docWrites, type LayerValue, type LayerWrite } from '../replica.js';
+import type { AppliedChange } from '../replica.js';
 import { roundFloats, Shapes } from '../shapes.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from '../share.js';
 import { DirectRoutes, SIBLING_DEFAULTS, SiblingPairs } from '../siblings.js';
@@ -23,15 +23,18 @@ import { type KeyPair, KeyRing, Signer } from '../signing.js';
 import { compareHLC, type Grant, grantAllows, type GrantInput, type HLC, isClientParticipant, type NodeRef, participantServer, type Right, subscriptionMatches } from '../sync.js';
 import type { MeshTransport, PeerLink } from '../transport.js';
 import { UNIT_IDLE_MS, Units } from '../units.js';
-import type { AckMsg, DocOp, GoneMsg, MeshMessage, OpEnvelope, SnapshotDoc, SnapshotScope, SubScope, UnsaveRequest } from '../wire.js';
+import type { DocOp, OpEnvelope, SnapshotScope, SubScope, UnsaveRequest } from '../wire.js';
 import { Access } from './access.js';
+import { Acks } from './acks.js';
 import { Caches } from './caches.js';
 import { PeerClocks } from './clocks.js';
 import { Comparing } from './comparing.js';
+import { Endings } from './endings.js';
 import { GrantDelivery } from './grants.js';
 import { Homes } from './homes.js';
 import { CollectionHost } from './host.js';
 import { Keys } from './keys.js';
+import { Layering } from './layers.js';
 import { Links } from './links.js';
 import { Loading } from './loading.js';
 import { MailLinks } from './mail.js';
@@ -39,13 +42,14 @@ import { Moves } from './moves.js';
 import { Ordering } from './order.js';
 import { Places } from './places.js';
 import { Removals } from './removals.js';
+import { Routing } from './routing.js';
 import { Serving } from './serving.js';
 import { Shares } from './shares.js';
 import { Subscribing } from './subscribing.js';
-import type { AnyCollection, ExpiredAck, ForwardedAck, Interest, LivePlaces, MeshPeerConfig, MeshStatus, OpenBatch, OpenSet, OutSub, PendingAck, SetEntry, TombPlace, UndoGroup, Waiting } from './types.js';
+import type { AnyCollection, ForwardedAck, Interest, LivePlaces, MeshPeerConfig, MeshStatus, OpenBatch, OpenSet, PendingAck, SetEntry, TombPlace, UndoGroup } from './types.js';
 import { UndoLog } from './undo.js';
 import { UnitLegs } from './unitLegs.js';
-import { cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isUnsave, LATE_ACK_GRACE, makeUndoEntry, newest, NO_UNIT_YET, removalKey, SetRefused, SIBLING_TICK_MS, uuid, wholeWrites } from './util.js';
+import { cameFrom, CLOSED, done, errMsg, FAR_AHEAD, isFieldOp, isFieldWrites, isObject, isPlace, isSettled, isUnsave, makeUndoEntry, NO_UNIT_YET, removalKey, SetRefused, SIBLING_TICK_MS, uuid, wholeWrites } from './util.js';
 import { MeshValue } from './value.js';
 
 export class Core {
@@ -76,15 +80,6 @@ export class Core {
   readonly keyRing: KeyRing;
   readonly links = new Map<string, PeerLink>();
   readonly units: Units<Interest>;
-  /** Acks we wait for on behalf of the writer we forwarded a write for;
-   *  `key` is the written document (`rtype\0id`), a pending write here. */
-  readonly forwardedAcks = new Map<string, ForwardedAck>();
-  /** Documents (`rtype\0id`) a source told us to forget while a write to them
-   *  waited for its answer: forgotten once none does (settleOwed). `gone`:
-   *  its home had no such document, until it takes a write to it. */
-  readonly owedDrops = new Map<string, 'gone' | 'unserved'>();
-  readonly pendingAcks = new Map<string, PendingAck>();
-  readonly expiredAcks = new Map<string, ExpiredAck>();
   readonly statusObservers: ((s: MeshStatus) => void)[] = [];
   readonly transports: MeshTransport[];
   readonly repair: Repair;
@@ -145,6 +140,10 @@ export class Core {
   readonly subs: Subscribing;
   readonly comparing: Comparing;
   readonly caches: Caches;
+  readonly acks: Acks;
+  readonly layering: Layering;
+  readonly endings: Endings;
+  readonly routing: Routing;
 
   constructor(cfg: MeshPeerConfig) {
     this.cfg = cfg;
@@ -170,6 +169,10 @@ export class Core {
     this.subs = new Subscribing(this);
     this.comparing = new Comparing(this);
     this.caches = new Caches(this);
+    this.acks = new Acks(this);
+    this.layering = new Layering(this);
+    this.endings = new Endings(this);
+    this.routing = new Routing(this);
     this.repair = this.comparing.newRepair();
     this.grantStore = new GrantStore(
       this.id,
@@ -195,7 +198,7 @@ export class Core {
         id: this.id,
         upstream: () => this.upstream,
         linked: (p) => this.links.has(p),
-        send: (p, m) => this.transmit(p, m),
+        send: (p, m) => this.routing.transmit(p, m),
         sendBinary: (p, frame) => {
           const link = this.links.get(p);
           if (!link?.sendBinary) return false;
@@ -540,7 +543,7 @@ export class Core {
     return {
       peers: [...this.links.keys()].map((id) => ({ id })),
       incompatible: [...this.linking.incompatible.values()],
-      pendingAcks: this.pendingAcks.size,
+      pendingAcks: this.acks.pendingAcks.size,
       // The mesh's own interests (tab homes, shares, units that were read)
       // are not listed.
       subscriptions: [...this.subs.interests.values()]
@@ -876,7 +879,7 @@ export class Core {
     const had = new Map(
       looseNow().map((d) => [
         d.id,
-        this.holders(this.collections.get(d.rtype)!, d.id),
+        this.routing.holders(this.collections.get(d.rtype)!, d.id),
       ])
     );
     const pending: PendingAck[] = [];
@@ -885,10 +888,10 @@ export class Core {
       const e = set.entries[i];
       if (taken.has(e)) continue;
       if (e.opId !== undefined) {
-        const p = this.pendingAcks.get(e.opId);
+        const p = this.acks.pendingAcks.get(e.opId);
         if (p) {
           clearTimeout(p.timer);
-          this.pendingAcks.delete(e.opId);
+          this.acks.pendingAcks.delete(e.opId);
           pending.push(p);
           const all = [e, ...(p.carried ?? [])];
           if (others.some((o) => all.some((x) => x.id === o.id))) {
@@ -906,7 +909,7 @@ export class Core {
       if (!this.upstream)
         for (const p of had.get(id) ??
           [...this.serving.inSubs.keys()].filter((p) => this.homes.isOwnParticipant(p)))
-          this.transmit(p, { t: 'drop', docs: [{ rtype, id }], refused: true });
+          this.routing.transmit(p, { t: 'drop', docs: [{ rtype, id }], refused: true });
     }
     for (const p of pending.reverse())
       p.resolve({ status: 'rejected', reason, current: p.col.get(p.id) });
@@ -923,11 +926,11 @@ export class Core {
   /** Take back a write of a refused set, with what it carried along, but not
    *  what another set of the batch wrote to the same documents (`others`). */
   takeOutWrite(p: PendingAck, others: readonly SetEntry[]): void {
-    this.revertPending(p);
+    this.acks.revertPending(p);
     this.removals.revertCarried(p.carried ?? []);
     // What those go back to, if they are refused too, has changed.
     for (const o of others) {
-      const w = o.opId === undefined ? undefined : this.pendingAcks.get(o.opId);
+      const w = o.opId === undefined ? undefined : this.acks.pendingAcks.get(o.opId);
       if (w)
         Object.assign(o, { pre: w.pre, unplace: w.unplace, preTomb: w.preTomb });
     }
@@ -1020,8 +1023,8 @@ export class Core {
       for (const [peer, ops] of msgs)
         this.keyBook.signMine(ops, peer);
       for (const [peer, ops] of msgs)
-        if (ops.length > 1) this.transmit(peer, { t: 'tx', ops });
-        else for (const op of ops) this.transmit(peer, op);
+        if (ops.length > 1) this.routing.transmit(peer, { t: 'tx', ops });
+        else for (const op of ops) this.routing.transmit(peer, op);
       for (const fn of this.txThen.splice(0)) fn();
     }
   }
@@ -1139,12 +1142,12 @@ export class Core {
     this.units.close();
     clearInterval(this.siblingTimer);
     clearInterval(this.keyBook.keyTimer);
-    clearInterval(this.beat);
+    clearInterval(this.endings.beat);
     for (const t of this.transports) t.stop();
-    for (const p of this.pendingAcks.values()) clearTimeout(p.timer);
-    this.pendingAcks.clear();
-    for (const e of this.expiredAcks.values()) clearTimeout(e.timer);
-    this.expiredAcks.clear();
+    for (const p of this.acks.pendingAcks.values()) clearTimeout(p.timer);
+    this.acks.pendingAcks.clear();
+    for (const e of this.acks.expiredAcks.values()) clearTimeout(e.timer);
+    this.acks.expiredAcks.clear();
     this.mail.close();
     for (const peerId of [...this.timing.clocks.keys()]) this.timing.stopClockSync(peerId);
     this.blobService.close();
@@ -1154,12 +1157,6 @@ export class Core {
 
   connected(peerId: string): boolean {
     return this.links.has(peerId);
-  }
-
-  /** The writes that wait for their home's answer. */
-  waiting(): Waiting[] {
-    if (!this.pendingAcks.size && !this.forwardedAcks.size) return [];
-    return [...this.pendingAcks.values(), ...this.forwardedAcks.values()];
   }
 
   /** PeerCore: what taps are told beside a change (see AppliedChange). */
@@ -1197,14 +1194,14 @@ export class Core {
     if (!hop) return reject('authority-offline');
     if (!this.access.grantorOfWrite(decider, col.rtype, w.id)) return reject('denied');
     const opId = uuid();
-    const env = this.envelope(col, w, v, opId);
+    const env = this.routing.envelope(col, w, v, opId);
     set.envs.add(env);
-    this.towardDecider.set(env, hop);
-    this.deliver(env, new Set([hop]));
+    this.routing.towardDecider.set(env, hop);
+    this.routing.deliver(env, new Set([hop]));
     const pre = col.replica.captureState(w.id);
     set.entries.push({ col, id: w.id, pre, channel: w.channel, opId });
     return {
-      ack: this.awaitAck(opId, {
+      ack: this.acks.awaitAck(opId, {
         col,
         id: w.id,
         hop,
@@ -1290,11 +1287,11 @@ export class Core {
       { origin, channel: base }
     );
     if (change) this.notifyLater(() => col.notify(change));
-    this.startBeat();
+    this.endings.startBeat();
     this.afterCommit(() => {
       // Who asked has it with the answer: again, it would undo what came since.
-      for (const p of this.holders(col, id))
-        if (p !== via) this.sendState(col, id, p);
+      for (const p of this.routing.holders(col, id))
+        if (p !== via) this.acks.sendState(col, id, p);
     });
     return undefined;
   }
@@ -1331,25 +1328,6 @@ export class Core {
     } catch (e) {
       console.error('[mesh] tap failed:', e);
     }
-  }
-
-  /** Register a write awaiting its decider's verdict. */
-  awaitAck(
-    opId: string,
-    p: Omit<PendingAck, 'timer' | 'resolve' | 'replays'>
-  ): Promise<WriteOutcome> {
-    if (!this.upstream) p.shown ??= this.holders(p.col, p.id);
-    return new Promise<WriteOutcome>((resolve) => {
-      const timer = setTimeout(
-        () => this.expirePending(opId),
-        this.cfg.ackTimeoutMs ?? 4000
-      );
-      const replays = this.history.replaying && {
-        group: this.history.replaying.group,
-        part: this.currentSet!,
-      };
-      this.pendingAcks.set(opId, { ...p, replays, timer, resolve });
-    });
   }
 
   /** PeerCore: a stamped change to (rtype, id) was applied here. Each leg
@@ -1514,7 +1492,7 @@ export class Core {
     const col = c as unknown as AnyCollection;
     // A commit clears the previews it lands on, here at once. If it is
     // refused, everyone else has to hear that they are over.
-    const ends = this.ownPreviews(col, w);
+    const ends = this.layering.ownPreviews(col, w);
     this.warnUnbatched(col.rtype, w);
     const h = this.write(col, w);
     if (w.op === 'upsert' || w.op === 'move' || w.op === 'restore')
@@ -1524,7 +1502,7 @@ export class Core {
       : {
           ack: h.ack.then((o) => {
             if (o.status === 'rejected' || o.status === 'reverted')
-              this.endPreviews(col, w.id, ends);
+              this.layering.endPreviews(col, w.id, ends);
             return o;
           }),
         };
@@ -1550,7 +1528,7 @@ export class Core {
         // Where it sits and that it goes: said where the document is.
         w = { ...w, channel: base };
         ch = this.channels.get(base)!;
-      } else if (col.order.above(w.channel, base)) return this.writeLayer(col, w);
+      } else if (col.order.above(w.channel, base)) return this.layering.writeLayer(col, w);
       else if (w.channel !== base && (w.op !== 'upsert' || w.path))
         // A field of a document that isn't saved: saving it saves all of it.
         w = {
@@ -1886,9 +1864,9 @@ export class Core {
     // For removes, routing/ancestry must be resolved before the index entry dies.
     const preRecipients =
       w.op === 'remove'
-        ? this.recipients(col, w.id)
+        ? this.routing.recipients(col, w.id)
         : w.op === 'move'
-          ? this.holders(col, w.id)
+          ? this.routing.holders(col, w.id)
           : undefined;
     const isLocal = ch.local;
 
@@ -1913,13 +1891,13 @@ export class Core {
     const undoGroup = undoEntry ? this.currentGroup : null;
 
     const opId = guarded && decider !== 'self' ? uuid() : undefined;
-    const env = this.envelope(col, { ...w, data }, v, opId);
+    const env = this.routing.envelope(col, { ...w, data }, v, opId);
     set?.envs.add(env);
-    if (base === undefined && w.op === 'upsert') this.firm.add(env);
-    if (!isLocal) this.fanout(col, env, preRecipients, decider);
-    this.startBeat();
+    if (base === undefined && w.op === 'upsert') this.layering.firm.add(env);
+    if (!isLocal) this.routing.fanout(col, env, preRecipients, decider);
+    this.endings.startBeat();
     if (decider === 'self' && change.op === 'upsert' && pre && !pre.doc) {
-      this.layersAfter(col, w.id);
+      this.layering.layersAfter(col, w.id);
       this.tellParked(col, w.id);
     }
 
@@ -1969,7 +1947,7 @@ export class Core {
     // Remote decider: register the pending guarded write. The undo entry
     // rides the pending record — pushed only once the decider confirms.
     return {
-      ack: this.awaitAck(opId!, {
+      ack: this.acks.awaitAck(opId!, {
         col,
         id: w.id,
         hop: this.homes.hopToward(decider)!,
@@ -1995,7 +1973,7 @@ export class Core {
       return;
     if (env.origin === this.id) return void this.refuseOwn(senderId, [env]);
     if (!env.v || ch.local || !col.order.has(env.ch)) return;
-    if (env.op === 'layer') return this.handleLayer(senderId, env, col);
+    if (env.op === 'layer') return this.layering.handleLayer(senderId, env, col);
     // A write that arrives alone is a set of one; one of a stream is
     // applied and passed on, nothing else.
     if (
@@ -2003,7 +1981,7 @@ export class Core {
       col.replica.has(env.id) &&
       this.linking.isValue(env)
     )
-      return this.handleFrame(senderId, env, col);
+      return this.layering.handleFrame(senderId, env, col);
     return this.applySet(senderId, [env]);
   }
 
@@ -2017,12 +1995,12 @@ export class Core {
     reason: string
   ): void {
     if (env.ack)
-      this.sendTo(senderId, {
+      this.routing.sendTo(senderId, {
         t: 'ack',
         opId: env.ack,
         status: 'rejected',
         reason,
-        ...this.standing(col, env.id),
+        ...this.endings.standing(col, env.id),
         rtype: env.rtype,
         id: env.id,
       });
@@ -2062,7 +2040,7 @@ export class Core {
    *  while there was no document count now, and nobody else has them. */
   tellParked(col: AnyCollection, id: string): void {
     if (this.upstream || !col.replica.pathStampsOf(id)) return;
-    for (const p of this.holders(col, id)) this.moves.sendWhole(id, p);
+    for (const p of this.routing.holders(col, id)) this.moves.sendWhole(id, p);
   }
 
   shake(id: string): void {
@@ -2104,11 +2082,11 @@ export class Core {
         !col.replica.has(env.id)
           ? env.op === 'remove' && this.isShaken(env.id)
           : col.ancestorChain(env.id).some((d) => this.isShaken(d)) &&
-            this.holders(col, env.id).includes(peer)
+            this.routing.holders(col, env.id).includes(peer)
       ) {
         // It may take that for newer than what it wrote on top meanwhile.
         this.shake(env.id);
-        this.sendState(col, env.id, peer);
+        this.acks.sendState(col, env.id, peer);
         // After what the open set still sends.
         this.notifyLater(() => this.tellIfGone(peer, col, env.id));
       }
@@ -2127,7 +2105,7 @@ export class Core {
       this.shake(env.id);
     if (
       col.ancestorChain(env.id).some((d) => this.isShaken(d)) &&
-      this.holders(col, env.id).includes(peer)
+      this.routing.holders(col, env.id).includes(peer)
     ) {
       this.shake(env.id);
       this.moves.sendWhole(env.id, peer);
@@ -2141,7 +2119,7 @@ export class Core {
   tellIfGone(peer: string, col: AnyCollection, id: string): void {
     if (!col.stores) return;
     if (!col.replica.has(id) || !this.access.readable(peer, col.rtype, id))
-      this.transmit(peer, {
+      this.routing.transmit(peer, {
         t: 'drop',
         docs: [{ rtype: col.rtype, id }],
         refused: true,
@@ -2199,7 +2177,7 @@ export class Core {
   refuseAll(senderId: string, ops: OpEnvelope[], reason: string): void {
     for (const { ack, rtype, id } of ops)
       if (ack)
-        this.sendTo(senderId, {
+        this.routing.sendTo(senderId, {
           t: 'ack',
           opId: ack,
           status: 'rejected',
@@ -2431,7 +2409,7 @@ export class Core {
       for (const it of items) this.unitLegs.missedInUnit(senderId, it.env);
       for (const it of items) place(it);
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
-      for (const { col, env } of items) this.layersAgain(col, env.id, senderId);
+      for (const { col, env } of items) this.layering.layersAgain(col, env.id, senderId);
       for (const id of provisional) this.places.unplace(id);
       const told = new Set<string>();
       for (const { col, env, decider: d } of items) {
@@ -2443,13 +2421,13 @@ export class Core {
           told.add(env.id);
           if (
             !col.replica.has(env.id) ||
-            !this.holders(col, env.id).includes(senderId)
+            !this.routing.holders(col, env.id).includes(senderId)
           )
             this.tellIfGone(senderId, col, env.id);
           else if (!env.ack) {
             // Over what its writer wrote on top meanwhile, too.
             this.shake(env.id);
-            this.sendState(col, env.id, senderId);
+            this.acks.sendState(col, env.id, senderId);
           }
           continue;
         }
@@ -2771,9 +2749,9 @@ export class Core {
             if (set.failed !== undefined) throw new SetRefused(set.failed);
           }
           if (env.op === 'remove')
-            it.preRecipients = this.recipients(col, env.id);
+            it.preRecipients = this.routing.recipients(col, env.id);
           else if (env.op === 'move')
-            it.preRecipients = this.holders(col, env.id);
+            it.preRecipients = this.routing.holders(col, env.id);
           const own = it.guarded && it.corrected;
           // A correction is the deciding peer's own write: fresh stamp, origin.
           it.v = own ? this.clock.tick() : env.v;
@@ -2840,7 +2818,7 @@ export class Core {
       const lost =
         env.op === 'remove' && !change && col.replica.has(env.id);
       if (it.guarded)
-        this.sendTo(senderId, {
+        this.routing.sendTo(senderId, {
           t: 'ack',
           opId: env.ack!,
           status: corrected ? 'corrected' : 'acked',
@@ -2852,42 +2830,42 @@ export class Core {
           rtype: env.rtype,
           id: env.id,
           ...(env.op === 'unsave' && col.replica.has(env.id)
-            ? { status: 'corrected' as const, ...this.standing(col, env.id) }
+            ? { status: 'corrected' as const, ...this.endings.standing(col, env.id) }
             : {}),
         });
       if (!change) {
         if (it.provisional) this.places.unplace(env.id);
         if (env.op === 'remove')
-          this.layersBefore(senderId, col, env, it.preRecipients);
-        else if (env.op === 'upsert') this.layersAgain(col, env.id, senderId);
+          this.layering.layersBefore(senderId, col, env, it.preRecipients);
+        else if (env.op === 'upsert') this.layering.layersAgain(col, env.id, senderId);
         // Written again since: its remover let go of all it knew of it,
         // the place too, which may be newer than that write.
-        if (lost && this.holders(col, env.id).includes(senderId))
+        if (lost && this.routing.holders(col, env.id).includes(senderId))
           this.moves.sendWhole(env.id, senderId);
         this.answerUnacked(senderId, it);
         continue;
       }
       queue(it.queued ?? new Map());
-      this.startBeat();
+      this.endings.startBeat();
       const fwd: OpEnvelope =
         it.guarded && corrected
           ? { ...env, data, v: it.v, origin: this.id, ack: undefined }
           : it.guarded
             ? { ...env, ack: undefined }
             : { ...env, data };
-      if (it.fresh) this.firm.add(fwd);
+      if (it.fresh) this.layering.firm.add(fwd);
       // An unguarded op of the set (runtime) still goes on toward its own
       // decider.
       if (!it.guarded && it.decider !== 'self' && it.arrived.sig)
         this.passAsSent(senderId, col, fwd, it.arrived);
-      this.relay(
+      this.routing.relay(
         col,
         fwd,
         senderId,
         it.preRecipients,
         it.guarded ? 'self' : it.decider
       );
-      if (env.op === 'upsert') this.layersAfter(col, env.id);
+      if (env.op === 'upsert') this.layering.layersAfter(col, env.id);
       if (it.fresh) this.tellParked(col, env.id);
       this.ordering.tellPlace(senderId, col, env);
       this.answerUnacked(senderId, it);
@@ -2928,19 +2906,19 @@ export class Core {
       return;
     }
     if (env.state) {
-      const had = this.holders(col, env.id);
-      this.takeState(senderId, col, env.id, {
+      const had = this.routing.holders(col, env.id);
+      this.acks.takeState(senderId, col, env.id, {
         doc: data as Record<string, unknown>,
         root: env.v,
         paths: new Map(Object.entries(env.state)),
         place: env.at,
         tomb: undefined,
-        ...this.baseFrom(col, env.id, senderId, env.ch, env.by ?? env.origin),
+        ...this.layering.baseFrom(col, env.id, senderId, env.ch, env.by ?? env.origin),
       });
-      this.owedDrops.delete(`${env.rtype}\0${env.id}`);
+      this.acks.owedDrops.delete(`${env.rtype}\0${env.id}`);
       // An unanswered removal of ours still hides it.
       if (it.provisional && !col.replica.has(env.id)) this.places.unplace(env.id);
-      return this.restate(col, env.id, had, senderId);
+      return this.acks.restate(col, env.id, had, senderId);
     }
     if (
       env.op === 'remove' &&
@@ -2950,12 +2928,12 @@ export class Core {
       this.removals.takeBelow(col, env.id, env.v!);
     const preRecipients =
       env.op === 'remove'
-        ? this.recipients(col, env.id)
+        ? this.routing.recipients(col, env.id)
         : env.op === 'move'
-          ? this.holders(col, env.id)
+          ? this.routing.holders(col, env.id)
           : undefined;
     if (env.op === 'upsert')
-      this.owedDrops.delete(`${env.rtype}\0${env.id}`);
+      this.acks.owedDrops.delete(`${env.rtype}\0${env.id}`);
     const anew = !it.guarded && col.replica.isTombstoned(env.id);
     const fresh = env.op === 'upsert' && !col.replica.has(env.id);
     if (fresh && this.unitLegs.isStray(senderId, env)) {
@@ -2972,18 +2950,18 @@ export class Core {
       { origin: env.origin, channel: env.ch, via: senderId, by: env.by },
       env.at
     );
-    if (change) this.startBeat();
+    if (change) this.endings.startBeat();
     if (!change) {
       if (it.provisional) this.places.unplace(env.id);
-      if (env.op === 'remove') this.layersBefore(senderId, col, env, preRecipients);
+      if (env.op === 'remove') this.layering.layersBefore(senderId, col, env, preRecipients);
       if (env.op === 'move') this.unitLegs.movedInUnheld(senderId, env);
       // Its writer moved it on meanwhile, and still has to hear (noteSettled).
       if (isSettled(env.at) && col.replica.has(env.id))
-        this.relay(col, env, senderId, preRecipients, it.decider);
+        this.routing.relay(col, env, senderId, preRecipients, it.decider);
       // Not here (yet, or any more): its home may well have it.
       if (hop && cameFrom(senderId, env) && !col.replica.has(env.id)) {
-        this.towardDecider.set(env, hop);
-        this.deliver(env, new Set([hop]));
+        this.routing.towardDecider.set(env, hop);
+        this.routing.deliver(env, new Set([hop]));
       }
       this.answerUnacked(senderId, it);
       return;
@@ -3007,17 +2985,17 @@ export class Core {
     // anyway. data === env.data except for validated upserts, so this is a
     // no-op for patch/remove.
     const fwd = { ...env, data };
-    if (fresh) this.firm.add(fwd);
+    if (fresh) this.layering.firm.add(fwd);
     if (hop && it.arrived.sig) this.passAsSent(senderId, col, fwd, it.arrived);
-    this.relay(col, fwd, senderId, preRecipients, it.decider);
-    if (env.op === 'upsert') this.layersAfter(col, env.id);
+    this.routing.relay(col, fwd, senderId, preRecipients, it.decider);
+    if (env.op === 'upsert') this.layering.layersAfter(col, env.id);
     // Writes that came before the document count now, and nobody else has
     // them.
     if (fresh && (col.replica.pathStampsOf(env.id) || this.placedSince(col, env)))
-      this.restate(col, env.id, undefined, senderId);
+      this.acks.restate(col, env.id, undefined, senderId);
     // Nor has anyone what sat below it while it was away.
     if (fresh && !this.upstream)
-      for (const d of this.removals.below(env.id)) this.restate(d.col, d.id);
+      for (const d of this.removals.below(env.id)) this.acks.restate(d.col, d.id);
     if (anew && change.op === 'upsert' && it.decider === 'self')
       this.placeAnew(col, env.id);
     if (it.decider === 'self') this.ordering.tellPlace(senderId, col, env);
@@ -3069,7 +3047,7 @@ export class Core {
       preTomb: this.tombPlace(env.id),
       write: { op: env.op, path: env.path, data: env.data, place: env.at, meta },
     };
-    this.towardDecider.set(env, hop);
+    this.routing.towardDecider.set(env, hop);
     this.passAsSent(senderId, col, env, it.arrived);
     if (
       env.op === 'restore' ||
@@ -3080,8 +3058,8 @@ export class Core {
     ) {
       w.yielded = env.op !== 'restore';
       if (it.provisional) this.places.unplace(env.id);
-      this.forwardAck(env.ack!, w);
-      return this.deliver(env, new Set([hop]));
+      this.acks.forwardAck(env.ack!, w);
+      return this.routing.deliver(env, new Set([hop]));
     }
     if (env.op === 'remove') {
       w.carried = this.removals.applyCarried(
@@ -3105,9 +3083,9 @@ export class Core {
     }
     const before =
       env.op === 'remove'
-        ? this.recipients(col, env.id)
+        ? this.routing.recipients(col, env.id)
         : env.op === 'move'
-          ? this.holders(col, env.id)
+          ? this.routing.holders(col, env.id)
           : undefined;
     const change = col.applyOp(
       env.op,
@@ -3118,15 +3096,15 @@ export class Core {
       meta,
       env.at
     );
-    w.shown = [...(before ?? []), ...this.holders(col, env.id)];
-    this.forwardAck(env.ack!, w);
+    w.shown = [...(before ?? []), ...this.routing.holders(col, env.id)];
+    this.acks.forwardAck(env.ack!, w);
     if (!change) {
       if (it.provisional) this.places.unplace(env.id);
-      return this.deliver(env, new Set([hop]));
+      return this.routing.deliver(env, new Set([hop]));
     }
     this.safeTaps(col, change);
-    this.relay(col, env, senderId, before, it.decider);
-    if (env.op === 'upsert') this.layersAfter(col, env.id);
+    this.routing.relay(col, env, senderId, before, it.decider);
+    if (env.op === 'upsert') this.layering.layersAfter(col, env.id);
   }
 
   /** Its home gets the write `env` as it was signed (`arrived`): what this
@@ -3312,1413 +3290,6 @@ export class Core {
     return false;
   }
 
-  // --- acks --------------------------------------------------------------------------------
-
-  handleAck(senderId: string, msg: AckMsg): void {
-    const fwd = this.forwardedAcks.get(msg.opId);
-    if (fwd) {
-      if (fwd.hop !== senderId) return;
-      this.forwardedAcks.delete(msg.opId);
-      clearTimeout(fwd.timer);
-      return this.passAck(senderId, fwd, msg);
-    }
-    const p = this.pendingAcks.get(msg.opId);
-    if (!p) return this.handleLateAck(senderId, msg);
-    if (p.hop !== senderId) return;
-    this.pendingAcks.delete(msg.opId);
-    clearTimeout(p.timer);
-
-    if (msg.status === 'acked') {
-      // No longer there also when the document went for a while.
-      if (p.yielded || isFieldWrite(p)) this.applyPendingAgain(p);
-      if (p.write.place) this.moves.forgetLeft(p.id, p.pre.place?.parent);
-      if (p.write.op === 'restore' && msg.back) {
-        // What we showed that the home did not bring back.
-        const back = new Set(msg.back.map((d) => d.id));
-        const not = (p.carried ?? []).filter((e) => !back.has(e.id));
-        const had = not.map((e) => this.holders(e.col, e.id));
-        if (back.has(p.id)) this.removals.revertCarried(not);
-        else this.removals.takeBack(p)();
-        not.forEach((e, i) => this.restate(e.col, e.id, had[i]));
-      }
-      if (p.write.op === 'remove')
-        for (const e of msg.lost
-          ? this.removals.revertCarried(p.carried ?? [])
-          : this.removals.showSpared(p.id, p.carried ?? []))
-          this.restate(e.col, e.id);
-      if (p.write.op === 'remove' && p.stamp)
-        this.removedAt(p.col, p.id, p.stamp, this.id);
-      if (!msg.lost) this.forgetLoose(p);
-      // What this peer writes elsewhere is told once it is in.
-      for (const e of [p, ...(p.carried ?? [])]) this.tellStanding(e.col, e.id);
-      if (p.undo && !msg.lost) this.history.pushUndo(p.undo, p.undoGroup);
-      this.settleOwed(p);
-      p.resolve({ status: 'acked' });
-      return;
-    }
-    // The decider's document is on its clock, like any incoming data.
-    if (msg.value !== undefined && p.col.cfg.clockFields)
-      msg = {
-        ...msg,
-        value: this.timing.localizeClocks(p.col, undefined, msg.value, senderId),
-      };
-    if (msg.status === 'corrected') {
-      // A correction carries the whole corrected document, whatever shape
-      // the write had.
-      this.converge(senderId, p.col, p.id, msg);
-      this.restate(p.col, p.id);
-      // The decider stored a normalized value — log THAT as the action's
-      // result so a later guarded undo matches the doc's real state.
-      if (p.undo) {
-        p.undo.after = p.col.replica.raw(p.id);
-        p.undo.to = this.ordering.spotOf(p.col.rtype, p.id);
-        this.history.pushUndo(p.undo, p.undoGroup);
-      }
-      this.settleOwed(p);
-      p.resolve({ status: 'corrected', value: msg.value });
-      return;
-    }
-    // rejected: roll back our optimistic write (recency-gated), then converge
-    // on the decider's current value carried in the nack.
-    const tell = this.removals.takeBack(p, msg.at);
-    this.converge(senderId, p.col, p.id, msg);
-    tell();
-    this.settleOwed();
-    if (p.replays) this.history.replayRefused(p.replays);
-    p.resolve({
-      status: 'rejected',
-      reason: msg.reason ?? 'rejected',
-      current: msg.value,
-    });
-  }
-
-  /** The home answered a write we passed on for `fwd.to`: do here what the
-   *  writer will do, tell our other subscribers, and pass the answer on. */
-  passAck(from: string, fwd: ForwardedAck, msg: AckMsg): void {
-    const { col, id, to } = fwd;
-    if (msg.value !== undefined && col.cfg.clockFields)
-      msg = {
-        ...msg,
-        value: this.timing.localizeClocks(col, undefined, msg.value, from),
-      };
-    if (msg.status === 'acked') {
-      if (
-        (fwd.yielded || isFieldWrite(fwd)) &&
-        (this.applyPendingAgain(fwd) || fwd.yielded)
-      )
-        this.restate(col, id, undefined, to);
-      // Told to forget it while this was on its way: it is here, though.
-      if (this.isShaken(id) && this.holders(col, id).includes(to))
-        this.sendState(col, id, to);
-      if (fwd.write.op === 'remove')
-        for (const e of msg.lost
-          ? this.removals.revertCarried(fwd.carried ?? [])
-          : this.removals.showSpared(id, fwd.carried ?? []))
-          this.restate(e.col, e.id);
-      if (fwd.write.op === 'remove')
-        this.removedAt(col, id, fwd.stamp, fwd.write.meta.origin);
-      if (!msg.lost) this.forgetLoose(fwd);
-    } else if (msg.status === 'corrected') {
-      this.converge(from, col, id, msg);
-      this.restate(col, id, undefined, to);
-      // Others' writes to it may wait here, as below.
-      if (fwd.write.op === 'unsave')
-        msg = { ...msg, ...this.standing(col, id) };
-    } else {
-      const tell = this.removals.takeBack(fwd, msg.at, to);
-      this.converge(from, col, id, msg);
-      tell();
-      // The writer goes back to what it is here: others' writes may wait.
-      msg = {
-        ...msg,
-        rtype: col.rtype,
-        id,
-        ...this.standing(col, id),
-      };
-    }
-    this.transmit(to, msg);
-    if (msg.status === 'rejected') {
-      this.layersAgain(col, id, to);
-      const hides = this.caches.hiddenBy(col, id);
-      if (hides) (hides.untold ??= []).push({ to, col, id });
-      else this.tellIfGone(to, col, id);
-    }
-    for (const u of fwd.untold ?? []) this.tellIfGone(u.to, u.col, u.id);
-    this.settleOwed(msg.status === 'rejected' ? undefined : fwd);
-  }
-
-  /** The home took a write that put `id` below something that has left here
-   *  since (moved out of what we subscribe to): so has `id`. */
-  forgetLoose({ col, id, write, carried }: Waiting): void {
-    // Or a removal: what we heard since of documents below it went with it.
-    if (write.op === 'remove') {
-      const below = [id, ...(carried ?? []).map((e) => e.id)]
-        .filter((d) => !this.index.has(d))
-        .flatMap((d) => this.removals.restBelow(d));
-      if (below.length) this.caches.forgetDocs(below);
-      return;
-    }
-    if (write.op !== 'upsert' && write.op !== 'move') return;
-    if (!col.replica.has(id) || this.homes.homeKey(col.rtype, id) !== undefined) return;
-    if (this.subs.coveredNow()(col.rtype, id)) return;
-    this.caches.forgetDocs([{ rtype: col.rtype, id }]);
-  }
-
-  /** Forget what a source told us to while a write to it still waited.
-   *  `taken`: the write its home just took. */
-  settleOwed(taken?: Waiting): void {
-    this.unitLegs.askMissed();
-    if (!this.owedDrops.size) return;
-    if (taken && taken.write.op !== 'remove') {
-      const key = `${taken.col.rtype}\0${taken.id}`;
-      if (this.owedDrops.get(key) === 'gone') this.owedDrops.delete(key);
-    }
-    const pending = this.caches.pendingKeys();
-    const due = [...this.owedDrops.keys()].filter((k) => !pending.has(k));
-    for (const k of due) this.owedDrops.delete(k);
-    if (due.length)
-      this.caches.forgetDocs(
-        due.map((k) => {
-          const i = k.indexOf('\0');
-          return { rtype: k.slice(0, i), id: k.slice(i + 1) };
-        })
-      );
-  }
-
-  expirePending(opId: string): void {
-    const p = this.pendingAcks.get(opId);
-    if (!p) return;
-    this.pendingAcks.delete(opId);
-    this.removals.takeBack(p)();
-    this.settleOwed();
-    if (p.replays) this.history.replayRefused(p.replays);
-    p.resolve({ status: 'reverted' });
-    // The ack may only be late (a slow decider, a busy link): keep the write
-    // for a while so a late verdict still converges us (handleLateAck).
-    const timer = setTimeout(
-      () => this.expiredAcks.delete(opId),
-      (this.cfg.ackTimeoutMs ?? 4000) * LATE_ACK_GRACE
-    );
-    this.expiredAcks.set(opId, {
-      col: p.col,
-      id: p.id,
-      hop: p.hop,
-      stamp: p.stamp,
-      write: p.write,
-      timer,
-    });
-  }
-
-  /**
-   * An ack for a write whose timeout already rolled it back. The caller was
-   * told `reverted`, but the replica still has to end up where the decider is:
-   * - acked: the decider stored our write, so apply it again under its
-   *   original stamp (per-field LWW keeps anything written on top since);
-   * - corrected / rejected: converge on the document the decider sent.
-   * The undo entry is not revived: its action is long closed.
-   */
-  handleLateAck(senderId: string, msg: AckMsg): void {
-    const e = this.expiredAcks.get(msg.opId);
-    if (!e || e.hop !== senderId) return;
-    this.expiredAcks.delete(msg.opId);
-    clearTimeout(e.timer);
-    if (msg.status === 'acked') {
-      this.applyPendingAgain(e);
-      return this.restate(e.col, e.id);
-    }
-    if (msg.value !== undefined && e.col.cfg.clockFields)
-      msg = {
-        ...msg,
-        value: this.timing.localizeClocks(e.col, undefined, msg.value, senderId),
-      };
-    this.converge(senderId, e.col, e.id, msg);
-    this.restate(e.col, e.id);
-  }
-
-  /** Take over the document the decider sent with an ack, and where it sits
-   *  (it may have moved after its root was written). */
-  converge(
-    from: string,
-    col: AnyCollection,
-    id: string,
-    { value, v, paths, at, ch, by }: AckMsg
-  ): void {
-    if (value === undefined || !v) return;
-    const state: DocState<Record<string, unknown>> = {
-      doc: value as Record<string, unknown>,
-      root: v,
-      paths: new Map(Object.entries(paths ?? {})),
-      place: at ?? col.replica.placeOf(id),
-      tomb: undefined,
-      ...(ch !== undefined && col.order.has(ch)
-        ? this.baseFrom(col, id, from, ch, by)
-        : {}),
-    };
-    this.takeState(from, col, id, state, true);
-  }
-
-  /** Document `id` is `state` at its home (or at the server it reached us
-   *  through), as of all our writes to it that were answered: take that, and
-   *  put the unanswered ones back on top, each to go back to what it is put
-   *  on now. */
-  takeState(
-    from: string,
-    col: AnyCollection,
-    id: string,
-    state: DocState<Record<string, unknown>>,
-    /** It answers one write: those that need no answer, on a document that
-     *  isn't saved, aren't refused by it and stay. */
-    answers = false
-  ): void {
-    for (const v of [state.root, state.place?.v, ...state.paths.values()])
-      if (v) this.clock.observe(v);
-    if (state.doc !== undefined && this.places.idTaken(col, id, from)) return;
-    if (state.place) this.places.yieldMoves(id, state.place.parent);
-    const meta = {
-      origin: from,
-      channel: state.base ?? col.baseOf(id),
-      via: from,
-    };
-    const was = col.replica.captureState(id);
-    const preChain = col.ancestorChain(id);
-    const on: { e: Waiting | SetEntry; w: Waiting; stamp: HLC }[] = [];
-    for (const w of this.waiting())
-      for (const e of [w, ...(w.carried ?? [])])
-        if (e.id === id && e.col === col && e.stamp && !w.yielded)
-          on.push({ e, w, stamp: e.stamp });
-    on.sort((a, b) => compareHLC(a.stamp, b.stamp));
-    col.replica.restoreState(id, state, meta);
-    if (
-      answers &&
-      state.doc &&
-      was.base === state.base &&
-      !col.order.persisted(was.base)
-    )
-      for (const [path, v] of was.paths)
-        col.replica.fields(id, fieldAt(was.doc, path), v, meta);
-    for (const { e, w, stamp } of on) {
-      e.pre = col.replica.captureState(id);
-      e.unplace = e.pre.doc === undefined;
-      e.preTomb = e.under = undefined;
-      if (e !== w || w.write.op === 'remove') col.replica.remove(id, stamp, meta);
-      else if (w.write.op !== 'restore') {
-        // Replacing a document doesn't move it (see applyTx).
-        const stays =
-          w.write.op === 'upsert' && w.write.place?.v && col.replica.has(id);
-        const write = stays ? { ...w.write, place: undefined } : w.write;
-        col.replica.apply(write.op, id, write, stamp, write.meta);
-      }
-    }
-    const now = col.replica.captureState(id);
-    // Undone again, to go through the one place that moves documents.
-    col.replica.restoreState(id, was, meta);
-    const moved = now.place && this.moves.beginMove(col.rtype, id, now.place);
-    const { restored: _, ...change } = col.replica.restoreState(id, now, meta);
-    if (now.doc === undefined && was.doc !== undefined) {
-      this.homes.noteRemoved(id, preChain);
-      this.places.indexRemove(id, col.rtype);
-    } else this.replaceRestored(col, id, false, undefined);
-    if (
-      deepEqual(was.doc, now.doc) &&
-      was.base === now.base &&
-      was.place?.parent?.id === now.place?.parent?.id &&
-      was.place?.order === now.place?.order
-    )
-      return;
-    this.noteUnsaved(col, id, was.base, from);
-    this.safeTaps(col, change);
-    this.notifyLater(() => col.notify(change, preChain));
-    moved?.(change);
-  }
-
-  /** The decider took a write that is no longer applied here. */
-  applyPendingAgain(
-    p: Pick<Waiting, 'col' | 'id' | 'stamp' | 'write'>
-  ): boolean {
-    const { op, path, data, meta, place } = p.write;
-    // The home sent the documents.
-    if (op === 'restore' || op === 'unsave') return false;
-    if (op === 'move') this.places.yieldMoves(p.id, place?.parent);
-    const change = p.col.applyOp(op, p.id, path, data, p.stamp, meta, place);
-    if (change) this.safeTaps(p.col, change);
-    return !!change;
-  }
-
-  /** The home took a write of ours differently than we passed it on to our
-   *  subscribers (it refused or corrected it, or we gave up waiting): send
-   *  them the document as it stands now, to replace theirs (which may carry
-   *  the newer stamp of a write taken back). `before`: who had it; they forget
-   *  it if they don't get it now. `except`: it gets the answer itself. */
-  restate(
-    col: AnyCollection,
-    id: string,
-    before?: string[],
-    except?: string
-  ): void {
-    if (this.upstream || !col.stores) return;
-    const now = col.replica.has(id) ? this.holders(col, id) : [];
-    const doc = col.replica.raw(id);
-    // Hidden by a removal that waits: they had that, and hear how it ends.
-    if (!doc && this.caches.hiddenBy(col, id)) return;
-    if (doc) this.tellStanding(col, id);
-    for (const peer of new Set([...(before ?? []), ...now])) {
-      if (peer === except) continue;
-      if (now.includes(peer)) this.sendState(col, id, peer);
-      else
-        this.transmit(peer, {
-          t: 'drop',
-          docs: [{ rtype: col.rtype, id }],
-          // Gone, or only no longer theirs to see.
-          refused: !doc || undefined,
-        });
-    }
-  }
-
-  /** Tell taps document `id`, of another home (or none known until now), as it
-   *  stands here: no single change says it. */
-  tellStanding(col: AnyCollection, id: string): void {
-    const doc = col.replica.raw(id);
-    const main = col.order.main;
-    if (main === undefined || (doc && !col.isSaved(id))) return;
-    this.safeTaps(col, {
-      op: doc ? 'upsert' : 'remove',
-      rtype: col.rtype,
-      id,
-      ...(doc ? { doc } : { cached: true }),
-      v: doc ? col.replica.rootStamp(id) : col.replica.newestStamp(id),
-      origin: this.id,
-      channel: main,
-    });
-  }
-
-  /** Send `peer` document `id` as it stands here, to replace what it has. */
-  sendState(col: AnyCollection, id: string, peer: string): void {
-    const v = col.replica.rootStamp(id);
-    if (!v) return;
-    this.deliver(
-      {
-        ...this.snapshotEnv(col, 'upsert', id, col.replica.raw(id), v, this.id),
-        at: col.replica.placeOf(id),
-        state: col.replica.pathStampsOf(id) ?? {},
-      },
-      new Set([peer])
-    );
-    this.sendLayers(col, id, peer);
-  }
-
-  /** Take a write of ours back (see takeOut); a move to `at`, if the home
-   *  said where the document is. */
-  revertPending(
-    p: Waiting,
-    at?: Place
-  ): void {
-    const { col, id } = p;
-    let pre = this.removals.takeOut(p, p.stamp);
-    if (!pre) return;
-    if (p.write.op === 'move' && at) pre = { ...pre, place: at };
-    if (pre.doc !== undefined) {
-      if (this.places.idTaken(col, id, this.id)) return;
-      this.places.yieldMoves(id, pre.place?.parent);
-    }
-    const preChain = col.ancestorChain(id);
-    const moved = pre.place && this.moves.beginMove(col.rtype, id, pre.place);
-    const was = col.replica.baseOf(id);
-    const restored = col.replica.restoreState(id, pre, {
-      origin: this.id,
-      channel: col.baseOf(id),
-    });
-    this.replaceRestored(col, id, p.unplace, p.preTomb);
-    this.noteUnsaved(col, id, was, this.id);
-    // It may have been stored with what another change was told of.
-    this.tellStanding(col, id);
-    col.notify(restored, preChain);
-    moved?.(restored);
-    if (!col.replica.has(id)) this.places.yieldMovesInto(id);
-    this.granting.flushGrants();
-    this.sharing.flushShares();
-  }
-
-  // --- layers ----------------------------------------------------------------------------------
-  //
-  // Values on a channel above the one a document is based on (channels.ts).
-  // They are no part of what a home decides: whoever may write the channel
-  // does, the last write counts, and nobody answers. They reach the other
-  // peers the way documents do: to who subscribes, and toward the home.
-  //
-  // What lives only as long as its writer (`endsWithWriter`) is kept with the
-  // peer it came from (`via`). When the link to that one drops, it goes, here
-  // and wherever this peer passed it on (GoneMsg). Its writer, and a peer on
-  // the writer's side of the broken link, keep it whatever a snapshot says
-  // (outlives) and send it again (sendAgain).
-
-  /** Is the document on this peer only? */
-  isLocal(col: AnyCollection, id: string): boolean {
-    const base = col.replica.baseOf(id);
-    return base !== undefined && !!this.channels.get(base)?.local;
-  }
-
-  /** Writes that open their document on a lossy channel: sent reliably, as
-   *  what follows rests on them. */
-  readonly firm = new WeakSet<OpEnvelope>();
-
-  /** May `env` get lost on the way? Values only, and not that one is gone. */
-  isLossy(env: OpEnvelope): boolean {
-    if (this.channels.get(env.ch)?.transport !== 'lossy') return false;
-    if (!env.v || this.firm.has(env)) return false;
-    if (env.op === 'layer' || env.op === 'fields')
-      return !(env.data as FieldWrite[]).some((w) => w.gone);
-    return this.linking.isValue(env);
-  }
-
-  /** A local write to a layer. */
-  writeLayer(col: AnyCollection, w: LocalWrite): WriteHandle {
-    const { id, channel } = w;
-    let writes: LayerWrite[];
-    if (w.op === 'fields') writes = w.data as FieldWrite[];
-    else if (w.path) writes = [{ path: w.path, value: w.data }];
-    else if (!isObject(w.data))
-      return done({
-        status: 'rejected',
-        reason: `malformed: ${col.rtype} '${id}' is to be an object`,
-      });
-    else if (w.op === 'upsert' && col.cfg.unit === 'document')
-      writes = [{ path: '', value: { ...w.data, id } }];
-    else writes = docWrites(w.data);
-    const local = this.channels.get(channel)!.local;
-    const decider = this.homes.deciderFor(col, id);
-    if (
-      !local &&
-      decider !== 'self' &&
-      !this.access.grantorOfWrite(decider, col.rtype, id, channel)
-    )
-      return done({ status: 'rejected', reason: 'denied' });
-    try {
-      writes = this.checkLayer(col, id, channel, writes, this.id);
-    } catch (e) {
-      return done({ status: 'rejected', reason: errMsg(e) });
-    }
-    this.putLayer(col, id, channel, writes);
-    return done({ status: 'unguarded' });
-  }
-
-  /** Check a write to a layer: what the document would be with it, without the
-   *  layers above. Returns what to write, corrected if need be; throws to
-   *  refuse. Nothing is committed by it, so its `afterCommit` is never
-   *  called. */
-  checkLayer(
-    col: AnyCollection,
-    id: string,
-    channel: string,
-    writes: LayerWrite[],
-    origin: string
-  ): LayerWrite[] {
-    if (!col.cfg.validate || !this.channels.get(channel)!.validated)
-      return writes;
-    const sets = writes.filter((w) => !w.gone);
-    if (!sets.length) return writes;
-    const prev = col.replica.upTo(id, channel);
-    let next: unknown = prev;
-    for (const w of sets) next = setPath(next, w.path, w.value);
-    if (!isObject(next))
-      throw new Error(`malformed: ${col.rtype} '${id}' is to be an object`);
-    const checked = col.validateDoc(next, origin, prev, {
-      parent: col.replica.placeOf(id)?.parent,
-      decides: false,
-      store: this.replicaView,
-      afterCommit: () => {},
-    });
-    if (!isObject(checked))
-      throw new Error(
-        `malformed: the check of ${col.rtype} '${id}' returned no object`
-      );
-    if (deepEqual(checked, next)) return writes;
-    const v = writes.some((w) => w.v) ? newest(writes) : undefined;
-    const covered = (path: string): boolean =>
-      sets.some((w) => pathAtOrAbove(w.path, path));
-    return [
-      ...writes.map((w) =>
-        w.gone || !hasPath(checked, w.path)
-          ? { path: w.path, gone: true as const, v: w.v }
-          : { ...w, value: getPath(checked, w.path) }
-      ),
-      ...fieldWrites(next, checked)
-        .filter((w) => !covered(w.path))
-        .map((w) => ({ ...w, v })),
-    ];
-  }
-
-  /** Write values of this peer's own to a layer, and send them. */
-  putLayer(
-    col: AnyCollection,
-    id: string,
-    channel: string,
-    writes: LayerWrite[],
-    /** Applied here already. */
-    applied?: HLC
-  ): void {
-    if (!writes.length) return;
-    const v = applied ?? this.clock.tick();
-    if (
-      !applied &&
-      !col.applyLayer(id, channel, writes, v, { origin: this.id }) &&
-      !writes.some((w) => w.gone)
-    )
-      return;
-    if (!this.channels.get(channel)!.local)
-      this.fanout(
-        col,
-        this.layerEnv(col, id, channel, writes, v, this.id),
-        undefined,
-        this.homes.deciderFor(col, id)
-      );
-    this.startBeat();
-  }
-
-  layerEnv(
-    col: AnyCollection,
-    id: string,
-    ch: string,
-    data: LayerWrite[],
-    v: HLC,
-    origin: string
-  ): OpEnvelope {
-    return { t: 'op', rtype: col.rtype, op: 'layer', id, data, v, origin, ch };
-  }
-
-  /** The peer a write to a layer came from. */
-  readonly layerVia = new WeakMap<OpEnvelope, string>();
-
-  applyLayerEnv(
-    col: AnyCollection,
-    env: OpEnvelope
-  ): AppliedChange<Record<string, unknown>> | null {
-    return col.applyLayer(env.id, env.ch, env.data as LayerWrite[], env.v!, {
-      origin: env.origin,
-      via: this.layerVia.get(env),
-    });
-  }
-
-  /** A write to a layer arrived. */
-  handleLayer(
-    senderId: string,
-    env: OpEnvelope,
-    col: AnyCollection
-  ): void {
-    if (!isFieldWrites(env.data) || this.isLocal(col, env.id)) return;
-    const arrived = env;
-    if (!this.keyBook.isProven(senderId, env)) {
-      if (cameFrom(senderId, env) && !this.isLossy(env) && col.replica.has(env.id))
-        this.answerLayer(senderId, env, col);
-      return;
-    }
-    if (!col.replica.has(env.id)) {
-      // Gone, or hidden by a removal that waits for its answer: the values
-      // wait with it.
-      if (!env.v || !this.admitOp(senderId, env, col, true)) return;
-      this.layerVia.set(env, senderId);
-      this.removals.noteUnder(env);
-      this.applyLayerEnv(col, env);
-      // Its home may well have the document.
-      const hop = this.homes.hopToward(this.homes.deciderFor(col, env.id), senderId);
-      if (hop && cameFrom(senderId, env)) {
-        this.towardDecider.set(env, hop);
-        if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
-        this.deliver(env, new Set([hop]));
-      }
-      return;
-    }
-    if (!this.admitOp(senderId, env, col)) {
-      if (cameFrom(senderId, env) && !this.isLossy(env))
-        this.answerLayer(senderId, env, col);
-      return;
-    }
-    let writes = env.data as LayerWrite[];
-    if (col.cfg.clockFields)
-      writes = this.timing.localizeClocks(
-        col,
-        undefined,
-        writes,
-        senderId,
-        env.skew
-      ) as LayerWrite[];
-    for (const v of [env.v!, ...writes.map((w) => w.v)])
-      if (v) this.clock.observe(v);
-    try {
-      writes = this.checkLayer(col, env.id, env.ch, writes, env.origin);
-    } catch {
-      if (cameFrom(senderId, env) && !this.isLossy(env))
-        this.answerLayer(senderId, env, col);
-      return;
-    }
-    env = { ...env, data: writes };
-    if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
-    this.layerVia.set(env, senderId);
-    const change = this.applyLayerEnv(col, env);
-    if (!change) return;
-    this.startBeat();
-    this.relay(
-      col,
-      env,
-      senderId,
-      undefined,
-      this.homes.deciderFor(col, env.id)
-    );
-  }
-
-  /** `peer`'s write to a layer was refused, while it shows it: tell it what
-   *  stands there. */
-  answerLayer(peer: string, env: OpEnvelope, col: AnyCollection): void {
-    const stack = col.replica.layersOf(env.id).get(env.ch);
-    const writes = (env.data as LayerWrite[]).map(({ path }): LayerWrite => {
-      const e = stack?.get(path);
-      return e && !e.gone && this.access.readable(peer, col.rtype, env.id, env.ch)
-        ? { path, value: e.value }
-        : { path, gone: true };
-    });
-    this.clock.observe(env.v!);
-    this.sendTo(
-      peer,
-      this.layerEnv(col, env.id, env.ch, writes, this.clock.tick(), this.id)
-    );
-  }
-
-  /** A write to a held document on a lossy channel arrived: the newest
-   *  counts, and nothing is answered. */
-  handleFrame(
-    senderId: string,
-    env: OpEnvelope,
-    col: AnyCollection
-  ): void {
-    if (env.op === 'fields' && !isFieldWrites(env.data)) return;
-    if (env.op === 'upsert' && !env.path && !isObject(env.data)) return;
-    if (this.isLocal(col, env.id) || !this.keyBook.isProven(senderId, env)) return;
-    if (!this.admitOp(senderId, env, col)) return;
-    const arrived = env;
-    if (col.cfg.clockFields)
-      env = {
-        ...env,
-        data: this.timing.localizeClocks(
-          col,
-          env.path,
-          env.data,
-          senderId,
-          env.skew
-        ),
-      };
-    this.clock.observe(env.v!);
-    if (this.channels.get(env.ch)!.validated)
-      try {
-        const checked = this.checkWrite(
-          col,
-          env.op,
-          env.id,
-          env.path,
-          env.data,
-          env.origin,
-          {
-            doc: col.replica.raw(env.id),
-            parent: col.replica.placeOf(env.id)?.parent,
-            decides: false,
-            store: this.replicaView,
-            afterCommit: () => {},
-          }
-        );
-        if (checked?.corrected)
-          env = {
-            ...env,
-            op: 'upsert',
-            path: undefined,
-            data: checked.data,
-            at: env.at ?? col.replica.placeOf(env.id),
-          };
-      } catch {
-        return;
-      }
-    const change = col.applyOp(env.op, env.id, env.path, env.data, env.v!, {
-      origin: env.origin,
-      channel: env.ch,
-      via: senderId,
-      by: env.by,
-    });
-    if (!change) return;
-    this.startBeat();
-    if (arrived.sig) this.passAsSent(senderId, col, env, arrived);
-    this.relay(col, env, senderId, undefined, this.homes.deciderFor(col, env.id));
-  }
-
-  // --- previews ---
-
-  /** This peer's own previews that the commit `w` lands on. */
-  ownPreviews(
-    col: AnyCollection,
-    w: LocalWrite
-  ): { ch: string; path: string; v: HLC }[] {
-    if (!this.channels.get(w.channel)?.persisted || w.hydrateV) return [];
-    if (w.op !== 'upsert' && w.op !== 'patch' && w.op !== 'fields') return [];
-    const layers = col.replica.layersOf(w.id);
-    if (!layers.size) return [];
-    const paths =
-      w.op === 'fields'
-        ? (w.data as FieldWrite[]).map((f) => f.path)
-        : w.path
-          ? [w.path]
-          : w.op === 'patch'
-            ? flattenToLeaves(w.data).map(([p]) => p)
-            : [''];
-    return this.ownValues(layers).filter(({ path }) =>
-      paths.some((p) => pathAtOrAbove(p, path) || pathAtOrAbove(path, p))
-    );
-  }
-
-  ownValues(
-    layers: ReadonlyMap<string, ReadonlyMap<string, LayerValue>>
-  ): { ch: string; path: string; v: HLC }[] {
-    return [...layers].flatMap(([ch, l]) =>
-      this.channels.get(ch)?.clearedByBase
-        ? [...l].flatMap(([path, e]) =>
-            e.via === undefined && !e.gone ? [{ ch, path, v: e.v }] : []
-          )
-        : []
-    );
-  }
-
-  /** End these previews of ours, unless there is a newer one in the place. */
-  endPreviews(
-    col: AnyCollection,
-    id: string,
-    ends: { ch: string; path: string; v: HLC }[]
-  ): void {
-    if (!col.replica.has(id)) return;
-    const layers = col.replica.layersOf(id);
-    const by = new Map<string, LayerWrite[]>();
-    for (const { ch, path, v } of ends) {
-      const e = layers.get(ch)?.get(path);
-      if (e && compareHLC(e.v, v) > 0) continue;
-      const list = by.get(ch);
-      if (list) list.push({ path, gone: true });
-      else by.set(ch, [{ path, gone: true }]);
-    }
-    for (const [ch, writes] of by) this.putLayer(col, id, ch, writes);
-  }
-
-  /** PeerCore: see Collection.cancelPreview. */
-  cancelPreview(c: Collection<any>, id: string, path: string): void {
-    const col = c as AnyCollection;
-    const base = col.replica.baseOf(id);
-    if (base === undefined) return;
-    const mine = col.replica.creatorOf(id);
-    if (
-      path === '' &&
-      this.channels.get(base)!.clearedByBase &&
-      mine?.by === this.id
-    ) {
-      col.remove(id);
-      return;
-    }
-    this.endPreviews(
-      col,
-      id,
-      this.ownValues(col.replica.layersOf(id)).filter((e) =>
-        pathAtOrAbove(path, e.path)
-      )
-    );
-  }
-
-  // --- passing layers on with their documents ---
-
-  /** The layers of a document as `peer` may have them, for a snapshot. */
-  layersFor(
-    peer: string,
-    col: AnyCollection,
-    id: string,
-    wants: (ch: string) => boolean
-  ): Record<string, LayerWrite[]> | undefined {
-    const out: Record<string, LayerWrite[]> = {};
-    for (const [ch, l] of col.replica.layersOf(id)) {
-      if (this.channels.get(ch)!.local || !wants(ch)) continue;
-      if (!this.access.readable(peer, col.rtype, id, ch)) continue;
-      out[ch] = [...l].map(([path, e]) =>
-        e.gone ? { path, gone: true, v: e.v } : { path, value: e.value, v: e.v }
-      );
-    }
-    return Object.keys(out).length ? out : undefined;
-  }
-
-  /** Send `peer` the layers of a document it is being sent. */
-  sendLayers(col: AnyCollection, id: string, peer: string): void {
-    const subs = this.serving.inSubs.get(peer) ?? [];
-    const layers = this.layersFor(peer, col, id, (ch) =>
-      subs.some((s) => this.channelOk(s.sub, ch))
-    );
-    for (const [ch, writes] of Object.entries(layers ?? {})) {
-      const env = this.layerEnv(col, id, ch, writes, newest(writes), this.id);
-      this.firm.add(env);
-      this.deliver(env, new Set([peer]));
-    }
-  }
-
-  /** A document with layers was written whole. Which of them that write came
-   *  after, or replaced as part of the document, isn't the same everywhere:
-   *  who has it gets them as they are here. */
-  layersAfter(col: AnyCollection, id: string): void {
-    if (this.upstream || !col.replica.layersOf(id).size) return;
-    for (const peer of this.holders(col, id)) this.sendLayers(col, id, peer);
-  }
-
-  /** `peer`'s write to `id` was refused: until it heard, it may have cleared
-   *  layers, or let go of them with the document. */
-  layersAgain(col: AnyCollection, id: string, peer: string): void {
-    if (this.upstream || !col.replica.layersOf(id).size) return;
-    if (this.holders(col, id).includes(peer)) this.sendLayers(col, id, peer);
-  }
-
-  /** The removal `env` is older than the document, which was created again:
-   *  its layers from before go. */
-  layersBefore(
-    from: string,
-    col: AnyCollection,
-    env: OpEnvelope,
-    recipients: string[] | undefined
-  ): void {
-    if (!col.replica.has(env.id)) return;
-    this.removedBefore(col, env.id, env.v!, env.origin);
-    this.relay(col, { ...env, ack: undefined }, from, recipients, undefined);
-  }
-
-  /** The home took a removal of `id`, which is here again by now: those we
-   *  serve it to let go of its layers from before, too. */
-  removedAt(
-    col: AnyCollection,
-    id: string,
-    v: HLC,
-    origin: string
-  ): void {
-    if (!col.replica.has(id)) return;
-    this.removedBefore(col, id, v, origin);
-    if (this.upstream) return;
-    this.deliver(
-      this.snapshotEnv(col, 'remove', id, undefined, v, origin),
-      new Set(this.holders(col, id))
-    );
-  }
-
-  removedBefore(
-    col: AnyCollection,
-    id: string,
-    v: HLC,
-    origin: string
-  ): void {
-    for (const change of col.replica.removedBefore(id, v, { origin }))
-      this.notifyLater(() => col.notify(change));
-  }
-
-  /** The layers that came with a document in a snapshot: they apply like any
-   *  write; where it is complete, what we have from there beside them goes. */
-  takeLayers(
-    senderId: string,
-    col: AnyCollection,
-    d: SnapshotDoc,
-    leg: OutSub,
-    complete: boolean
-  ): void {
-    const got = isObject(d.layers) ? d.layers : {};
-    if (!col.replica.has(d.id)) return;
-    if (complete)
-      for (const [ch, l] of col.replica.layersOf(d.id))
-        if (!this.channels.get(ch)!.local && this.channelOk(leg.sub, ch))
-          this.layerOnce(col, d.id, ch, l, got[ch] ?? [], senderId);
-    const unsent = this.unsent.get(col)?.get(d.id);
-    for (const [ch, sent] of Object.entries(got)) {
-      const props = this.channels.get(ch);
-      if (!props || props.local || !col.order.has(ch) || !sent.length) continue;
-      let writes = this.timing.localizeClocks(
-        col,
-        undefined,
-        sent,
-        senderId
-      ) as LayerWrite[];
-      if (writes.some((w) => !w.v)) continue;
-      try {
-        writes = this.checkLayer(col, d.id, ch, writes, senderId);
-      } catch {
-        continue; // as a document that fails its check
-      }
-      const v = newest(writes);
-      const meta = { origin: senderId, via: senderId, asIs: complete };
-      // Where it answers for the document, its values stand in place of ours,
-      // but for those it hasn't heard of.
-      if (complete)
-        col.replica.dropLayers(
-          d.id,
-          (c, e, path) =>
-            c === ch &&
-            e.at < leg.since &&
-            !unsent?.get(ch)?.has(path) &&
-            writes.some(
-              (w) =>
-                (pathAtOrAbove(w.path, path) || pathAtOrAbove(path, w.path)) &&
-                compareHLC(e.v, w.v!) !== 0
-            ),
-          meta
-        );
-      if (!col.applyLayer(d.id, ch, writes, v, meta)) continue;
-      const env = this.layerEnv(col, d.id, ch, writes, v, senderId);
-      this.firm.add(env);
-      this.relay(col, env, senderId, undefined, this.homes.deciderFor(col, d.id));
-    }
-    if (!complete) return;
-    const drop: GoneMsg['layers'] = [];
-    for (const [ch, l] of col.replica.layersOf(d.id)) {
-      const props = this.channels.get(ch)!;
-      if (props.local || !this.channelOk(leg.sub, ch)) continue;
-      const paths = [...l].flatMap(([path, e]) =>
-        e.at >= leg.since ||
-        unsent?.get(ch)?.has(path) ||
-        got[ch]?.some(
-          (w) => pathAtOrAbove(w.path, path) || pathAtOrAbove(path, w.path)
-        )
-          ? []
-          : [{ path, v: e.v }]
-      );
-      if (paths.length) drop.push({ rtype: col.rtype, id: d.id, ch, paths });
-    }
-    this.dropGone([], drop, senderId);
-  }
-
-  // --- what ends with its writer ---
-
-  /** Does this peer keep (col, id) although `peer`, who has everything there,
-   *  hasn't got it: nobody else can know it, or it was lost there with a link
-   *  between us and is sent again? */
-  outlives(col: AnyCollection, id: string, peer: string): boolean {
-    const base = col.replica.baseOf(id);
-    if (base === undefined) return false;
-    const props = this.channels.get(base)!;
-    return (
-      props.local ||
-      (props.endsWithWriter && col.replica.creatorOf(id)?.via !== peer)
-    );
-  }
-
-  /** The creator of a document that goes with it, or, once saved, went with
-   *  it before. */
-  creatorThere(col: AnyCollection, id: string): Creator | undefined {
-    const r = col.replica;
-    const former = r.formerOf(id);
-    const base = former?.base ?? r.baseOf(id);
-    if (base === undefined || !this.channels.get(base)?.endsWithWriter)
-      return undefined;
-    return former?.creator ?? r.creatorOf(id);
-  }
-
-  /** The link to `peer` dropped. */
-  writersGone(peer: string): void {
-    // What came straight from another participant still reaches us through
-    // our server, which says so if it doesn't.
-    const other =
-      this.upstream && peer !== this.upstream && this.links.has(this.upstream)
-        ? this.upstream
-        : undefined;
-    const docs: GoneMsg['docs'] = [];
-    const layers: GoneMsg['layers'] = [];
-    for (const [rtype, col] of this.collections) {
-      /** Is it lost? Else it is kept, as coming from who has it still. */
-      const lost = (id: string, by: string): boolean => {
-        const via = other ?? (by !== peer && this.links.has(by) ? by : undefined);
-        if (via === undefined) return true;
-        col.replica.revia(id, peer, via, by);
-        return false;
-      };
-      for (const id of col.replica.ids()) {
-        const c = this.creatorThere(col, id);
-        if (c?.via === peer && lost(id, c.by)) docs.push({ rtype, id, by: c.by });
-      }
-      for (const id of col.replica.layered())
-        for (const [ch, l] of col.replica.layersOf(id)) {
-          if (!this.channels.get(ch)!.endsWithWriter) continue;
-          const paths = [...l].flatMap(([path, e]) =>
-            e.via === peer && lost(id, e.v.n) ? [{ path, v: e.v }] : []
-          );
-          if (paths.length) layers.push({ rtype, id, ch, paths });
-        }
-    }
-    for (const col of this.collections.values())
-      col.replica.dropWaiting(
-        (_id, ch, via) =>
-          via === peer && !other && this.channels.get(ch)!.endsWithWriter
-      );
-    this.dropGone(docs, layers, peer);
-  }
-
-  /** `from` says that the writers of these are gone: believed of what came
-   *  from it, and from our own server of everything we didn't write. */
-  handleGone(from: string, msg: GoneMsg): void {
-    if (!Array.isArray(msg.docs) || !Array.isArray(msg.layers)) return;
-    const said = (via: string | undefined): boolean =>
-      via !== undefined && (via === from || from === this.upstream);
-    const docs = msg.docs.filter((d) => {
-      const col = this.collections.get(d?.rtype);
-      const c = col && this.creatorThere(col, d.id);
-      return !!c && c.by === d.by && said(c.via);
-    });
-    const layers = msg.layers.flatMap((l) => {
-      const r = this.collections.get(l?.rtype)?.replica;
-      r?.dropWaiting(
-        (id, ch, via, w) =>
-          id === l.id &&
-          ch === l.ch &&
-          said(via) &&
-          l.paths.some((p) => p.path === w.path && compareHLC(w.v!, p.v) <= 0)
-      );
-      const held = r?.layersOf(l.id).get(l.ch);
-      if (!held || !this.channels.get(l.ch)?.endsWithWriter) return [];
-      const paths = l.paths.filter(({ path, v }) => {
-        const e = held.get(path);
-        return !!e && said(e.via) && compareHLC(e.v, v) <= 0;
-      });
-      return paths.length ? [{ ...l, paths }] : [];
-    });
-    this.dropGone(docs, layers, from);
-  }
-
-  /** Let go of these, without a trace: their writers may send them again as
-   *  they were. Who got them from us is told: our subscribers, and the home. */
-  dropGone(
-    docs: GoneMsg['docs'],
-    layers: GoneMsg['layers'],
-    from: string
-  ): void {
-    if (!docs.length && !layers.length) return;
-    const out = new Map<string, GoneMsg>();
-    const tell = (to: string | undefined): GoneMsg | undefined => {
-      if (this.upstream || !to || to === from) return undefined;
-      let m = out.get(to);
-      if (!m) out.set(to, (m = { t: 'gone', docs: [], layers: [] }));
-      return m;
-    };
-    const hop = (rtype: string, id: string): string | undefined => {
-      const decider = this.homes.deciderFor(this.collections.get(rtype)!, id);
-      return decider === 'self' ? undefined : this.homes.hopToward(decider, from);
-    };
-    for (const l of layers) {
-      const col = this.collections.get(l.rtype)!;
-      const to = this.recipients(col, l.id, l.ch).filter((p) =>
-        this.access.readable(p, l.rtype, l.id, l.ch)
-      );
-      for (const p of new Set([...to, hop(l.rtype, l.id)]))
-        tell(p)?.layers.push(l);
-      const paths = new Set(l.paths.map((p) => p.path));
-      for (const change of col.replica.dropLayers(
-        l.id,
-        (ch, _e, path) => ch === l.ch && paths.has(path),
-        { origin: from }
-      ))
-        this.notifyLater(() => col.notify(change));
-    }
-    // The subscribers hear of the documents like of any we stop holding.
-    for (const d of docs) tell(hop(d.rtype, d.id))?.docs.push(d);
-    docs = docs.filter((d) => {
-      const col = this.collections.get(d.rtype)!;
-      if (!col.isSaved(d.id)) return true;
-      col.replica.forgetFormer(d.id);
-      return false;
-    });
-    for (const [to, msg] of out) this.transmit(to, msg);
-    if (docs.length)
-      this.caches.forgetDocs(docs, {
-        expand: true,
-        all: true,
-        except: from,
-        origin: from,
-      });
-  }
-
-  /** What a snapshot lacks of what we wrote on channels that nobody answers
-   *  for, to send again after it: document → channel → paths; '' is the
-   *  document itself. */
-  readonly unsent = new Map<
-    AnyCollection,
-    Map<string, Map<string, Set<string>>>
-  >();
-  /** What we sent again so, by who it went to. What it lacks still, it doesn't
-   *  want: that goes. */
-  readonly sentOnce = new Map<string, Set<string>>();
-
-  once(
-    col: AnyCollection,
-    id: string,
-    ch: string,
-    path: string,
-    v: HLC,
-    peer: string
-  ): boolean {
-    if (v.n === peer || (v.n !== this.id && !this.homes.isOwnParticipant(v.n)))
-      return false;
-    let sent = this.sentOnce.get(peer);
-    if (!sent) this.sentOnce.set(peer, (sent = new Set()));
-    const key = JSON.stringify([id, ch, path, v.t, v.c, v.n]);
-    if (sent.has(key)) return false;
-    sent.add(key);
-    let docs = this.unsent.get(col);
-    if (!docs) this.unsent.set(col, (docs = new Map()));
-    let chs = docs.get(id);
-    if (!chs) docs.set(id, (chs = new Map()));
-    let paths = chs.get(ch);
-    if (!paths) chs.set(ch, (paths = new Set()));
-    paths.add(path);
-    return true;
-  }
-
-  /** `peer` doesn't have document `id`, or an older state of it (`has`). It
-   *  isn't saved, and what is newer was written here: is it to be sent again? */
-  sendOnce(
-    col: AnyCollection,
-    id: string,
-    peer: string,
-    has?: SnapshotDoc
-  ): boolean {
-    const v = col.replica.newestStamp(id);
-    const c = col.replica.creatorOf(id);
-    if (!v || !c || (!has && c.via === peer)) return false;
-    if (has)
-      for (const s of [has.v, has.at?.v, ...Object.values(has.paths ?? {})])
-        if (s && compareHLC(v, s) <= 0) return false;
-    return this.once(col, id, '', '', v, peer);
-  }
-
-  /** Which values of layer `held` `peer` hasn't heard of (`got`: what it has),
-   *  or doesn't know to be cleared. */
-  layerOnce(
-    col: AnyCollection,
-    id: string,
-    ch: string,
-    held: ReadonlyMap<string, LayerValue>,
-    got: readonly LayerWrite[],
-    peer: string
-  ): void {
-    for (const [path, e] of held) {
-      if (e.via === peer) continue;
-      const near = got.filter(
-        (w) => pathAtOrAbove(w.path, path) || pathAtOrAbove(path, w.path)
-      );
-      if (e.gone ? !near.some((w) => !w.gone) : near.some((w) => w.path === path))
-        continue;
-      // The document was written since, which clears it.
-      const base =
-        this.channels.get(ch)?.clearedByBase &&
-        col.replica.effectiveStamp(id, path);
-      if (base && compareHLC(e.v, base) <= 0) continue;
-      this.once(col, id, ch, path, e.v, peer);
-    }
-  }
-
-  /** `peer` is back: send it what it lost with the link, that is on its way
-   *  to its home there. */
-  sendAgain(peer: string, onlyUnsent = false): void {
-    if (this.routes.isSibling(peer)) return;
-    const to = new Set([peer]);
-    const ours = (who: string) => who === this.id || this.homes.isOwnParticipant(who);
-    const send = (env: OpEnvelope): void => {
-      if (!ours(env.origin)) return;
-      this.again.add(env);
-      this.firm.add(env);
-      this.towardDecider.set(env, peer);
-      this.deliver(env, to);
-    };
-    const due: { col: AnyCollection; id: string; depth: number }[] = [];
-    for (const col of this.collections.values())
-      for (const id of new Set([
-        ...(onlyUnsent
-          ? []
-          : [
-              ...col.replica.ids().filter((d) => this.outlives(col, d, peer)),
-              ...col.replica.layered(),
-            ]),
-        ...(this.unsent.get(col)?.keys() ?? []),
-      ])) {
-        if (this.isLocal(col, id)) continue;
-        const decider = this.homes.deciderFor(col, id);
-        if (decider === 'self' || this.homes.hopToward(decider) !== peer) continue;
-        due.push({ col, id, depth: col.ancestorChain(id).length });
-      }
-    due.sort((a, b) => a.depth - b.depth);
-    for (const { col, id } of due) {
-      const r = col.replica;
-      const c = r.creatorOf(id);
-      const unsent = this.unsent.get(col)?.get(id);
-      if (
-        c &&
-        (unsent?.has('') || (!onlyUnsent && this.outlives(col, id, peer)))
-      ) {
-        const doc = r.raw(id);
-        send({
-          ...this.snapshotEnv(col, 'upsert', id, doc, r.rootStamp(id)!, c.by),
-          at: r.placeOf(id),
-        });
-        for (const [p, v] of Object.entries(r.pathStampsOf(id) ?? {}))
-          send(this.snapshotEnv(col, 'fields', id, fieldAt(doc, p), v, c.by));
-      }
-      for (const [ch, l] of r.layersOf(id)) {
-        const props = this.channels.get(ch)!;
-        if (props.local) continue;
-        const by = new Map<string, LayerWrite[]>();
-        for (const [path, e] of l) {
-          if (
-            !unsent?.get(ch)?.has(path) &&
-            (onlyUnsent || !props.endsWithWriter || e.via === peer || e.gone)
-          )
-            continue;
-          const list = by.get(e.v.n) ?? [];
-          list.push(
-            e.gone
-              ? { path, gone: true, v: e.v }
-              : { path, value: e.value, v: e.v }
-          );
-          by.set(e.v.n, list);
-        }
-        for (const [writer, writes] of by)
-          send(this.layerEnv(col, id, ch, writes, newest(writes), writer));
-      }
-    }
-  }
-
-  // --- the backstop (ChannelProps.timeoutMs) ---
-
-  beat: ReturnType<typeof setInterval> | undefined;
-
-  /** Something with a time limit may be held: watch it. */
-  startBeat(): void {
-    if (this.beat) return;
-    if (!this.timed().next().value) return;
-    const limits = [...this.channels.all()].flatMap(([, p]) => p.timeoutMs ?? []);
-    this.beat = setInterval(() => this.onBeat(), Math.min(...limits) / 6);
-    (this.beat as { unref?: () => void }).unref?.();
-  }
-
-  /** What is held on channels with a time limit. */
-  *timed(): Generator<{
-    col: AnyCollection;
-    id: string;
-    ch: string;
-    limit: number;
-    /** The values of a layer; none: the document itself. */
-    layer?: ReadonlyMap<string, LayerValue>;
-  }> {
-    for (const col of this.collections.values()) {
-      if (!col.order.names.some((n) => this.channels.get(n)!.timeoutMs !== null))
-        continue;
-      for (const id of col.replica.unsaved()) {
-        const ch = col.baseOf(id);
-        const limit = this.channels.get(ch)!.timeoutMs;
-        if (limit !== null) yield { col, id, ch, limit };
-      }
-      for (const id of col.replica.layered())
-        for (const [ch, layer] of col.replica.layersOf(id)) {
-          const limit = this.channels.get(ch)!.timeoutMs;
-          if (limit !== null && [...layer.values()].some((e) => !e.gone))
-            yield { col, id, ch, limit, layer };
-        }
-    }
-  }
-
-  /** Renew what we wrote, and let go of what nobody has renewed. */
-  onBeat(): void {
-    const now = this.now();
-    const all = [...this.timed()];
-    if (!all.length) {
-      clearInterval(this.beat);
-      this.beat = undefined;
-      return;
-    }
-    for (const { col, id, ch, limit, layer } of all) {
-      const r = col.replica;
-      if (!r.has(id)) continue;
-      const due = (at: number): boolean => now - at >= limit / 3;
-      const over = (at: number): boolean => now - at > limit;
-      if (!layer) {
-        const c = r.creatorOf(id)!;
-        if (c.via === undefined) {
-          if (!due(c.at)) continue;
-          const v = this.clock.tick();
-          const doc = r.renewBase(id, v);
-          const env = {
-            ...this.snapshotEnv(col, 'upsert', id, doc, v, this.id),
-            at: r.placeOf(id),
-          };
-          this.firm.add(env);
-          if (!this.isLocal(col, id))
-            this.fanout(col, env, undefined, this.homes.deciderFor(col, id));
-        } else if (over(c.at))
-          this.caches.forgetDocs([{ rtype: col.rtype, id }], { expand: true, all: true });
-        continue;
-      }
-      if (
-        [...layer.values()].some(
-          (e) => e.via === undefined && !e.gone && due(e.at)
-        )
-      ) {
-        const v = this.clock.tick();
-        this.putLayer(col, id, ch, r.renewLayer(id, ch, v), v);
-      }
-      for (const change of r.dropLayers(
-        id,
-        (c, e) => c === ch && e.via !== undefined && over(e.at),
-        { origin: this.id }
-      ))
-        col.notify(change);
-    }
-  }
-
-  /** What a document that arrives from `from` is based on, as state. */
-  baseFrom(
-    col: AnyCollection,
-    id: string,
-    from: string,
-    ch: string,
-    by = from
-  ): Pick<DocState<Record<string, unknown>>, 'base' | 'creator'> {
-    if (this.channels.get(ch)?.persisted) return { base: ch };
-    // Its save was undone: it is its creator's again, wherever that is.
-    const had = col.replica.formerOf(id)?.creator ?? col.replica.creatorOf(id);
-    const via = by === this.id ? undefined : had?.by === by ? had.via : from;
-    return { base: ch, creator: { by, via, at: this.now() } };
-  }
-
-  /** The document as it stands here, for an answer. */
-  standing(
-    col: AnyCollection,
-    id: string
-  ): Pick<AckMsg, 'value' | 'v' | 'paths' | 'at' | 'ch' | 'by'> {
-    const value = this.isLocal(col, id) ? undefined : col.replica.raw(id);
-    return {
-      value,
-      v: col.replica.rootStamp(id),
-      paths: col.replica.pathStampsOf(id),
-      at: col.replica.placeOf(id),
-      ch: value && col.baseOf(id),
-      by: col.replica.creatorOf(id)?.by,
-    };
-  }
-
-  // --- routing -------------------------------------------------------------------------------
-
-  /** Remember to carry the ack for `opId` back to its writer. */
-  forwardAck(opId: string, p: Omit<ForwardedAck, 'timer'>): void {
-    const ms = (this.cfg.ackTimeoutMs ?? 4000) * 2;
-    const timer = setTimeout(() => {
-      // Its writer has given up on it, too. A late answer still counts: it is
-      // shown again if the home took it.
-      const tell = this.removals.takeBack(w);
-      w.yielded = w.expired = true;
-      w.carried = undefined;
-      tell();
-      this.settleOwed();
-      w.timer = setTimeout(() => this.forwardedAcks.delete(opId), ms);
-    }, ms);
-    const w: ForwardedAck = { ...p, timer };
-    this.forwardedAcks.set(opId, w);
-  }
-
   /** Restate what stands for `id` after refusing a write others may already
    *  hold (one that came through a forwarder): the current document — or its
    *  removal — re-issued under a fresh stamp to every subscriber. */
@@ -4727,7 +3298,7 @@ export class Core {
     const ch = col.baseOf(id);
     const doc = col.replica.raw(id);
     const op = doc === undefined ? 'remove' : 'upsert';
-    const targets = new Set(this.recipients(col, id));
+    const targets = new Set(this.routing.recipients(col, id));
     const v = this.clock.tick();
     const cur = col.replica.placeOf(id);
     const at = cur && { parent: cur.parent, order: cur.order, v };
@@ -4755,148 +3326,9 @@ export class Core {
     };
     // Whatever channel they have it on.
     if (doc !== undefined && !this.channels.get(ch)!.persisted) env.state = {};
-    this.firm.add(env);
-    this.deliver(env, targets);
+    this.layering.firm.add(env);
+    this.routing.deliver(env, targets);
   }
-
-  /** Subscribers whose interest covers document (col, id); with `layer` (a
-   *  layer's channel), that too. */
-  recipients(
-    col: AnyCollection,
-    id: string,
-    layer?: string
-  ): string[] {
-    const out: string[] = [];
-    if (this.isLocal(col, id)) return out;
-    for (const [peerId, subs] of this.serving.inSubs) {
-      if (!this.links.has(peerId)) continue;
-      for (const s of subs) {
-        if (layer !== undefined && !this.channelOk(s.sub, layer)) continue;
-        if (
-          this.selects(s.sub, col.rtype, id)
-        ) {
-          out.push(peerId);
-          break;
-        }
-      }
-    }
-    return out;
-  }
-
-  /** The subscribers that are served document (col, id) as it sits now. */
-  holders(col: AnyCollection, id: string): string[] {
-    return this.recipients(col, id).filter((p) =>
-      this.access.readable(p, col.rtype, id)
-    );
-  }
-
-  /** Who gets `env`: `pre` (worked out before it applied) for a removal; for
-   *  a move those of `pre` whose interest still covers the document (who
-   *  gains or loses it hears otherwise, see serveMoved); else whose interest
-   *  covers it now. */
-  targetsOf(
-    col: AnyCollection,
-    env: OpEnvelope,
-    pre: string[] | undefined
-  ): Set<string> {
-    if (pre && env.op !== 'move') return new Set(pre);
-    const now = this.recipients(
-      col,
-      env.id,
-      env.op === 'layer' || !env.v ? env.ch : undefined
-    );
-    return new Set(pre ? now.filter((p) => pre.includes(p)) : now);
-  }
-
-  /** Fan a locally-originated env out: interested subscribers, plus the
-   *  next hop toward whoever decides the write. `decider` is worked out by
-   *  the caller before the write applied (a remove's place is gone after). */
-  fanout(
-    col: AnyCollection,
-    env: OpEnvelope,
-    preRecipients: string[] | undefined,
-    decider: string
-  ): void {
-    const targets = this.targetsOf(col, env, preRecipients);
-    const hop = this.homes.hopToward(decider);
-    if (hop) {
-      targets.add(hop);
-      this.towardDecider.set(env, hop);
-    }
-    this.deliver(env, targets);
-  }
-
-  /** A stamped write on its way to whoever decides it, and the hop it takes.
-   *  It was cleared against our grants before it applied (writeStamped). The
-   *  index has changed since, though: a write that moves the document out of
-   *  the granted root no longer passes the grant check in egress, and would
-   *  be dropped silently, so the writer would see it reverted after the ack
-   *  timeout, never the decider's verdict. Toward the decider it goes whole,
-   *  and the decider decides. */
-  readonly towardDecider = new WeakMap<OpEnvelope, string>();
-
-  /** Forward a remote env onward: to our other subscribers and, for a
-   *  stamped write, on toward whoever decides it (`decider`, worked out
-   *  before the write applied; undefined: not passed on). */
-  relay(
-    col: AnyCollection,
-    env: OpEnvelope,
-    senderId: string,
-    preRecipients: string[] | undefined,
-    decider: string | undefined
-  ): void {
-    // An endpoint (a tab) forwards nothing: a direct subscriber gets from it
-    // only what it authors.
-    if (this.upstream) return;
-    const targets = this.targetsOf(col, env, preRecipients);
-    // A write whose home is elsewhere goes on toward it.
-    if (env.v && decider !== undefined) {
-      const hop = this.homes.hopToward(decider, senderId);
-      // Its writer didn't sign it for us to pass on: its home takes it from
-      // the writer only (and says so, if it was asked).
-      const signed =
-        env.origin === this.id ||
-        !!env.ack ||
-        !this.keyBook.isSigned(env) ||
-        !!this.keyBook.asSent.get(env)?.sig;
-      if (hop && signed) {
-        targets.add(hop);
-        this.towardDecider.set(env, hop);
-      }
-    }
-    targets.delete(senderId);
-    targets.delete(env.origin);
-    // Send once per path: a recipient that reaches the origin directly
-    // already has this lossy op first-hand. Reliable traffic is still
-    // relayed — it is the path that survives a direct link dropping silently.
-    if (this.isLossy(env))
-      for (const t of [...targets])
-        if (this.linking.directLinks.get(t)?.has(env.origin)) targets.delete(t);
-    if (this.linking.isDirect(env))
-      for (const t of targets) this.linking.noteRelay(env.origin, t);
-    this.deliver(env, targets);
-  }
-
-  deliver(env: OpEnvelope, targets: Set<string>): void {
-    const lossy = this.isLossy(env);
-    // Before it goes to anyone: what was sent is not to change (encode).
-    if (!(this.txOut && env.v)) for (const t of targets) this.keyBook.signMine([env], t);
-    for (const t of targets) {
-      if (t === this.id) continue;
-      if (this.linking.isDirect(env)) this.linking.noteSiblingTraffic(t);
-      // Inside a tx scope, stamped ops wait to go out together.
-      if (this.txOut && env.v) {
-        const list = this.txOut.get(t);
-        if (list) list.push(env);
-        else this.txOut.set(t, [env]);
-      } else this.transmit(t, env, lossy);
-    }
-  }
-  readonly forReaders = new WeakMap<OpEnvelope, OpEnvelope>();
-
-  /** What we send again for one of our participants (sendAgain): put together
-   *  from several of its writes, so we sign it. */
-  readonly again = new WeakSet<OpEnvelope>();
 
   // --- egress ---------------------------------------------------------------------------------
   //
@@ -4907,172 +3339,6 @@ export class Core {
   /** The shapes of what is sent and received. */
   readonly shapes: Shapes;
 
-  transmit(peerId: string, msg: MeshMessage, lossy = false): void {
-    const link = this.links.get(peerId);
-    if (!link) return;
-    const out = this.egress(peerId, msg);
-    if (!out) return;
-    if (!lossy) this.blobService.noteEgress(peerId, out);
-    this.unitLegs.tellParents(peerId, out);
-    const framed = link.sendFrame && this.shapes.encode(peerId, out);
-    if (framed) {
-      if (framed.shape) link.send(framed.shape);
-      link.sendFrame!(framed.frame, lossy);
-    } else if (lossy && link.sendLossy) link.sendLossy(out);
-    else link.send(out);
-  }
-
-  /** What `peerId` may receive of `msg`, or null for nothing. */
-  egress(peerId: string, msg: MeshMessage): MeshMessage | null {
-    if (this.routes.isSibling(peerId)) {
-      const m = this.linking.directOnly(msg);
-      if (!m) return null;
-      msg = m;
-    }
-    switch (msg.t) {
-      case 'op':
-        if (this.channels.get(msg.ch)?.local) return null;
-        // A write goes to whoever let us make it (or on toward whoever
-        // decides it, see towardDecider); everything else to those who may
-        // read the document.
-        if (this.towardDecider.get(msg) === peerId)
-          return this.keyBook.asSent.get(msg) ?? msg;
-        // Only the decider is asked for a verdict, and checks who asks.
-        if (msg.ack || msg.sig) msg = this.keyBook.unsigned(msg);
-        {
-          const layer = msg.op === 'layer' ? msg.ch : undefined;
-          return this.access.grantorOfWrite(peerId, msg.rtype, msg.id, layer) ||
-            this.access.readable(peerId, msg.rtype, msg.id, layer)
-            ? msg
-            : null;
-        }
-      case 'tx': {
-        // Each op as it would travel alone; what is left of the set goes.
-        const ops: OpEnvelope[] = [];
-        for (const op of msg.ops) {
-          const out = this.egress(peerId, op) as OpEnvelope | null;
-          if (out) ops.push(out);
-        }
-        if (ops.length === 0) return null;
-        if (ops.length === 1) return ops[0];
-        return { ...msg, ops };
-      }
-      case 'sub_ok': {
-        const docs = msg.docs.filter((d) =>
-          this.access.readable(peerId, d.rtype, d.id)
-        );
-        const tombstones = msg.tombstones.filter((t) =>
-          this.access.readable(peerId, t.rtype, t.id)
-        );
-        return { ...msg, docs, tombstones };
-      }
-      case 'ack': {
-        if (msg.back)
-          msg = {
-            ...msg,
-            // What came back somewhere it isn't served, it doesn't get.
-            back: msg.back.filter((d) => {
-              const col = this.collections.get(d.rtype);
-              return (
-                col &&
-                this.access.readable(peerId, d.rtype, d.id) &&
-                (!this.serving.inSubs.has(peerId) ||
-                  !col.replica.has(d.id) ||
-                  this.holders(col, d.id).includes(peerId))
-              );
-            }),
-          };
-        if (msg.value === undefined) return msg;
-        // A rejected writer must not learn a value it cannot read.
-        return msg.rtype !== undefined &&
-          msg.id !== undefined &&
-          this.access.readable(peerId, msg.rtype, msg.id)
-          ? msg
-          : {
-              ...msg,
-              value: undefined,
-              v: undefined,
-              paths: undefined,
-              at: undefined,
-              ch: undefined,
-              by: undefined,
-            };
-      }
-      default:
-        return msg;
-    }
-  }
-
-  /** Does `sub` ask for what is on `channel` beside the documents themselves
-   *  (a layer)? The documents it always gets. */
-  channelOk(sub: SubScope, channel: string): boolean {
-    const selected = sub.channels;
-    return !selected?.length || selected.includes(channel);
-  }
-
-  // --- helpers ----------------------------------------------------------------------------------
-
-  /** Op envelope for relaying one snapshot-applied doc/tombstone onward. */
-  snapshotEnv(
-    col: AnyCollection,
-    op: DocOp,
-    id: string,
-    data: unknown,
-    v: HLC,
-    origin: string
-  ): OpEnvelope {
-    return {
-      t: 'op',
-      rtype: col.rtype,
-      op,
-      id,
-      data,
-      v,
-      origin,
-      by: op === 'upsert' ? col.replica.creatorOf(id)?.by : undefined,
-      ch: col.baseOf(id),
-    };
-  }
-
-  envelope(
-    col: AnyCollection,
-    w: LocalWrite,
-    v: HLC | undefined,
-    opId?: string
-  ): OpEnvelope {
-    return {
-      t: 'op',
-      rtype: col.rtype,
-      op: w.op,
-      id: w.id,
-      path: w.path,
-      data:
-        w.op === 'remove' || w.op === 'move' ? undefined : w.data,
-      v,
-      at: w.place,
-      origin: this.id,
-      ch: w.channel,
-      ack: opId,
-    };
-  }
-
-  // --- addressed delivery ------------------------------------------------
-  //
-  // The routing seam: `nextHop` is where a destination participant becomes a
-  // link. Today that is the participant itself, else its server, else our
-  // upstream server; direct links (principle 8) slot in here without changing callers.
-
-  nextHop(to: string, exclude?: string): string | undefined {
-    for (const c of [to, participantServer(to), this.upstream])
-      if (c && c !== exclude && c !== this.id && this.links.has(c)) {
-        // A sibling's link only while it beats the relay (siblings.ts).
-        if (c === to && this.routes.isSibling(to) && !this.routes.prefers(to))
-          continue;
-        return c;
-      }
-    return undefined;
-  }
-
   safeTaps(
     col: AnyCollection,
     change: Parameters<AnyCollection['runTaps']>[0]
@@ -5082,10 +3348,6 @@ export class Core {
     } catch (e) {
       console.error('[mesh] tap failed:', e);
     }
-  }
-
-  sendTo(peerId: string, msg: MeshMessage): void {
-    this.transmit(peerId, msg);
   }
 
   notifyStatus(): void {

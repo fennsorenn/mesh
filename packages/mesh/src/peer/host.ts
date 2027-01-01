@@ -55,7 +55,7 @@ export class CollectionHost implements PeerCore {
   }
 
   cancelPreview(col: Collection<any>, id: string, path: string): void {
-    this.core.cancelPreview(col, id, path);
+    this.core.layering.cancelPreview(col, id, path);
   }
 
   forTaps(change: AppliedChange<any>): Partial<AppliedChange<any>> {

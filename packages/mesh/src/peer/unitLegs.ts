@@ -19,7 +19,7 @@ export class UnitLegs {
   /** What holds a unit here: observers, and writes awaiting their answer. */
   *watchedDocs(): Iterable<{ id: string; ask: () => void }> {
     for (const col of this.core.collections.values()) yield* col.watched();
-    for (const w of this.core.waiting()) yield { id: w.id, ask: () => {} };
+    for (const w of this.core.acks.waiting()) yield { id: w.id, ask: () => {} };
   }
   /** Subscriptions to units held in pendingIn wait for these documents. */
   readonly unitsAwaited = new Set<string>();
@@ -157,7 +157,7 @@ export class UnitLegs {
     for (const [peer, subs] of this.core.serving.inSubs)
       for (const { subId, sub } of subs)
         if (sub.bounded && moved.has(sub.root!.id) && this.core.links.has(peer))
-          this.core.sendTo(peer, {
+          this.core.routing.sendTo(peer, {
             t: 'sub_ok',
             subId,
             docs: [],
@@ -185,7 +185,7 @@ export class UnitLegs {
     const col = this.core.collections.get(rtype);
     return (
       !!col?.replica.has(id) &&
-      !this.core.isLocal(col, id) &&
+      !this.core.layering.isLocal(col, id) &&
       !!this.core.serving.inSubs
         .get(peer)
         ?.some((s) => this.core.selects(s.sub, rtype, id)) &&
@@ -228,7 +228,7 @@ export class UnitLegs {
       told.set(id, { of, said });
       docs.push({ of, up });
     }
-    if (docs.length) this.core.transmit(peer, { t: 'above', docs });
+    if (docs.length) this.core.routing.transmit(peer, { t: 'above', docs });
   }
 
   /** What some of the documents we told of sit below may have changed. */
@@ -378,7 +378,7 @@ export class UnitLegs {
     if (this.core.lazyState.loads(rtype)) return;
     if (!this.core.index.has(id) && w.op !== 'restore') return;
     if (this.core.homes.homeKey(rtype, id) === this.core.id) return;
-    if (this.core.isLocal(this.core.collections.get(rtype)!, id)) return;
+    if (this.core.layering.isLocal(this.core.collections.get(rtype)!, id)) return;
     if (!this.isSubscribed(rtype, id)) this.core.units.want({ rtype, id }, []);
   }
 

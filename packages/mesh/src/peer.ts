@@ -480,7 +480,7 @@ export class MeshPeer {
 
   /** PeerCore: see Collection.cancelPreview. */
   cancelPreview(c: Collection<any>, id: string, path: string): void {
-    this.core.cancelPreview(c, id, path);
+    this.core.layering.cancelPreview(c, id, path);
   }
 
   /** PeerCore: keeps the blobs that saved documents of our home refer to. */

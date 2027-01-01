@@ -26,7 +26,7 @@ export class Serving {
       console.error(
         `[mesh] refused a subscription from ${senderId}: ${reason}`
       );
-      return void this.core.sendTo(senderId, {
+      return void this.core.routing.sendTo(senderId, {
         t: 'sub_err',
         subId: msg.subId,
         reason,
@@ -35,7 +35,7 @@ export class Serving {
     // A subscription rooted in our tree is served whole: its subtree is
     // loaded first, while the subscriber waits (lazy.ts).
     if (sub.unit && !loaded && this.core.unitLegs.unitToLoad(sub)) {
-      this.core.sendTo(senderId, {
+      this.core.routing.sendTo(senderId, {
         t: 'sub_wait',
         subId: msg.subId,
         loading: true,
@@ -44,7 +44,7 @@ export class Serving {
       this.core.lazyState
         .ensureUnit(sub.unit.id, this.core.unitLegs.typesNamed(sub))
         .then(run, () =>
-          this.core.sendTo(senderId, {
+          this.core.routing.sendTo(senderId, {
             t: 'sub_err',
             subId: msg.subId,
             reason: 'load-failed',
@@ -60,10 +60,10 @@ export class Serving {
       !this.core.lazyState.isCompleteFor(root.id, sub.types) &&
       this.core.loading.lazyDecides(root)
     ) {
-      this.core.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
+      this.core.routing.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
       const run = () => this.handleSub(senderId, msg, true);
       this.core.lazyState.ensureTypes(root, sub.types).then(run, () =>
-        this.core.sendTo(senderId, {
+        this.core.routing.sendTo(senderId, {
           t: 'sub_err',
           subId: msg.subId,
           reason: 'load-failed',
@@ -76,7 +76,7 @@ export class Serving {
     waiting.push(msg);
     if (sub.unit) this.core.unitLegs.unitsAwaited.add(sub.unit.id);
     this.pendingIn.set(senderId, waiting);
-    this.core.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
+    this.core.routing.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
   }
 
   /** Admit the held subscriptions a grant now covers. */
@@ -123,7 +123,7 @@ export class Serving {
     list.push({ subId: msg.subId, sub, grants: grantsKey(grants) });
     this.inSubs.set(senderId, list);
     if (same)
-      this.core.sendTo(senderId, {
+      this.core.routing.sendTo(senderId, {
         t: 'sub_ok',
         subId: msg.subId,
         docs: [],
@@ -161,7 +161,7 @@ export class Serving {
     let whole = true;
     this.core.eachHeld(sub, (col, id) => {
       whole &&=
-        this.core.isLocal(col, id) ||
+        this.core.layering.isLocal(col, id) ||
         this.core.inScopes(col.rtype, id, complete);
     });
     return whole;
@@ -186,9 +186,9 @@ export class Serving {
       for (const id of part?.ids ?? col.replica.ids()) {
         if (part && !col.replica.has(id)) continue;
         if (!this.core.selects(msg.sub, rtype, id)) continue;
-        if (this.core.isLocal(col, id)) continue;
-        const layers = this.core.layersFor(senderId, col, id, (ch) =>
-          this.core.channelOk(sub, ch)
+        if (this.core.layering.isLocal(col, id)) continue;
+        const layers = this.core.layering.layersFor(senderId, col, id, (ch) =>
+          this.core.routing.channelOk(sub, ch)
         );
         docs.push({
           rtype,
@@ -212,7 +212,7 @@ export class Serving {
         tombstones.push({ rtype, id: t.id, v: t.v });
       }
     }
-    this.core.sendTo(senderId, {
+    this.core.routing.sendTo(senderId, {
       t: 'sub_ok',
       subId: msg.subId,
       docs,

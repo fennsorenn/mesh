@@ -131,7 +131,7 @@ export class Keys {
       const keys = due.filter((s) => !sent.has(s.sig));
       if (!keys.length) continue;
       for (const s of keys) sent.add(s.sig);
-      this.core.transmit(peer, { t: 'keys', keys });
+      this.core.routing.transmit(peer, { t: 'keys', keys });
     }
   }
 
@@ -177,10 +177,10 @@ export class Keys {
   /** `op` for those who only read it. One for all of them, so it is turned into
    *  text once (encode). */
   unsigned(op: OpEnvelope): OpEnvelope {
-    let out = this.core.forReaders.get(op);
+    let out = this.core.routing.forReaders.get(op);
     if (!out) {
       out = { ...op, ack: undefined, sig: undefined, skew: undefined };
-      this.core.forReaders.set(op, out);
+      this.core.routing.forReaders.set(op, out);
     }
     return out;
   }
@@ -191,9 +191,9 @@ export class Keys {
   signMine(ops: readonly OpEnvelope[], peer: string): void {
     const mine = ops.filter(
       (op) =>
-        (op.origin === this.core.id || this.core.again.has(op)) &&
+        (op.origin === this.core.id || this.core.routing.again.has(op)) &&
         op.sig === undefined &&
-        this.core.towardDecider.get(op) === peer &&
+        this.core.routing.towardDecider.get(op) === peer &&
         this.isSigned(op)
     );
     this.core.signer.signWrites(mine.filter((op) => op.ack !== undefined));

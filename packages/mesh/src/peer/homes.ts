@@ -137,7 +137,7 @@ export class Homes {
   knownHome(rtype: string, id: string): string | undefined {
     const home = this.homeKey(rtype, id);
     if (home !== undefined) return home;
-    for (const f of this.core.forwardedAcks.values())
+    for (const f of this.core.acks.forwardedAcks.values())
       if (f.id === id && f.col.rtype === rtype) return f.home;
     return undefined;
   }
@@ -199,7 +199,7 @@ export class Homes {
    *  be reached (or this peer decides it). Writes travel hop by hop toward
    *  their decider: a tab reaches another server's home through its own. */
   hopToward(decider: string, exclude?: string): string | undefined {
-    return decider === 'self' ? undefined : this.core.nextHop(decider, exclude);
+    return decider === 'self' ? undefined : this.core.routing.nextHop(decider, exclude);
   }
 
   /** PeerCore: can a write to `decider` leave this peer right now? */

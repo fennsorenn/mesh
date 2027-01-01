@@ -169,7 +169,7 @@ export class Subscribing {
       );
       interest.legs.set(peer, leg);
       this.outSubs.set(leg.subId, leg);
-      this.core.transmit(peer, {
+      this.core.routing.transmit(peer, {
         t: 'sub',
         subId: leg.subId,
         sub: interest.request,
@@ -192,7 +192,7 @@ export class Subscribing {
     this.core.repair.ended(leg.subId);
     leg.interest.legs.delete(leg.peer);
     if (!tellSource) return;
-    this.core.transmit(leg.peer, { t: 'unsub', subId: leg.subId });
+    this.core.routing.transmit(leg.peer, { t: 'unsub', subId: leg.subId });
     const link = this.core.timing.clocks.get(leg.peer);
     if (link) link.ended.set(this.core.timing.ping(leg.peer, link), leg.sub);
   }
@@ -305,7 +305,7 @@ export class Subscribing {
       this.core.caches.isKept(col, id, pending) ||
       touched.has(`${col.rtype}\0${id}`) ||
       // (A comparison sends it again once, and then takes the answer.)
-      (!part && this.core.outlives(col, id, senderId));
+      (!part && this.core.endings.outlives(col, id, senderId));
     /** Do its layers there stand in place of ours? */
     const wholly = (col: AnyCollection, id: string): boolean =>
       inside(col, id) && !(part && touched.has(`${col.rtype}\0${id}`));
@@ -408,19 +408,19 @@ export class Subscribing {
           col.replica.has(d.id) &&
           (inside(col, d.id) || this.core.comparing.isLoose(d.rtype, d.id)) &&
           !kept(col, d.id) &&
-          !this.core.sendOnce(col, d.id, senderId, d))
+          !this.core.endings.sendOnce(col, d.id, senderId, d))
       ) {
-        const had = this.core.holders(col, d.id);
-        this.core.takeState(senderId, col, d.id, {
+        const had = this.core.routing.holders(col, d.id);
+        this.core.acks.takeState(senderId, col, d.id, {
           doc: data as Record<string, unknown>,
           root: v,
           paths: new Map(Object.entries(d.paths ?? {})),
           place: at,
           tomb: undefined,
-          ...this.core.baseFrom(col, d.id, senderId, d.ch, d.by),
+          ...this.core.layering.baseFrom(col, d.id, senderId, d.ch, d.by),
         });
-        this.core.takeLayers(senderId, col, d, entry, wholly(col, d.id));
-        this.core.restate(col, d.id, had, senderId);
+        this.core.layering.takeLayers(senderId, col, d, entry, wholly(col, d.id));
+        this.core.acks.restate(col, d.id, had, senderId);
         for (const f of after) this.core.runAfter(f);
         continue;
       }
@@ -471,20 +471,20 @@ export class Subscribing {
             e
           );
         }
-        if (fresh) this.core.firm.add(env);
-        this.core.relay(col, env, senderId, pre, decider);
+        if (fresh) this.core.layering.firm.add(env);
+        this.core.routing.relay(col, env, senderId, pre, decider);
       };
       applied(col.applyOp('upsert', d.id, undefined, data, v, meta, at), {
-        ...this.core.snapshotEnv(col, 'upsert', d.id, data, v, senderId),
+        ...this.core.routing.snapshotEnv(col, 'upsert', d.id, data, v, senderId),
         at,
       });
       // It may have moved since its root was written.
       if (at.v) {
-        const pre = col.replica.has(d.id) ? this.core.holders(col, d.id) : [];
+        const pre = col.replica.has(d.id) ? this.core.routing.holders(col, d.id) : [];
         applied(
           col.applyOp('move', d.id, undefined, undefined, at.v, meta, at),
           {
-            ...this.core.snapshotEnv(
+            ...this.core.routing.snapshotEnv(
               col,
               'move',
               d.id,
@@ -504,10 +504,10 @@ export class Subscribing {
         // A stamp with no value: the key was removed.
         const w = fieldAt(data, path);
         applied(col.applyOp('fields', d.id, undefined, w, pv, meta), {
-          ...this.core.snapshotEnv(col, 'fields', d.id, w, pv, senderId),
+          ...this.core.routing.snapshotEnv(col, 'fields', d.id, w, pv, senderId),
         });
       }
-      this.core.takeLayers(senderId, col, d, entry, wholly(col, d.id));
+      this.core.layering.takeLayers(senderId, col, d, entry, wholly(col, d.id));
       if (anyApplied) for (const f of after) this.core.runAfter(f);
     }
 
@@ -527,7 +527,7 @@ export class Subscribing {
         !this.core.access.maySay(senderId, { ...t, origin: '' })
       )
         continue;
-      const preRecipients = this.core.recipients(col, t.id);
+      const preRecipients = this.core.routing.recipients(col, t.id);
       const channel = col.baseOf(t.id);
       const decider = this.core.homes.deciderFor(col, t.id);
       const change = col.applyOp('remove', t.id, undefined, undefined, t.v, {
@@ -543,9 +543,9 @@ export class Subscribing {
             e
           );
         }
-        this.core.relay(
+        this.core.routing.relay(
           col,
-          this.core.snapshotEnv(col, 'remove', t.id, undefined, t.v, senderId),
+          this.core.routing.snapshotEnv(col, 'remove', t.id, undefined, t.v, senderId),
           senderId,
           preRecipients,
           decider
@@ -567,7 +567,7 @@ export class Subscribing {
           waitedOn.push({ col, id });
         if (tombstoned) return;
         if (!inside(col, id) || kept(col, id)) return;
-        if (this.core.sendOnce(col, id, senderId)) return;
+        if (this.core.endings.sendOnce(col, id, senderId)) return;
         absent.push({ rtype: col.rtype, id });
         if (part) this.core.repair.took(senderId, id, ['extra'], !wasActive);
       });
@@ -584,7 +584,7 @@ export class Subscribing {
       const gone = new Set(absent.map((d) => d.id));
       for (const { id } of [...absent])
         for (const d of this.core.removals.below(id))
-          if (!gone.has(d.id) && this.core.outlives(d.col, d.id, senderId)) {
+          if (!gone.has(d.id) && this.core.endings.outlives(d.col, d.id, senderId)) {
             gone.add(d.id);
             absent.push({ rtype: d.col.rtype, id: d.id });
           }
@@ -592,28 +592,28 @@ export class Subscribing {
         this.core.caches.forgetDocs(absent, { except: senderId, origin: senderId });
       this.core.comparing.forgetLeftBelow(absent, senderId);
       for (const { col, id } of waitedOn) {
-        const had = this.core.holders(col, id);
-        this.core.takeState(senderId, col, id, {
+        const had = this.core.routing.holders(col, id);
+        this.core.acks.takeState(senderId, col, id, {
           doc: undefined,
           root: undefined,
           paths: new Map(),
           place: undefined,
           tomb: undefined,
         });
-        this.core.restate(col, id, had, senderId);
+        this.core.acks.restate(col, id, had, senderId);
       }
     }
 
     // From now on what it sends comes in order with its snapshots.
     entry.since = Infinity;
-    const sent = this.core.unsent.size > 0;
-    if (!part || sent) this.core.sendAgain(senderId, !!part);
-    this.core.unsent.clear();
+    const sent = this.core.endings.unsent.size > 0;
+    if (!part || sent) this.core.endings.sendAgain(senderId, !!part);
+    this.core.endings.unsent.clear();
     // Were they refused, nothing says so (a lossy channel's aren't answered)
     // but the next comparison, which we'd wait for until the link comes back.
     if (part && sent && this.core.cfg.compareAfterMs === 0)
-      this.core.sendTo(senderId, { t: 'sum_ask', subId: msg.subId });
-    this.core.startBeat();
+      this.core.routing.sendTo(senderId, { t: 'sum_ask', subId: msg.subId });
+    this.core.endings.startBeat();
     // Those we pass it on to may have compared with what we had before.
     if (!wasActive && !this.core.upstream) this.core.repair.caughtUp();
 

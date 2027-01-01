@@ -74,7 +74,7 @@ export class Places {
     col.forgetLocal(id, { origin: senderId, channel: col.baseOf(id) });
     // Should the home accept ours after all (it removed its own meanwhile),
     // the ack brings it back.
-    for (const p of this.core.pendingAcks.values())
+    for (const p of this.core.acks.pendingAcks.values())
       if (p.col === col && p.id === id) p.yielded = true;
   }
 
@@ -114,15 +114,15 @@ export class Places {
 
   /** Take an unanswered move back for now, at our subscribers too. */
   yieldMove(p: Waiting): void {
-    const had = this.core.upstream ? [] : this.core.holders(p.col, p.id);
+    const had = this.core.upstream ? [] : this.core.routing.holders(p.col, p.id);
     p.yielded = true;
-    this.core.revertPending(p);
-    this.core.restate(p.col, p.id, had);
+    this.core.acks.revertPending(p);
+    this.core.acks.restate(p.col, p.id, had);
   }
 
   /** Moves of ours, or passed on by us, that await their answer and show. */
   waitingMoves(): Waiting[] {
-    return this.core
+    return this.core.acks
       .waiting()
       .filter((p) => p.write.op === 'move' && !p.yielded);
   }

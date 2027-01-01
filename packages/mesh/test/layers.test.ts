@@ -883,7 +883,7 @@ describe('layers: previews (decisions 20, 21)', () => {
     expect(held([w.s, w.b], 'v')).toEqual([true, true]);
     // Its writer hangs, its link still up.
     w.a.peer.close = () => {};
-    w.a.peer['core'].onBeat = () => {};
+    w.a.peer['core'].endings.onBeat = () => {};
     await wait(700);
     expect(read([w.s, w.b], 'n')).toEqual([1, 1]);
     expect(held([w.s, w.b], 'v')).toEqual([false, false]);

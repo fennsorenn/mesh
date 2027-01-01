@@ -289,7 +289,7 @@ describe('delivery', () => {
       body: { k: 'send', type: 'cmd', id: 'bad', data: { n: 'x' }, v: { t: 1, c: 0, n: 'S#a' } },
     };
     (a as any).core.signer.signMail(raw);
-    (a as any).core.transmit('S', raw);
+    (a as any).core.routing.transmit('S', raw);
     await w.settle();
     expect(at.got).toEqual([0]);
     expect((s as any).core.mail.boxes.get('box').queue).toHaveLength(1);

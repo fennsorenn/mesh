@@ -117,7 +117,7 @@ export class GrantDelivery {
   }
 
   deliverGrants(peer: string): void {
-    this.core.transmit(peer, {
+    this.core.routing.transmit(peer, {
       t: 'grants',
       grants: this.grantsDeliveredTo(peer),
     });
@@ -259,7 +259,7 @@ export class GrantDelivery {
     this.core.subs.reconcileInterests();
     // Who gets a snapshot from it first compares with that (handleSubOk).
     if (![...this.core.subs.outSubs.values()].some((l) => l.peer === senderId))
-      this.core.sendAgain(senderId);
+      this.core.endings.sendAgain(senderId);
     // Forgotten while the share documents still place what is forgotten,
     // so our tabs are told (DropMsg) before a withdrawn share goes.
     if (before.length) this.forgetUnreadable(before);

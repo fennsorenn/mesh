@@ -130,7 +130,7 @@ export class MailLinks {
     this.noteBlobs(rtype, id);
     if (this.homeless.has(id)) return;
     const col = this.core.collections.get(rtype)!;
-    if (col.replica.has(id)) this.core.tellStanding(col, id);
+    if (col.replica.has(id)) this.core.acks.tellStanding(col, id);
   }
 
   noteBlobs(rtype: string, id: string): void {
@@ -164,7 +164,7 @@ export class MailLinks {
   sendMail(msg: MailMsg, from?: string): boolean {
     const hop = this.mailHop(msg.to, from);
     if (hop === undefined) return false;
-    this.core.transmit(hop, msg, isLossyMail(msg));
+    this.core.routing.transmit(hop, msg, isLossyMail(msg));
     return true;
   }
 

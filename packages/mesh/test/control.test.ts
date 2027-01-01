@@ -212,8 +212,8 @@ describe('request / reply', () => {
     // T3 forges an answer, as itself and as T2.
     const reply = { k: 'reply' as const, name: 'x', id: 'q', data: 'forged' };
     for (const from of ['S#t3', 'S#t2'])
-      t3['core'].transmit('S', { t: 'mail', to: 'S', from, box: 'box', body: reply });
-    t3['core'].transmit('S', {
+      t3['core'].routing.transmit('S', { t: 'mail', to: 'S', from, box: 'box', body: reply });
+    t3['core'].routing.transmit('S', {
       t: 'mail',
       to: 'S#t1',
       from: 'S',
@@ -294,7 +294,7 @@ describe('a mailbox somewhere else', () => {
     const { seen } = record(t1);
     await flush();
     const relay = vi.spyOn(s['core'].mailing, 'sendMail');
-    h['core'].transmit('S', {
+    h['core'].routing.transmit('S', {
       t: 'mail',
       to: 'nobody',
       from: 'H',
@@ -302,7 +302,7 @@ describe('a mailbox somewhere else', () => {
       body: { k: 'unsub', name: 'x' },
     });
     // Nor does it take a word for someone who isn't behind the sender.
-    h['core'].transmit('S', {
+    h['core'].routing.transmit('S', {
       t: 'mail',
       to: 'S#t1',
       from: 'S#t2',

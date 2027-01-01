@@ -61,7 +61,7 @@ export class Moves {
     const docs = ids.flatMap((id) => {
       const rtype = this.core.index.rtypeOf(id);
       const col = rtype ? this.core.collections.get(rtype) : undefined;
-      if (!col?.replica.has(id) || this.core.isLocal(col, id)) return [];
+      if (!col?.replica.has(id) || this.core.layering.isLocal(col, id)) return [];
       if (
         this.core.upstream &&
         this.core.homes.homeKey(col.rtype, id) !== this.core.id
@@ -108,7 +108,7 @@ export class Moves {
             !is.has(id) &&
             (this.core.index.has(id) || !heard.get(peer)?.size)
         );
-        if (docs.length) this.core.transmit(peer, { t: 'drop', docs });
+        if (docs.length) this.core.routing.transmit(peer, { t: 'drop', docs });
         for (const id of ids)
           if (is.has(id) && !had.has(id)) this.sendWhole(id, peer);
       }
@@ -122,16 +122,16 @@ export class Moves {
     if (!col || !v) return;
     const doc = col.replica.raw(id);
     const to = new Set([peer]);
-    this.core.deliver(
+    this.core.routing.deliver(
       {
-        ...this.core.snapshotEnv(col, 'upsert', id, doc, v, this.core.id),
+        ...this.core.routing.snapshotEnv(col, 'upsert', id, doc, v, this.core.id),
         at: col.replica.placeOf(id),
       },
       to
     );
     for (const [path, pv] of Object.entries(col.replica.pathStampsOf(id) ?? {}))
-      this.core.deliver(
-        this.core.snapshotEnv(
+      this.core.routing.deliver(
+        this.core.routing.snapshotEnv(
           col,
           'fields',
           id,
@@ -141,7 +141,7 @@ export class Moves {
         ),
         to
       );
-    this.core.sendLayers(col, id, peer);
+    this.core.layering.sendLayers(col, id, peer);
   }
 
   /** The home took our move of `id` away from `from`: forget what of its

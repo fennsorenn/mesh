@@ -27,9 +27,9 @@ export class Caches {
    *  those we forwarded for a writer. */
   pendingKeys(): Set<string> {
     const out = new Set<string>();
-    for (const p of this.core.pendingAcks.values())
+    for (const p of this.core.acks.pendingAcks.values())
       out.add(`${p.col.rtype}\0${p.id}`);
-    for (const f of this.core.forwardedAcks.values())
+    for (const f of this.core.acks.forwardedAcks.values())
       if (!f.expired) out.add(`${f.col.rtype}\0${f.id}`);
     return out;
   }
@@ -37,7 +37,7 @@ export class Caches {
   /** Does a write to (col, id) wait for its answer: of its own, or a removal
    *  or restore of something above? */
   isWaitedOn(col: AnyCollection, id: string): boolean {
-    return this.core
+    return this.core.acks
       .waiting()
       .some((w) =>
         [w, ...(w.carried ?? [])].some((e) => e.id === id && e.col === col)
@@ -46,7 +46,7 @@ export class Caches {
 
   /** The unanswered removal that hides (col, id) here. */
   hiddenBy(col: AnyCollection, id: string): Waiting | undefined {
-    return this.core
+    return this.core.acks
       .waiting()
       .find(
         (w) =>
@@ -137,7 +137,7 @@ export class Caches {
     // Nobody but us knows of these.
     for (const { id } of [...picked])
       for (const d of this.core.removals.below(id))
-        if (this.core.isLocal(d.col, d.id)) add(d.col.rtype, d.id);
+        if (this.core.layering.isLocal(d.col, d.id)) add(d.col.rtype, d.id);
     if (!picked.length) return;
     // Children before parents.
     picked.sort((a, b) => b.depth - a.depth);
@@ -167,13 +167,13 @@ export class Caches {
       const out = docs
         .filter(
           ({ col, id }) =>
-            !this.core.isLocal(col, id) &&
+            !this.core.layering.isLocal(col, id) &&
             subs.some((s) => this.core.selects(s.sub, col.rtype, id, true)) &&
             this.core.access.readable(peer, col.rtype, id)
         )
         .map(({ col, id }) => ({ rtype: col.rtype, id }));
       for (const { id } of out) this.core.shake(id);
-      if (out.length) this.core.transmit(peer, { t: 'drop', docs: out });
+      if (out.length) this.core.routing.transmit(peer, { t: 'drop', docs: out });
     }
   }
 
@@ -211,7 +211,7 @@ export class Caches {
       if (!selected && covered(d.rtype, d.id)) continue;
       // Once our own writes to it are answered.
       if (this.pendingKeys().has(`${d.rtype}\0${d.id}`)) {
-        this.core.owedDrops.set(
+        this.core.acks.owedDrops.set(
           `${d.rtype}\0${d.id}`,
           msg.refused ? 'gone' : 'unserved'
         );

@@ -157,7 +157,7 @@ export class Loading {
             if (t && sub.types.includes(t)) return true;
           }
       }
-    if (this.core.waiting().some((w) => ids.has(w.id))) return true;
+    if (this.core.acks.waiting().some((w) => ids.has(w.id))) return true;
     for (const id of ids) if (this.core.mail.busy(id)) return true;
     // What isn't saved can't be loaded again.
     for (const id of ids) {

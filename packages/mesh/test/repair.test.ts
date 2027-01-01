@@ -308,7 +308,7 @@ describe('found on the way', () => {
     void colOf<Doc>(b, 'node').set('n1', 'x', 1);
     await flush();
     // No answer comes any more.
-    vi.spyOn(b['core'], 'handleAck').mockImplementation(() => {});
+    vi.spyOn(b['core'].acks, 'handleAck').mockImplementation(() => {});
     expect(b.undo()).toBe(true);
     expect(b.undoStatus()).toEqual({ canUndo: false, canRedo: true });
     expect(colOf<Doc>(b, 'node').get('n1')?.x).toBe(0);

@@ -224,9 +224,9 @@ export class Ordering {
     const at = env.at;
     if (!at?.v || !isSettled(at)) return;
     if (compareHLC(col.replica.placeOf(env.id)?.v ?? at.v, at.v) !== 0) return;
-    this.core.deliver(
+    this.core.routing.deliver(
       {
-        ...this.core.snapshotEnv(
+        ...this.core.routing.snapshotEnv(
           col,
           'move',
           env.id,
@@ -258,7 +258,7 @@ export class Ordering {
       ...this.core.history.redoStack,
     ])
       g.entries.forEach(fix);
-    for (const p of this.core.pendingAcks.values()) if (p.undo) fix(p.undo);
+    for (const p of this.core.acks.pendingAcks.values()) if (p.undo) fix(p.undo);
   }
 
   /** Where (rtype, id) sits, by its neighbours too (see Spot). */

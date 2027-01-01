@@ -362,7 +362,7 @@ describe('a home’s documents come from the home', () => {
     for (const p of [w.h, w.s, w.t]) expect(nodes(p).get('u')?.x).toBe(1);
     // Nor when it sends its own again.
     w.toH.got.length = 0;
-    w.s['core'].sendAgain('H');
+    w.s['core'].endings.sendAgain('H');
     await w.flush();
     expect(w.toH.got.filter((o) => o.origin === 'T')).toEqual([]);
   });

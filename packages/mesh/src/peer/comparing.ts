@@ -36,7 +36,7 @@ export class Comparing {
     for (const [rtype, col] of this.core.collections)
       if (sub.types.includes(rtype))
         for (const id of col.replica.ids())
-          if (!this.core.isLocal(col, id) && this.isLoose(rtype, id))
+          if (!this.core.layering.isLocal(col, id) && this.isLoose(rtype, id))
             out.push({ col, id });
     return out;
   }
@@ -66,14 +66,14 @@ export class Comparing {
           const complete = this.core.serving.completeScopes(sub);
           const docs: Summed[] = [];
           this.core.eachHeld(sub, (col, id, tombstoned) => {
-            if (tombstoned || this.core.isLocal(col, id)) return;
+            if (tombstoned || this.core.layering.isLocal(col, id)) return;
             if (!this.core.inScopes(col.rtype, id, complete)) return;
             if (!this.core.access.readable(peer, col.rtype, id)) return;
             const hash = this.hashOf(
               col,
               id,
               (ch) =>
-                this.core.channelOk(sub, ch) &&
+                this.core.routing.channelOk(sub, ch) &&
                 this.core.access.readable(peer, col.rtype, id, ch)
             );
             docs.push({ id, hash });
@@ -92,7 +92,7 @@ export class Comparing {
             const waits =
               pending.has(`${col.rtype}\0${id}`) ||
               this.core.caches.isWaitedOn(col, id);
-            if ((tombstoned && !waits) || this.core.isLocal(col, id)) return;
+            if ((tombstoned && !waits) || this.core.layering.isLocal(col, id)) return;
             if (!waits && this.isLoose(col.rtype, id)) return; // below
             if (this.core.homes.homeKey(col.rtype, id) === this.core.id) return;
             if (!this.core.inScopes(col.rtype, id, complete)) return;
@@ -101,7 +101,7 @@ export class Comparing {
               hash: waits
                 ? NaN
                 : this.hashOf(col, id, (ch) =>
-                    this.core.channelOk(leg.sub, ch)
+                    this.core.routing.channelOk(leg.sub, ch)
                   ),
             });
           });
@@ -138,7 +138,7 @@ export class Comparing {
         },
         isActive: (subId) =>
           this.core.subs.outSubs.get(subId)?.status === 'active',
-        transmit: (peer, msg) => this.core.sendTo(peer, msg),
+        transmit: (peer, msg) => this.core.routing.sendTo(peer, msg),
       },
       this.core.cfg.compareAfterMs ?? 2000
     );
@@ -201,7 +201,7 @@ export class Comparing {
       ...Object.keys(theirs),
     ])) {
       if (this.core.channels.get(ch)?.local) continue;
-      if (!this.core.channelOk(sub, ch)) continue;
+      if (!this.core.routing.channelOk(sub, ch)) continue;
       const live = (
         ws: Iterable<readonly [string, { gone?: true; v?: HLC }]>
       ) =>

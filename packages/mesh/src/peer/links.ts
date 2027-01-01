@@ -103,7 +103,7 @@ export class Links {
       const key = `${msg.peers.join('\n')}|${JSON.stringify(msg.cost ?? {})}`;
       if (this.rosterSent.get(peer) === key) continue;
       this.rosterSent.set(peer, key);
-      this.core.transmit(peer, msg);
+      this.core.routing.transmit(peer, msg);
     }
   }
 
@@ -183,8 +183,8 @@ export class Links {
       for (const cb of [...this.signalObservers]) cb(msg.from, msg.data);
       return;
     }
-    const hop = this.core.nextHop(msg.to, senderId);
-    if (hop) this.core.transmit(hop, msg);
+    const hop = this.core.routing.nextHop(msg.to, senderId);
+    if (hop) this.core.routing.transmit(hop, msg);
   }
 
   /** A link came up: tell the peer what it may do here. Our subscriptions
@@ -310,7 +310,7 @@ export class Links {
     const key = JSON.stringify(msg);
     if (key === this.linksSent) return;
     this.linksSent = key;
-    this.core.transmit(server, msg);
+    this.core.routing.transmit(server, msg);
   }
 
   onPeerDisconnected(peerId: string): void {
@@ -320,7 +320,7 @@ export class Links {
     if (!this.core.links.has(peerId)) return; // never opened: nothing to undo
     this.core.links.delete(peerId);
     this.core.unitLegs.hiddenTold.delete(peerId);
-    this.core.sentOnce.delete(peerId);
+    this.core.endings.sentOnce.delete(peerId);
     this.core.shapes.forget(peerId);
     for (const s of this.core.serving.inSubs.get(peerId) ?? [])
       this.core.repair.ended(s.subId);
@@ -339,7 +339,7 @@ export class Links {
     this.core.blobService.peerGone(peerId);
     for (const leg of [...this.core.subs.outSubs.values()])
       if (leg.peer === peerId) this.core.subs.dropLeg(leg, false);
-    this.core.writersGone(peerId);
+    this.core.endings.writersGone(peerId);
     if (isClientParticipant(peerId)) this.core.caches.forgetShortLivedHome(peerId);
     // What it granted us stays known (the next delivery replaces it): a space
     // someone shared with us is still theirs to decide while they are away —
@@ -440,7 +440,7 @@ export class Links {
         return this.core.caches.handleDrop(senderId, msg);
       case 'gone':
         if (this.core.routes.isSibling(senderId)) return;
-        return this.core.handleGone(senderId, msg);
+        return this.core.endings.handleGone(senderId, msg);
       case 'sub':
         return this.core.serving.handleSub(senderId, msg);
       case 'sum':
@@ -480,12 +480,12 @@ export class Links {
       }
       case 'ack':
         if (this.core.routes.isSibling(senderId)) return;
-        return this.core.handleAck(senderId, msg);
+        return this.core.acks.handleAck(senderId, msg);
       case 'mail':
         return this.core.mailing.handleMail(senderId, msg);
       case 'ping':
         // Answer immediately — any handling delay inflates the rtt estimate.
-        return this.core.sendTo(senderId, {
+        return this.core.routing.sendTo(senderId, {
           t: 'pong',
           seq: msg.seq,
           tSent: msg.tSent,
