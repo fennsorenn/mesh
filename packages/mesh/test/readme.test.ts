@@ -1,12 +1,12 @@
 /** Keeps the README quick start honest: same code, asserted. */
 import { expect, it } from 'vitest';
 import {
-  createLoopbackPair,
   createMeshPeer,
   field,
   model,
   type ModelFields,
 } from '../src/index.js';
+import { createLoopbackPair } from '../src/integration.js';
 
 it('README quick start works as written', async () => {
   @model('note', { parents: ['home', 'note'] })
@@ -41,6 +41,7 @@ it('README quick start works as written', async () => {
   const under = { rtype: 'note', id: 'n1' };
   await notes.create({ id: 'n2', text: 'a reply' }, { parent: under }).ack;
   expect(tab.tree.children('n1')).toEqual([{ rtype: 'note', id: 'n2' }]);
+  expect(tab.decider.of('note', 'n2')).toBe('srv');
   // "The tree", in short
   await notes.create({ id: 'n3', text: 'x' }, { parent: under, before: 'n2' })
     .ack;

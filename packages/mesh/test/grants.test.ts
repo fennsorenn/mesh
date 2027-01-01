@@ -516,10 +516,9 @@ describe('peer: tombstone scoping', () => {
 
     let seen: string[] = [];
     // Tap B's link to observe what A actually sends.
-    const original = (
-      a as unknown as { egress: (p: string, m: unknown) => unknown }
-    ).egress.bind(a);
-    (a as unknown as { egress: (p: string, m: unknown) => unknown }).egress = (
+    const inner = a['core'].routing as unknown as { egress: (p: string, m: unknown) => unknown };
+    const original = inner.egress.bind(inner);
+    inner.egress = (
       p,
       m
     ) => {
@@ -557,10 +556,9 @@ describe('peer: tombstone scoping', () => {
     a.grants.grant(subtree('mine'));
 
     let seen: string[] | undefined;
-    const original = (
-      a as unknown as { egress: (p: string, m: unknown) => unknown }
-    ).egress.bind(a);
-    (a as unknown as { egress: (p: string, m: unknown) => unknown }).egress = (
+    const inner = a['core'].routing as unknown as { egress: (p: string, m: unknown) => unknown };
+    const original = inner.egress.bind(inner);
+    inner.egress = (
       p,
       m
     ) => {
@@ -587,10 +585,9 @@ describe('peer: tombstone scoping', () => {
     na.putTombstone('orphan', { t: 99, c: 0, n: 'A' }); // no ancestry
     a.grants.grant(subtree('root'));
     let seen: string[] | undefined;
-    const original = (
-      a as unknown as { egress: (p: string, m: unknown) => unknown }
-    ).egress.bind(a);
-    (a as unknown as { egress: (p: string, m: unknown) => unknown }).egress = (
+    const inner = a['core'].routing as unknown as { egress: (p: string, m: unknown) => unknown };
+    const original = inner.egress.bind(inner);
+    inner.egress = (
       p,
       m
     ) => {

@@ -25,9 +25,15 @@ a layer of a document. See [Channels and layers](#channels-and-layers).
 a package of their own, and what the core tells and asks them. See [Storage
 adapters](#storage-adapters).
 
-**0.4, phase M11 (on `feature/mesh-0.4-converge`, not merged yet):** linked peers
+**0.4, phase M11 (on `dev`):** linked peers
 compare what they hold and repair what differs. See [Repair by
 comparison](#repair-by-comparison).
+
+**0.4, phase M10 (on `dev`):** `peer.ts` is split
+into parts, and the exports come in three tiers. See [Inside a
+peer](#inside-a-peer-the-parts) and [What the package
+exports](#what-the-package-exports). All five packages are at 0.4.0, not published
+yet; for the apps there is `CHANGELOG.md` at the root of the repo.
 
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
@@ -81,7 +87,7 @@ mounted subtree is a cache placed under a `share` document and kept untouched
 (the author's ids, the author's parent links); the per-peer relationship ("this
 subtree is mounted here") is a document beside it. A durable peer's `persists`
 predicate reads "this peer is the document's home, or the document is in a
-persisted cache" (`MeshPeer.isOwnHome`). `isOwnHome` also answers true for a
+persisted cache" (`peer.decider.isSelf`). `isSelf` also answers true for a
 document whose home this peer can't find at all (*inferred*: a set that
 applies a child before its parent still persists the child).
 
@@ -227,9 +233,9 @@ documents.
 ### Packages
 
 **`@fennsorenn/mesh`** — core replicated store (no framework, no IO, no DB):
-- `MeshPeer` (`peer.ts`) — identity, transport registry, subscriptions, grant
-  delivery, deciding and routing, acks, undo/redo, shares, caches, rosters and
-  signaling, clock sync, the version check.
+- `MeshPeer` (`peer.ts`) — what an app sees of a peer, and nothing else. The work
+  is done in `src/peer/`: a `Core` and its parts, see [Inside a
+  peer](#inside-a-peer-the-parts).
 - `Collection<T>` (`collection.ts`) — typed id-keyed store with parent-child
   hierarchy (containment index), channel-tagged writes, read + write API,
   observe taps for durability; `ModelDecl`, `ValidateContext`, `StoreView`.
@@ -250,6 +256,7 @@ documents.
   `GrantOffer` / `Subscription` and their matchers (`grantAllows`,
   `granteeCandidates`, `grantNarrows`, `subscriptionMatches`, `shareIdFor`),
   clock-offset helpers, `randomUUID`. `ContainmentIndex` (`containment.ts`).
+  Only some of these are [exported](#what-the-package-exports).
   Fractional order keys (`fracIndex.ts`) are internal: the mesh writes them
   (see [Placement](#placement)). In vspark these lived in `@vspark/shared/sync`; the package carries them itself,
   without vspark's legacy envelope bus.
@@ -308,6 +315,89 @@ export each (no root export, so `ws` stays out of browser bundles):
 - Server↔server transports are app-provided (vspark wraps its own WebRTC
   mesh, `ServerMesh`).
 
+### Inside a peer: the parts
+
+**Decided** (decision 97 of the 0.4 plan; built in M10, no change of behaviour):
+`peer.ts` is only the front. `MeshPeer` has the public members and hands each call on to
+a `Core` (`src/peer/core.ts`). The core holds what all share (collections, index, links,
+configuration) and one instance of each part. A part is a class in a file of its own in
+`src/peer/`. It keeps its own state and reaches the others through `this.core.<part>`.
+
+| File | `core.` | What it does |
+|---|---|---|
+| `links.ts` | `linking` | links: the version check, rosters, signals, what arrives, sibling links |
+| `clocks.ts` | `timing` | how far the clocks of linked peers are off |
+| `keys.ts` | `keyBook` | keys of other peers, signing and checking what they write |
+| `access.ts` | `access` | who may see and say what, by the grants this peer knows (`speaksFor`, `maySay`, `grantsFor`) |
+| `grants.ts` | `granting` | grants on their way: issued, delivered, passed on to tabs, lost |
+| `homes.ts` | `homes` | whose a document is, also after it is gone; who decides (`peer.decider`) |
+| `places.ts` | `places` | the tree of what is held, refusing a place, giving way to the home (`peer.tree`) |
+| `order.ts` | `ordering` | the order among siblings (`settlePlace`, `rebalance`) |
+| `moves.ts` | `moves` | moves, and who gains or loses the subtree |
+| `removals.ts` | `removals` | removing subtrees, taking that back, restoring |
+| `writes.ts` | `writes` | writes made here (`localWrite`), and the check of the composed document |
+| `sets.ts` | `sets` | batches, sets, their taps, outcomes |
+| `incoming.ts` | `incoming` | writes that arrive: deciding them, or taking and passing on. The largest, about 1500 lines |
+| `acks.ts` | `acks` | writes waiting for the answer of their home, and taking them back |
+| `undo.ts` | `history` | undo and redo |
+| `layers.ts` | `layering` | values that aren't saved |
+| `endings.ts` | `endings` | what ends with its writer or times out, and what a writer sends again |
+| `routing.ts` | `routing` | who gets a write, and what of it may leave (`transmit`, `egress`) |
+| `subscribing.ts` | `subs` | this peer's subscriptions: sources, and the snapshots that come |
+| `serving.ts` | `serving` | the subscriptions of others, and their snapshots |
+| `caches.ts` | `caches` | forgetting what nobody vouches for any more |
+| `unitLegs.ts` | `unitLegs` | subscriptions to units, and what lies above what is shown |
+| `comparing.ts` | `comparing` | what comparing (`repair.ts`) needs to know of the peer |
+| `shares.ts` | `sharing` | share documents and mounts |
+| `mail.ts` | `mailing` | mailboxes on the links; what documents refer to as blobs (`noteChanged`) |
+| `loading.ts` | `loading` | lazy loading as the peer uses it |
+
+Beside the parts:
+
+- `host.ts`: `CollectionHost`, the `PeerCore` that collections see of their peer.
+- `types.ts`: what parts hand each other, and the public types (`MeshPeerConfig`,
+  `MeshStatus`, `DeciderApi`, `GrantsApi`).
+- `util.ts`: small helpers without state. `value.ts`: `MeshValue`.
+
+**Finding something:** most sections below name the file. Otherwise search for the name in
+`src/peer/`: a call says which part has it (`this.core.acks.takeState`).
+
+**Extending:**
+
+- New state goes into the part whose job it is. Make it `private` unless another part
+  uses it.
+- A new part is a class with `constructor(private readonly core: Core)`, a `readonly`
+  field in `core.ts` and a line in its constructor. The parts are made first there, so a
+  part must not use the rest of the core in its constructor or field initializers.
+- A new public member goes into `MeshPeer`, as a call to the part, and into the list in
+  `test/surface.test.ts`.
+- What a collection needs of the peer goes into `PeerCore` (`collection.ts`) and
+  `host.ts`.
+- Tests that look inside go through the core: `peer['core'].acks.pendingAcks`.
+
+### What the package exports
+
+**Decided** (decision 30 of the 0.4 plan; the names by the supervising session,
+2027-01-01). There are three tiers. `test/surface.test.ts` has the list of the values of
+both entries and of the public members of a `MeshPeer`: a name added on purpose goes in
+there.
+
+| Tier | For | What |
+|---|---|---|
+| `@fennsorenn/mesh` (`src/index.ts`) | apps | peer, collections, models, channels, built-in types, participants, grants, signature schemes, blobs (`BlobRef`, sources), paths (`path`, `getPath`, `setPath`, `REMOVE`) |
+| `@fennsorenn/mesh/integration` (`src/integration.ts`) | transports, stores, storage adapters, tests | the transport interface, wire types, `encode`, `MESH_PROTOCOL`, blob stores (`MemoryBlobStore`, `LruStore`, `BlobObjectStore`, `BlobStore`), `MeshLoader`, `MailStore`, `HlcClock`, `compareHLC`, `createLoopbackPair` |
+| hidden | the package | everything else |
+
+- No name is in both entries.
+- **Hidden on purpose**: `evaluateAccess`, `granteeCandidates`, `subscriptionMatches`,
+  `ContainmentIndex`, `parseKey`, `makeOffsetTracker`, `deepEqual`, `flattenToLeaves`, and
+  the like. They come from before the mesh had grants and clocks of its own.
+- **Members marked `@internal`** are left out of the published types (`stripInternal` in
+  `tsconfig.build.json`). They are still there at run time.
+- **`Collection.replica`** is public, to read only, for framework and storage adapters.
+- **`peer.mountsOf`** stays public, for storage adapters.
+- **Who decides** is asked at `peer.decider`, see [Authority](#authority).
+
 ### Core invariants
 
 **A channel is a layer of a document.** A document is based on one channel, and
@@ -344,14 +434,23 @@ other peers during an outage is accepted.
 ### Authority
 
 Who decides a committed write to a document (acks, corrects or refuses it) is
-the **home of the document's tree** (`MeshPeer.deciderFor`; **Decided**, user,
+the **home of the document's tree** (`deciderFor` in `peer/homes.ts`; **Decided**, user,
 phase 3). This replaced `authorityFor`'s four steps: the collection's
 `authority` override, then a tab's own server, then whoever granted this peer
 the write, then this peer. The `authority` field of `CollectionConfig` is gone
 with them. Nothing is configured per peer: the answer follows from where the
 document sits.
 
-- **Finding the home** (`MeshPeer.homeOf(rtype, id)`). The peer walks the
+**`peer.decider`** (`DeciderApi`; **decided**, supervising session, 2027-01-01) is how an
+app asks. It replaces `isOwnHome`, `homeOf`, `deciderFor` and `reachable` of the peer:
+
+```ts
+peer.decider.of(type, id)        // the address of the home, undefined if not known here
+peer.decider.isSelf(type, id)    // is it in this peer's home? Also true if no home is known
+peer.decider.reachable(type, id) // could a write get to who decides it right now?
+```
+
+- **Finding the home** (`homeOf` in `peer/homes.ts`). The peer walks the
   containment index up from the document. The walk ends at a `home` document,
   or at a parent this peer doesn't hold but whose rtype is `home` (a place
   names its parent's type). An example: a tab's documents placed under its
@@ -402,7 +501,8 @@ without an ack is restated by the home under a fresh stamp to every subscriber
 While no hop reaches the decider:
 
 - A local guarded write is rejected where it is made (`authority-offline`).
-  `Collection.canWrite(id?)` reports this ahead of time (`peer.reachable`), so
+  `Collection.canWrite(id?)` reports this ahead of time, as does
+  `peer.decider.reachable`, so
   a shared space is read-only on the other side.
 - A server whose tab made the write refuses it as soon as it arrives
   (`authority-offline`), with nothing applied. *Inferred; open question Q3 of
@@ -422,7 +522,7 @@ home or a descendant of it — directly, or through a document its content
 belongs to (in vspark: a project).
 
 **The built-in `home` type** (`packages/mesh/src/home.ts`: `HOME_RTYPE`,
-`HomeDoc`, `HOME_MODEL`, exported from `@fennsorenn/mesh`):
+`HomeDoc`, both exported; `HOME_MODEL`, internal):
 
 - **Id** = the peer's address (`MeshPeer.id`); that is the "peer id" standard
   field, so there is no separate `peerId` field (*inferred*).
@@ -451,7 +551,7 @@ belongs to (in vspark: a project).
   relayed op keeps its origin. The tab's home document reaches its server and
   not the server's other tabs. Tests: `packages/mesh/test/home.test.ts`,
   `homePresence.test.ts`.
-- "Home" in `peer.ts` / `wire.ts` means only this document; code about a
+- "Home" in `src/peer/` and `wire.ts` means only this document; code about a
   participant's upstream server (`directLinks`, `announceLinks`, `nextHop`,
   `LinksMsg`) says server or upstream.
 
@@ -492,13 +592,13 @@ app field. Tests: `packages/mesh/test/tree.test.ts`, `placement.test.ts`.
 - **Ids are unique across types.** The containment index is keyed by id alone;
   a document whose id another type uses is refused `id-in-use`. If the home
   sends a document whose id an unconfirmed create here uses in the same tree,
-  the local one makes way at once (`yieldId`); should the home accept it after
+  the local one makes way at once (`yieldId` in `peer/places.ts`); should the home accept it after
   all, the ack brings it back.
 - **The home places by intent (decided**, user, 2026-12-30). A create or move
   carries the position it means (`Place.where`: `'start'`, `'end'`,
   `{ before }`, `{ after }`) beside the key its writer made from the siblings it
   sees. The home keeps that key if it sorts there among all siblings, else picks
-  one (`settlePlace`, `orderAt`). The writer still gets `acked`: it landed where
+  one (`settlePlace`, `orderAt` in `peer/order.ts`). The writer still gets `acked`: it landed where
   it meant to.
   - The home's place is stamped a hair above the write (`settledStamp`: the same
     time and count, `+` after the name). Wherever the writer's key shows
@@ -555,8 +655,7 @@ a peer that passes a write on checks ids and types, not the state of the tree.
 ## Shares and mounts
 
 Phase 5 (design point 2, **Decided**, user, 2026-12-23, unless marked
-*inferred*). Code: `packages/mesh/src/share.ts` and the "shares and mounts"
-block of `peer.ts`; tests `packages/mesh/test/shares.test.ts`,
+*inferred*). Code: `packages/mesh/src/share.ts` and `peer/shares.ts`; tests `packages/mesh/test/shares.test.ts`,
 `homeDecides.test.ts`, `cacheRule.test.ts`.
 
 ```
@@ -571,8 +670,8 @@ home(B)
       └─ (B's index only) S  ── cached subtree, content untouched (S still names P)
 ```
 
-**Share documents** (`SHARE_RTYPE = 'share'`, `ShareDoc`, `SHARE_MODEL`,
-exported with `shareIdFor` and `GrantOffer`):
+**Share documents** (`SHARE_RTYPE = 'share'` and `ShareDoc`, exported with
+`shareIdFor` and `GrantOffer`; `SHARE_MODEL`, internal):
 
 - **What makes one.** A grant delivered from another server is an offer. A
   server keeps one share document per (issuing home, shared root): the mesh
@@ -624,9 +723,9 @@ share may be mounted in several places. (vspark's `scene_node` reads
 
 **When it was mounted** (**decided**, user, 2026-12-30): the peer whose home the
 mount sits in keeps since when it mounts what it mounts, beside the document and
-compared with nothing: `peer.mountedAt(rtype, id)` (ms, the stamp of the write
-that made it point there), `AppliedChange.mountedAt` for storing it,
-`put(doc, { v, mountedAt })` to give it back.
+compared with nothing. `AppliedChange.mountedAt` tells it, for storing it (ms, the stamp
+of the write that made it point there); `put(doc, { v, mountedAt })` gives it back.
+Inside the peer it is `mountedAt` in `peer/shares.ts`.
 
 `peer.mountsOf(shareId)` lists the documents of this peer's home that mount a share.
 
@@ -651,7 +750,7 @@ forgotten (**Decided**, user, phase 4: no local copy is kept).
 
 ```ts
 collection.get(id)          // T | undefined, with its layers
-collection.all()            // Map<id, T>
+collection.all()            // T[]
 collection.children(id)     // immediate children (from containment index)
 collection.subtree(rootId)  // descendants + flat array [root, ...children]
 
@@ -672,7 +771,7 @@ isn't here brings it in, where its type is loaded or subscribed by unit (see
 
 An incoming create of an unsaved document that isn't applied yet is placed in
 the index where its op says while it is checked and routed, so subtree
-subscriptions and grants match it (`placeUnstored` in `peer.ts`). A place its type may not have, or an id another type uses, is
+subscriptions and grants match it (`placeUnstored` in `peer/places.ts`). A place its type may not have, or an id another type uses, is
 refused. The entry goes again if the write isn't applied. Test:
 `packages/mesh/test/ephemeralPlacement.test.ts`.
 
@@ -796,7 +895,7 @@ it mounts; see [Shares and mounts](#shares-and-mounts)).
   untyped documents. A type nobody declared throws.
 - What arrives for a type or channel that isn't declared here is an error of the
   sender, as peers with different declarations don't talk (`refuseUnknown` in
-  `peer.ts`): it is logged, the whole set is refused (`unknown-type: 'x'`,
+  `peer/incoming.ts`): it is logged, the whole set is refused (`unknown-type: 'x'`,
   `unknown-channel: 'x'`), and a request is answered with the error. A snapshot
   document of such a type is skipped and logged.
 
@@ -806,7 +905,7 @@ Who decides writes is not config: it is the home of the document's tree (see
 [Authority](#authority)). What other participants may do is not collection
 config at all: it is grants (see [Grants](#grants)).
 
-Peer-wide config (`MeshPeerConfig` in `peer.ts`): `identity { peerId,
+Peer-wide config (`MeshPeerConfig` in `peer/types.ts`): `identity { peerId,
 displayName?, keys? }` and `signatures` (see [Signed writes](#signed-writes)), `models`, `transports`, `modelsVersion` (see
 [Compatibility check](#compatibility-check-version-message)), `ackTimeoutMs`,
 `subscribeTimeoutMs`, `clockHandshakeTimeoutMs` (see [Clock
@@ -821,10 +920,10 @@ set](#sending-a-set-batch-txscope)).
 ## Undo / redo (per peer)
 
 Undo/redo is a **first-class primitive of the peer** (`MeshPeer`, in
-`packages/mesh/src/peer.ts`), so any client that mutates through the mesh gets
+`packages/mesh/src/peer/undo.ts`), so any client that mutates through the mesh gets
 it for free, collaboration-safe by construction.
 
-- **Logging.** In `localWrite`, every committed (persisted-channel, non-hydrate)
+- **Logging.** In `localWrite` (`peer/writes.ts`), every committed (persisted-channel, non-hydrate)
   write this peer *authors* pushes a `{ rtype, id, op, before, after, from, to }`
   entry (a removal also keeps `docs`, the subtree as this peer knew it) —
   `before`/`after` read from the replica (`raw(id)`, without layers) around the
@@ -870,7 +969,7 @@ it for free, collaboration-safe by construction.
   easy to break:
   - **Membership is bound at ISSUE time, not at log time.** When another peer
     decides, the entry is only pushed on ack, by which point the batch has
-    long since closed — so `localWrite` captures `this.currentGroup` alongside
+    long since closed — so `localWrite` captures `currentGroup` (`peer/sets.ts`) alongside
     the pending ack (`undoGroup`). The consequence for callers: **issue every
     write inside the batch and await the acks afterwards.** Awaiting one
     write's ack before issuing the next puts them in different actions, which
@@ -937,8 +1036,8 @@ controls that have no gesture.
 ## Channels and layers
 
 **Decided** (user, 2026-12-31): the layer order, rights by channel, the base
-channel, and what ends with its writer. Code: `channels.ts`, `replica.ts`, and
-the "layers" to "backstop" blocks of `peer.ts`. Tests:
+channel, and what ends with its writer. Code: `channels.ts`, `replica.ts`,
+`peer/layers.ts` and `peer/endings.ts`. Tests:
 `packages/mesh/test/layers.test.ts`, one `describe` per topic.
 
 A channel is a **layer** of a document. A document is based on the channel it
@@ -1094,7 +1193,7 @@ see [Placement](#placement)). Without the flag, values and documents stay.
 
 ### Routing to a participant
 
-`nextHop` is where a participant becomes a link: the first one linked of the
+`nextHop` (`peer/routing.ts`) is where a participant becomes a link: the first one linked of the
 participant itself (a direct link), its server (`participantServer`), and this
 peer's own server when it is a participant (a tab). Writes toward a home, link
 signals and mail use it; mail skips links between tabs of one server (`mailHop`).
@@ -1171,7 +1270,7 @@ subscriber forgets the documents no received grant covers any more (see
 
 **Decided** (0.4 decision 10, and the answers of the M5 build): a peer
 subscribes what it reads, by unit. Code: `units.ts` (what is asked for and
-why), `peer.ts` (the subscriptions). Tests: `units.test.ts`,
+why), `peer/unitLegs.ts` (the subscriptions). Tests: `units.test.ts`,
 `unitsFuzz.test.ts`, and for a binding `mesh-svelte/test/units.svelte.test.ts`.
 
 A **unit** is a lazy document with the non-lazy ones below it, down to the next
@@ -1237,6 +1336,10 @@ other way round. Each of these was found by `unitsFuzz.test.ts`:
 - A unit that went while the link was down is answered by "nothing for you"
   (`sub_wait`): from its home that means it is gone (`unitGone`).
 
+The peers of that test [compare](#repair-by-comparison) what they hold (`compareAfterMs`).
+Seed 80741 always runs with it: a tab lost units with its link, and only comparing finds
+that.
+
 **Ids are not confidential** (**Decided**, supervising session): a subscriber
 learns the ids of what sits above a unit, within its grants, also of types it
 may not read. Apps must not put secrets in ids; contents stay protected.
@@ -1292,12 +1395,12 @@ compatibility is checked as a mesh concept. It replaced the `caps` capability
 negotiation (`tx`, `evict`) and the model types kept declared only for older
 peers.
 
-How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
+How it is built (`packages/mesh/src/peer/links.ts`, `wire.ts`; tests in
 `packages/mesh/test/compat.test.ts`):
 
 - **Wire.** `VersionMsg { t: 'version', protocol: number, models: string,
   key: string }` (`key`: the sender's [public key](#signed-writes)).
-  `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh`, currently
+  `protocol` is `MESH_PROTOCOL` (exported from `@fennsorenn/mesh/integration`, currently
   `7`: phases 1 to 5 bumped it to 6; phase 4 replaced `EvictMsg` with `DropMsg` and
   added `SubOkMsg.complete`; phase 5 added the built-in `share` type and
   `Grant.offer`; 7 is 0.4's `at`, `move`, `fields`, `restore`, `unsave`, `layer`,
@@ -1509,8 +1612,8 @@ and is met by rule 2: after a server restart an open tab keeps no stale
 runtime state, because the restarted server is the home of that state and its
 snapshot is complete.
 
-How it is built (`packages/mesh/src/peer.ts`, the "caches" block, and
-`wire.ts`; tests `packages/mesh/test/cacheRule.test.ts`,
+How it is built (in `packages/mesh/src/peer/`: `serving.ts` for the sender,
+`subscribing.ts` for the receiver, `caches.ts` for what is dropped; and `wire.ts`; tests `packages/mesh/test/cacheRule.test.ts`,
 `homePresence.test.ts`):
 
 **Wire.** `SubOkMsg.complete: SnapshotScope[]`, with `SnapshotScope { home,
@@ -1589,7 +1692,7 @@ the home recorded at the removal (`tombHomes`) or found from its tombstone
 ancestry; when no ancestor in the chain is held, the top of the chain is taken
 as the home (*inferred*, phase 5: needed for hydrated tombstones).
 
-**One local drop** (`forgetDocs`, private). Each document (or bare tombstone)
+**One local drop** (`forgetDocs` in `peer/caches.ts`). Each document (or bare tombstone)
 is forgotten, children before parents: `Collection.forgetLocal` →
 `Replica.forget` removes the document, its stamps, layers, parked patches and
 its tombstone, and the index and tombstone-chain entries go. It writes no
@@ -1695,7 +1798,7 @@ would leave behind**, without layers, whatever shape the write had: a create, a 
 upsert, a merge-patch, a single-path `set`, an undo's field writes or a move
 (fields unchanged, `ctx.parent` the new parent). Removals are not checked;
 the documents a restore brings back are, at the home. The peer composes the patch onto
-its current copy first (`MeshPeer.composeCandidate`), so a check can't be
+its current copy first (`composeCandidate` in `peer/writes.ts`), so a check can't be
 bypassed by editing one field. It runs on every peer, for local writes (fail
 fast), incoming ops and snapshot documents. A write to a layer is checked too:
 as the document with its layers up to that one, with `decides: false` and an
@@ -1728,7 +1831,7 @@ it reads `startEpoch` against its own `Date.now()`, whatever the clock of the
 machine its server runs on.
 
 **Connect handshake.** A new link subscribes only after its first clock sample
-has landed (`ClockState.ready` in `peer.ts`; `sourcesFor` skips links that are
+has landed (`ClockState.ready`, `peer/clocks.ts`; `sourcesFor` skips links that are
 not ready), or after `clockHandshakeTimeoutMs` (default 1000 ms) for a peer
 that never answers pings. So the clock fields in the first snapshot over a link
 are translated with a measured offset, not a 0 fallback. After that, a document
@@ -1776,8 +1879,8 @@ is `viewer_presence`.
 
 ## Grants
 
-Implements principle 9's whitelist (`packages/mesh/src/grants.ts`, wired in
-`peer.ts`). Tests: `packages/mesh/test/grants.test.ts` (core),
+Implements principle 9's whitelist (`packages/mesh/src/grants.ts`; in `peer/`,
+`grants.ts` delivers them and `access.ts` applies them). Tests: `packages/mesh/test/grants.test.ts` (core),
 `rootRule.test.ts`, `links.test.ts` (delegation chains). Plan: vspark
 `mesh-home-tree.md` phase 2.
 
@@ -1806,7 +1909,7 @@ narrows or widens it, removing it revokes it, with every way of writing there
 is. It follows the ordinary rules except for these:
 
 - **Who writes one.** The home itself, and its own tabs by the issuing rule
-  (`MeshPeer.mayIssue`, `grantWithin`): a tab grants only what it holds, each
+  (`mayIssue` in `peer/grants.ts`, `grantWithin`): a tab grants only what it holds, each
   type and right (and channel) by some grant of its own whose root covers the
   new one's. It needs no `create` right on `grant`. Changing or removing one
   needs the ordinary right on the `grant` type and, by the same rule, all the
@@ -1831,7 +1934,7 @@ that names a type nobody declared is refused (`unknown-type`), also as its root.
 The grants the mesh derives (`home:<tab>`, `via:<issuer>:<id>`) are no
 documents: they follow from others and are made again. `grants.list()` has both.
 
-API: `peer.collection('grant')`, or `peer.grants.grant(input) → id` (`GrantInput`:
+API (`GrantsApi`): `peer.collection('grant')`, or `peer.grants.grant(input) → id` (`GrantInput`:
 the grant without `issuer`, id optional; throws for an invalid one, writes
 nothing if it says what is there), `revoke(id)`, `list()`, `observe(cb)`, and
 `batch(fn)`: the grants issued and revoked inside `fn` reach peers as one change
@@ -1866,7 +1969,7 @@ it can be read and updated but not deleted under a grant rooted at that node.
 **A participant's home sits under its server's home.** For coverage only, a
 containment walk that reaches a participant address (`<server>#<tab>`) the
 index does not hold, or holds as a root, goes on at the server's address
-(`ContainmentIndex.outerParent`, set by `MeshPeer`). So a grant rooted at a
+(`ContainmentIndex.outerParent`, set in `peer/core.ts`). So a grant rooted at a
 server's home covers documents hanging off its tabs' homes. *Inferred* (spec
 for phase 2, open question): a pure function of the address, so every peer
 applies it the same way. The walk that finds who decides a write (`homeOf`)
@@ -1880,7 +1983,7 @@ that lists channels allows writes on those only, also to documents based on
 them; a move needs it on the document's base channel. A peer
 that may no longer read a layer loses it with the next snapshot, which it is
 sent at once.
-Every message a peer sends goes through `MeshPeer.transmit` → `egress`, which
+Every message a peer sends goes through `transmit` → `egress` (`peer/routing.ts`), which
 passes a document whole or not at all (`readable`: a read right on the
 document). Ops, the docs and tombstones of subscription snapshots (`sub_ok`)
 and ack values all pass through it; a `tx` goes out with the ops the recipient
@@ -1951,7 +2054,7 @@ received, so a tab checks a direct writer the same way.
 So that a grant to a server still covers its tabs without app code doing
 anything, a server keeps, for each grant another server issued it, a grant of
 the same scope to its own tabs that narrows it: id `via:<issuer>:<grant id>`,
-grantee the server itself (`narrowForTabs` in `peer.ts`). It is revoked when
+grantee the server itself (`narrowForTabs` in `peer/grants.ts`). It is revoked when
 the grant it narrows goes. What these grants are for is the issuer's chain
 check: the author checks a tab's write into the shared subtree through them.
 What the server's tabs may *read* of the cache there they reach under their
@@ -1986,7 +2089,7 @@ the tombstones a peer sends of its own home's documents.
 <a id="signed-writes"></a>
 ### Signed writes
 
-Code: `signing.ts` (`Signer`, `KeyRing`), `// --- keys` in `peer.ts`. Tests:
+Code: `signing.ts` (`Signer`, `KeyRing`), `peer/keys.ts`. Tests:
 `signing.test.ts`, `signedValues.test.ts`. **Decided** (user, 2026-12-30):
 forwards are dumb and trust doesn't depend on the path, so a write proves itself
 who wrote it. Every write on its way to a document's home is signed, on every
@@ -2063,7 +2166,7 @@ home](#who-speaks-for-a-home)).
   faster, see `signed: false` above).
 
 <a id="who-speaks-for-a-home"></a>
-**Who speaks for a home** (`speaksFor`, `maySay` in `peer.ts`). **Decided** (0.4
+**Who speaks for a home** (`speaksFor`, `maySay` in `peer/access.ts`). **Decided** (0.4
 M8; narrows how far signatures reach, not that a write proves itself whatever
 path it took): the home checks every write, and a peer takes a home's documents,
 removals, drops, acks and snapshots only from that home (for a tab's home, also
@@ -2096,8 +2199,8 @@ reference the blob — see [Blobs](#blobs).
 ## Wire shapes
 
 Code: `shapes.ts` (`Shapes`, `roundFloats`), `ShapeMsg` / `ShapeCol` and
-`encodeFrame` / `decodeFrame` in `wire.ts`, `transmit` / `onFrame` / `onValues` in
-`peer.ts`. Tests: `wireShapes.test.ts`, and one each in the transports'
+`encodeFrame` / `decodeFrame` in `wire.ts`, `transmit` in `peer/routing.ts`, `onFrame` /
+`onValues` in `peer/links.ts`. Tests: `wireShapes.test.ts`, and one each in the transports'
 `ws.test.ts` and `webrtc.test.ts`. 0.4 decision 26: values that keep their keys are
 sent as binary frames, the keys once, in a `ShapeMsg`.
 
@@ -2168,7 +2271,7 @@ a server 14 us to decode it and pass it on (JSON: 39 to parse and write again).
 
 ## Mailboxes
 
-Code: `mailbox.ts`; `// --- mailboxes` in `peer.ts`. Tests: `mailbox.test.ts`,
+Code: `mailbox.ts`; `peer/mail.ts` for the links. Tests: `mailbox.test.ts`,
 `control.test.ts` (requests, routing), `mailboxFuzz.test.ts` (random link drops
 and restarts). **Decided** (user, 2026-12-30, decisions 23 and 24): what is
 consumed once is a message in a mailbox; a stream is state, a document with its
@@ -2262,8 +2365,8 @@ removing it; removing it removes its queue.
 
 ## Blobs
 
-Code: `packages/mesh/src/blobs.ts` (`BlobService`), wired into `MeshPeer`
-(`peer.ts`) and the wire (`wire.ts`). This is vspark's blob transfer (taken in
+Code: `packages/mesh/src/blobs.ts` (`BlobService`), wired into the peer
+(`peer/core.ts`) and the wire (`wire.ts`). This is vspark's blob transfer (taken in
 4f4fa8b; this repo's own earlier `BlobStore` transfer is not in the code), with
 caller cancellation ported from this repo's dev.
 
@@ -2298,7 +2401,7 @@ Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
   as a reference exists, whatever their lifetime and the store's size (they don't
   count toward `maxBytes`). After the last reference they have the default 10
   minutes. A removed subtree the home keeps for an undo (`undo.keepRemoved`, the
-  last 1000 by default) still refers to its blobs (`removedBodies` in `peer.ts`).
+  last 1000 by default) still refers to its blobs (`removedBodies` in `peer/removals.ts`).
   That ends with the process, so a store that outlasts it has to end those
   references itself. [mesh-storage](mesh-storage.md#blob-references) does that
   (`keepBlobs`).
@@ -2312,15 +2415,15 @@ Tests: "cancelling a fetch" in `packages/mesh/test/blobs.test.ts`.
   `maxBlobBytes`; one larger than the store's whole `maxBytes` (256 MB by
   default) can't be fetched into the built-in stores (`too_large`).
 
-Code: `noteChanged` in `peer.ts` (called by `Collection.notify`), `noteDoc` and
+Code: `noteChanged` in `peer/mail.ts` (called by `Collection.notify`), `noteDoc` and
 `noteUnloaded` in `blobs.ts`. What the store has to do: `refer`, under Stores
 below.
 
 Documents may be hydrated (`put`) in any order: one whose home isn't known yet is
-counted once what it is in arrives (`homeless` in `peer.ts`).
+counted once what it is in arrives (`homeless` in `peer/mail.ts`).
 
 **Access — derived at egress.** **Decided (user, 2026-12-07).** In
-`MeshPeer.transmit`, after the egress filter, a non-lossy message whose content
+`transmit`, after the egress filter, a non-lossy message whose content
 references a blob grants the recipient fetch access to it (`noteEgress`):
 - a **document**, or a layer of one: for as long as the recipient can still
   read that document, or is the document's write grantor (writes go to it
@@ -2360,7 +2463,7 @@ timeout.
 of `@fennsorenn/mesh`), updated chunk by chunk; injectable via
 `MeshPeerConfig.hasher` (a Node host may pass `node:crypto`).
 
-**Stores.** `BlobStore` is ranged: `stat` / `read(offset, len)` / `put` (small)
+**Stores** (exported from `@fennsorenn/mesh/integration`). `BlobStore` is ranged: `stat` / `read(offset, len)` / `put` (small)
 / `writer(size, mime)` → `BlobWriter` (`write` / `commit` / `abort`). Bytes are
 written as they arrive, never preallocated. `LruStore` is the exported base
 (TTL per entry, default 10 min `DEFAULT_BLOB_TTL_MS`, LRU cap, `dropped()`
@@ -2490,8 +2593,8 @@ several homes is one set for each home. What one home refuses doesn't take back
 what another accepts, so such a batch can end half applied. On the writing peer
 it is one undo step.
 
-How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
-`packages/mesh/test/tx.test.ts`, `homeDecides.test.ts` and `batchFuzz.test.ts`):
+How it is built (in `packages/mesh/src/peer/`: `sets.ts` for sending, `incoming.ts` for
+receiving; and `wire.ts`; tests in `packages/mesh/test/tx.test.ts`, `homeDecides.test.ts` and `batchFuzz.test.ts`):
 
 - **Wire.** `TxMsg { t: 'tx', ops: OpEnvelope[] }`. Each op keeps its own
   `ack`, so every write still has its own `WriteHandle` and outcome; app code
@@ -2500,7 +2603,7 @@ How it is built (`packages/mesh/src/peer.ts`, `wire.ts`; tests in
 - **No capability gate.** Every linked peer is sent `tx` messages; a link is
   only used once both sides run the same protocol and declarations (see
   [Compatibility check](#compatibility-check-version-message)).
-- **What a set is** (`OpenSet` in `peer.ts`). A set is what one `batch` issues
+- **What a set is** (`OpenSet` in `peer/types.ts`). A set is what one `batch` issues
   (also an undo or a redo) to the documents of one home, one incoming `tx`, or a
   single committed write, which is a set of one. `OpenBatch` holds the sets of a
   batch, its parts. Only guarded writes take part in the
@@ -2711,11 +2814,13 @@ The old eviction had two known limits. The first is closed: a write from the hom
 is already on its way when the subscription ends is forgotten when it has come (see [A
 late write after an unsubscribe](#known-gap-late-write-after-unmount)).
 
-The second still holds in part, and has no test of its own. *Inferred* from the code: a
-tab is disconnected while its server forgets a cache. It reconnects while that cache's
-author is offline, or after the server stopped caching it. The server then answers for
-nothing there, so those documents are in no comparison, and the tab keeps its copy.
-What [comparisons](#repair-by-comparison) change is how it ends: once the server has
+The second still holds in part. A test in `shares.test.ts` that is expected to fail
+(`it.fails`) shows it: "a tab that is offline as the last mount goes lets go of its copy
+when it is back". A tab is disconnected while its server forgets a cache. It reconnects
+after the server stopped caching it, or (*inferred* from the code, not tested) while that
+cache's author is offline. The server then answers for nothing there, so those documents
+are in no comparison, and the tab keeps its copy. What
+[comparisons](#repair-by-comparison) change is how it ends (*inferred*): once the server has
 caught up with the author again, it compares with its tabs by itself, and the tab lets
 go of what isn't there. Documents whose parents have gone at the tab are compared in any
 case. If the server never caches that part again, the copy stays until a drop or an
@@ -2723,7 +2828,7 @@ unsubscribe.
 
 ## Moving and removing subtrees
 
-Code: the "removing and restoring subtrees" and "moves" blocks of `peer.ts`;
+Code: `peer/removals.ts` and `peer/moves.ts`;
 tests `packages/mesh/test/tree.test.ts`.
 
 ### Moves
@@ -2788,7 +2893,8 @@ keeps removed data for a day.
 A writer shows its write before the home has decided it, and others' news
 arrives in between. The rule behind all of the following: once every message
 has arrived, each peer holds what the home holds. Code: `withoutWrite`,
-`remove` and `unpark` in `replica.ts`; the rest in `peer.ts`.
+`remove` and `unpark` in `replica.ts`; the rest in `peer/`: mostly `acks.ts`, with
+`removals.ts`, `places.ts` (moves that make way) and `incoming.ts` (the home).
 
 **At the writer** (and at a server that passed the write on):
 
@@ -2933,8 +3039,8 @@ unless `BATCH_FUZZ_FROM` is set.
 ### Repair by comparison
 
 <a id="repair-by-comparison-wip"></a>
-0.4, phase M11, built on `feature/mesh-0.4-converge`. Code: `repair.ts` (`Repair`: when
-to compare, what to send again), `newRepair` in `peer.ts` (what it needs of the peer),
+0.4, phase M11, on `dev`. Code: `repair.ts` (`Repair`: when
+to compare, what to send again), `peer/comparing.ts` (what it needs of the peer),
 `digest` in `replica.ts` (the hashes). Tests: `repair.test.ts`, and the random ones
 [above](#how-peers-agree-again-after-refused-and-racing-writes).
 
@@ -3105,8 +3211,9 @@ it); `modelOf(cls)` compiles a class to the `ModelDecl` the mesh works with. Tes
   them. `peer.collection(Scene)` gives that type's collection, whichever of the
   two is listed.
 - **An app's own annotations.** An app's decorator can put its metadata under a
-  key of its own (a symbol) in `context.metadata`; `metadataOf(cls)` reads it back,
-  inherited ones included. The mesh ignores it and it isn't in the hash.
+  key of its own (a symbol) in `context.metadata`, and reads it back with
+  `metadataOf(cls)`, inherited ones included. The mesh ignores it and it isn't in
+  the hash.
 - **Instances (optional).** With `static instances = true` on the class, or
   the peer's `instances: true`, reads (`get`, `all`, `children`, `subtree`,
   observer payloads) return instances of the class, made from the replica's
@@ -3215,7 +3322,7 @@ const off = peer.onOutcome((outcome, write) => …);
   `send` take it.
 - **A callback that throws** is logged and stops no other.
 
-Code: `reportOutcome`, `watch`, `infoOf` in `peer.ts`. Tests:
+Code: `reportOutcome`, `watch`, `infoOf` in `peer/sets.ts`. Tests:
 `packages/mesh/test/outcomes.test.ts`. A new way to refuse a write before it
 reaches `localWrite` has to go through `refuseWrite`, or nobody hears of it.
 
@@ -3281,10 +3388,11 @@ their tree in SQLite or PostgreSQL: one JSON table (`/json`) or a table per type
 
 ### What the core offers a storage
 
-Any storage can use this, not only that package. Tests:
+Any storage can use this, not only that package. `AppliedChange` is
+exported from the root, the rest from `@fennsorenn/mesh/integration`. Tests:
 `packages/mesh/test/storageSeam.test.ts`.
 
-**What it is told**, through `onCommitted` (`AppliedChange`; `forTaps` in `peer.ts`):
+**What it is told**, through `onCommitted` (`AppliedChange`; `forTaps` in `peer/writes.ts`):
 
 | On a change that leaves the document | |
 |---|---|
@@ -3366,7 +3474,11 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 
 ## Key files
 
-- `packages/mesh/src/peer.ts` — `MeshPeer`, `MeshPeerConfig`, `MeshStatus`.
+- `packages/mesh/src/index.ts`, `integration.ts` — the two entries, see [What the
+  package exports](#what-the-package-exports).
+- `packages/mesh/src/peer.ts` — `MeshPeer`, the front.
+- `packages/mesh/src/peer/` — what it does, a file for each part, see [Inside a
+  peer](#inside-a-peer-the-parts). `types.ts` has `MeshPeerConfig` and `MeshStatus`.
 - `packages/mesh/src/collection.ts` — `Collection`, `ModelDecl`,
   `ValidateContext`, `StoreView`, write API, `WriteInfo`, `ReportedOutcome`.
 - `packages/mesh/src/replica.ts` — LWW storage, layers, `forget`.

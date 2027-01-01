@@ -55,8 +55,8 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
  *  doesn't arrive. */
 function listen(p: MeshPeer, lose: (m: any) => boolean = () => false) {
   const got: any[] = [];
-  const inner = p as never as { onMessage(from: string, m: any): void };
-  const take = inner.onMessage.bind(p);
+  const inner = p['core'].linking;
+  const take = inner.onMessage.bind(inner);
   inner.onMessage = (from, m) => {
     if (lose(m)) return;
     if (m.t !== 'ping' && m.t !== 'pong') got.push(m);
@@ -196,9 +196,9 @@ describe('on a live link', () => {
     quiet();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { a, b, flush } = await two({ compareAfterMs: 20 });
-    const sub = [...(b as never as { outSubs: Map<string, unknown> }).outSubs.keys()][0];
+    const sub = [...b['core'].subs.outSubs.keys()][0];
     const take = (p: MeshPeer, from: string, m: object) =>
-      (p as never as { onMessage(f: string, m: object): void }).onMessage(from, m);
+      p['core'].linking.onMessage(from, m as never);
     for (const bad of [undefined, null, 5, 'x', {}, [5], [null]]) {
       for (const subId of [sub, 'none', bad]) {
         take(b, 'A', { t: 'sum', subId, hash: bad, complete: bad, except: bad });
@@ -308,7 +308,7 @@ describe('found on the way', () => {
     void colOf<Doc>(b, 'node').set('n1', 'x', 1);
     await flush();
     // No answer comes any more.
-    vi.spyOn(b as never as { handleAck(): void }, 'handleAck').mockImplementation(() => {});
+    vi.spyOn(b['core'].acks, 'handleAck').mockImplementation(() => {});
     expect(b.undo()).toBe(true);
     expect(b.undoStatus()).toEqual({ canUndo: false, canRedo: true });
     expect(colOf<Doc>(b, 'node').get('n1')?.x).toBe(0);

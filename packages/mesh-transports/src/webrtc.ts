@@ -22,7 +22,7 @@ import {
   type MeshTransport,
   type PeerDirectory,
   type TransportHandlers,
-} from '@fennsorenn/mesh';
+} from '@fennsorenn/mesh/integration';
 
 type Signal =
   | { kind: 'offer' | 'answer'; sdp: RTCSessionDescriptionInit }

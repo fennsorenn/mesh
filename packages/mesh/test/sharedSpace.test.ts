@@ -15,7 +15,14 @@ import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer } from '../src/peer.js';
 import type { AppliedChange } from '../src/replica.js';
 import { SHARE_RTYPE } from '../src/share.js';
-import { atHome, atNode, home, RUCD, placed, placedModels } from './grantShapes.js';
+import {
+  atHome,
+  atNode,
+  home,
+  RUCD,
+  placed,
+  placedModels,
+} from './grantShapes.js';
 
 const MODELS = placedModels({ doc: {} });
 
@@ -91,11 +98,11 @@ describe('a space shared one way', () => {
   it('the home decides a write made by a tab of the other server', async () => {
     const t = await space();
     // A cached subtree: its home is its share's home.
-    expect(t.s2.homeOf('doc', 'shared')).toBe('S1');
-    expect(t.b.homeOf('doc', 'shared')).toBe('S1');
-    expect(t.s2.deciderFor(t.s2Docs, 'shared')).toBe('S1');
-    expect(t.b.deciderFor(t.bDocs, 'shared')).toBe('S1');
-    expect(t.s1.deciderFor(t.s1Docs, 'shared')).toBe('self');
+    expect(t.s2['core'].homes.homeOf('doc', 'shared')).toBe('S1');
+    expect(t.b['core'].homes.homeOf('doc', 'shared')).toBe('S1');
+    expect(t.s2['core'].homes.deciderFor(t.s2Docs, 'shared')).toBe('S1');
+    expect(t.b['core'].homes.deciderFor(t.bDocs, 'shared')).toBe('S1');
+    expect(t.s1['core'].homes.deciderFor(t.s1Docs, 'shared')).toBe('self');
     expect(t.bDocs.get('shared')?.name).toBe('original');
     const h = t.bDocs.set('shared', 'name', 'renamed');
     await t.flush();

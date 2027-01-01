@@ -171,7 +171,7 @@ async function run(seed: number): Promise<void> {
         const at = run.map((id) => order.get(id)!);
         expect(at, `${who}: order`).toEqual([...at].sort((x, y) => x - y));
       }
-  const left = peers.get('H')!['mail']['boxes'].get('box')!;
+  const left = peers.get('H')!['core'].mail['boxes'].get('box')!;
   expect(left.queue.map((m) => m.id), 'left').toEqual([]);
   if (persisted) expect(store.boxes.get('box')!.messages).toEqual([]);
 }

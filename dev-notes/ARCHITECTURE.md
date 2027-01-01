@@ -28,17 +28,20 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Subscriptions by unit (0.4, M5): what a peer without a loader reads it subscribes, held while observed or read; `subscribe({ unit })` | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#units) |
 | Mailboxes (0.4, M6): messages consumed once, `message: true` types, `peer.mailboxes`, requests, queues that survive a restart (`mailStore`); instead of the `control` channel | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#mailboxes) |
 | Writes, batches, outcomes (0.4, M7): `peer.onOutcome` and `quiet`, a batch as one set per home | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#write-outcomes-are-visible), [batches](modules/mesh.md#writes-that-travel-together-tx) |
-| Signed writes: key pairs, statements of tabs' keys (0.4, M4); the home checks every write unless its channel says `signed: false`, a home's documents only from that home (M8) | `@fennsorenn/mesh` | implemented (M8 part on `feature/mesh-0.4-wire`, unreleased) | [modules/mesh.md](modules/mesh.md#signed-writes) |
+| Signed writes: key pairs, statements of tabs' keys (0.4, M4); the home checks every write unless its channel says `signed: false`, a home's documents only from that home (M8) | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#signed-writes) |
 | Wire (0.4, M8): signing, ids of hidden parents, blob lifetime, wire shapes (values that keep their keys as binary frames, `@wire`) | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` | implemented (on dev, unreleased) | [signing](modules/mesh.md#signed-writes), [hidden parents](modules/mesh.md#parents-the-subscriber-isnt-shown), [blobs](modules/mesh.md#blobs), [wire shapes](modules/mesh.md#wire-shapes) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
 | Storage adapters (0.4, M9): optional package for peers that store their tree in SQLite or PostgreSQL; one JSON table (`/json`) or a table per type (`/typed`) | `@fennsorenn/mesh-storage` | implemented (on `dev`, unreleased) | [modules/mesh-storage.md](modules/mesh-storage.md); [the core's side](modules/mesh.md#what-the-core-offers-a-storage) |
-| Repair by comparison (0.4, M11): linked peers compare hashes of what they hold, on reconnect and when documents were quiet after changes, and send only what differs (`compareAfterMs`, `peer.comparisons`) | `@fennsorenn/mesh` | implemented (on `feature/mesh-0.4-converge`, not merged) | [modules/mesh.md](modules/mesh.md#repair-by-comparison) |
+| Repair by comparison (0.4, M11): linked peers compare hashes of what they hold, on reconnect and when documents were quiet after changes, and send only what differs (`compareAfterMs`, `peer.comparisons`) | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#repair-by-comparison) |
+| Public surface (0.4, M10): `peer.ts` split into parts (`src/peer/`), exports in three tiers (root for apps, `/integration` for transports, stores and adapters, the rest hidden), `peer.decider` | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [parts](modules/mesh.md#inside-a-peer-the-parts), [exports](modules/mesh.md#what-the-package-exports) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
 | TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
 
 Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, branch `feature/mesh-review-2`.
+All its mesh phases (M1 to M11) are built and on `dev`. The five packages are at
+version 0.4.0, not published. What apps have to change: [CHANGELOG.md](../CHANGELOG.md).
 
 ## How it fits together
 
@@ -56,7 +59,7 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   Every other replica is a **cache** of its subscriptions: a complete snapshot
   from the home replaces it, and what nothing covers is dropped.
 - Access is whitelist grants on (root, types, rights), checked per document at
-  one egress point (`MeshPeer.egress`). A grant from another server becomes a
+  one egress point (`egress` in `peer/routing.ts`). A grant from another server becomes a
   `share` document on the receiver; a mount document subscribes to it. The
   grants a peer issues are `grant` documents in its home.
 - Peers in between only pass writes on. A write carries its writer's signature
@@ -74,6 +77,8 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
   (never sent); apps declare more with `defineChannel`.
 - What is consumed once instead of being state (a command, an alert) is a
   message, sent to a mailbox: a document in the tree, whose home keeps the queue.
+- `MeshPeer` is a front. What it does is in parts, one file each in `src/peer/`, that share a
+  `Core`.
 - Transports implement a small SPI (`transport.ts`); `loopback.ts` is the
   reference implementation used throughout the tests.
 - UI bindings (React, Svelte) are thin reactive wrappers over
@@ -82,6 +87,12 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
 ## Key decisions
 
 - Durability is never in the core (hydrate + tap) — apps own the database.
+- Exports come in three tiers, and a test pins the names (**decided**, decision 30 of the
+  0.4 plan; the names by the supervising session, 2027-01-01;
+  [details](modules/mesh.md#what-the-package-exports)).
+- The parts of a peer reach each other through one internal object, not through narrow
+  interfaces: most calls go from one part to another (**decided**, decision 97 of the 0.4
+  plan; [details](modules/mesh.md#inside-a-peer-the-parts)).
 - Storage adapters are one optional package outside the core (**decided**,
   supervising session, 2026-12-31; [details](modules/mesh-storage.md#decisions)):
   - The mesh's own facts decide what is stored where, so there is no rule per type to

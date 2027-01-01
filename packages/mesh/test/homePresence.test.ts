@@ -116,8 +116,8 @@ describe('presence on the home document', () => {
       );
       expect(vps.get('vp:' + T)).toMatchObject({ scene: 'A' });
       await x.flush();
-      expect(x.t.deciderFor(vps, 'vp:' + T)).toBe('self');
-      expect(x.s.deciderFor(x.vp(x.s), 'vp:' + T)).toBe(T);
+      expect(x.t['core'].homes.deciderFor(vps, 'vp:' + T)).toBe('self');
+      expect(x.s['core'].homes.deciderFor(x.vp(x.s), 'vp:' + T)).toBe(T);
       expect(x.t.undoStatus().canUndo).toBe(false);
     } finally {
       x.close();
@@ -265,7 +265,7 @@ describe('presence on the home document', () => {
       beforeSub = () =>
         colOf<Vp>(t, 'vp').remove('vp:' + T, { channel: 'runtime' });
       // The mesh's own grant of the tab on its home, on fewer types.
-      t['grantStore'].add({
+      t['core'].grantStore.add({
         id: 'home:' + T,
         grantee: 'S',
         root: home(T),

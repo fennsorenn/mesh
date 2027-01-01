@@ -261,7 +261,7 @@ describe('the home fetches what it is to keep', () => {
     docs(x).create({ id: 'mine', pic: secret }, { parent: home('H') });
     await settle();
     expect(docs(w.h).get('mine')).toBeDefined();
-    x['blobService']['sources'].set(secret.$blob, ['H']);
+    x['core'].blobService['sources'].set(secret.$blob, ['H']);
     expect(await fetched(x)).toBe('denied');
     expect(await fetched(w.s)).toBe(true);
   });

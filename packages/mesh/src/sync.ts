@@ -349,7 +349,7 @@ export function grantNarrows(
 // A subscription is a peer's interest, in the grant vocabulary minus rights:
 // documents of `types`, at or below `root` if given. The mesh admits one when
 // a read grant overlaps it and filters every outgoing document through the
-// recipient's grants (per document; packages/mesh/src/peer.ts `readable`).
+// recipient's grants (per document; peer/access.ts).
 // `grantCoversSubscription` below is the stricter full-cover check the legacy
 // SubscriptionHub uses. Revalidation drops subscriptions whose covering grant
 // was revoked (evict-on-revoke).

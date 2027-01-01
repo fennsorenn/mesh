@@ -490,7 +490,7 @@ describe('delegation chains', () => {
     const s = t.s1.subscribe(sub('doc'));
     await t.flush();
     expect(t.s1.status().subscriptions[0]?.sources).toEqual([]);
-    expect(t.s1.deciderFor(t.s1Docs, 'd1')).toBe('self');
+    expect(t.s1['core'].homes.deciderFor(t.s1Docs, 'd1')).toBe('self');
     expect((await t.s1Docs.set('d1', 'x', 2).ack).status).toBe('acked');
     void s;
   });

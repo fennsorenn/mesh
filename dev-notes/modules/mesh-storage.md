@@ -5,7 +5,7 @@
 Storage adapters for peers that keep their tree in a database. The package builds on
 what the core tells and asks a storage: [What the core offers a
 storage](mesh.md#what-the-core-offers-a-storage). It depends on `@fennsorenn/mesh`
-only.
+only: on its root and on `@fennsorenn/mesh/integration`, where the types for storages are.
 
 | Import | Function | Documents go into |
 |---|---|---|

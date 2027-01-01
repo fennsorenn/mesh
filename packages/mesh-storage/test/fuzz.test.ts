@@ -62,7 +62,7 @@ async function whole(p: MeshPeer) {
     const { replica } = p.collection(t);
     for (const id of p.tree
       .subtree('S')
-      .filter((r) => r.rtype === t && p.isOwnHome(t, r.id))
+      .filter((r) => r.rtype === t && p.decider.isSelf(t, r.id))
       .map((r) => r.id)) {
       docs.set(id, {
         ...state(p, t, id),
@@ -73,7 +73,7 @@ async function whole(p: MeshPeer) {
     for (const { id, ...rest } of cachedOf(p, t)) docs.set(id, rest);
     // (Of another home's, none is kept.)
     for (const id of made)
-      if (replica.isTombstoned(id) && p.isOwnHome(t, id)) tombs.push(id);
+      if (replica.isTombstoned(id) && p.decider.isSelf(t, id)) tombs.push(id);
   }
   return { docs, parents, tombs };
 }
@@ -82,7 +82,7 @@ const cachedOf = (p: MeshPeer, t: string) =>
     .collection(t)
     .all()
     .map((d) => (d as { id: string }).id)
-    .filter((id) => !p.isOwnHome(t, id))
+    .filter((id) => !p.decider.isSelf(t, id))
     .map((id) => ({ id, ...state(p, t, id) }));
 
 let made = new Set<string>();

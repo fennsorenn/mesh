@@ -454,7 +454,7 @@ describe('when a mount was made (decision 16)', () => {
     const first = make('B', now);
     db.keep(first, 'mount');
     const mounts = colOf<Doc>(first, 'mount');
-    const at = (p: MeshPeer) => p.mountedAt('mount', 'm');
+    const at = (p: MeshPeer) => p['core'].sharing.mountedAt('mount', 'm');
     mounts.create({ id: 'm' });
     expect(at(first)).toBeUndefined();
     t = 2000;

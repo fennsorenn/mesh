@@ -883,7 +883,7 @@ describe('layers: previews (decisions 20, 21)', () => {
     expect(held([w.s, w.b], 'v')).toEqual([true, true]);
     // Its writer hangs, its link still up.
     w.a.peer.close = () => {};
-    (w.a.peer as unknown as { onBeat(): void }).onBeat = () => {};
+    w.a.peer['core'].endings.onBeat = () => {};
     await wait(700);
     expect(read([w.s, w.b], 'n')).toEqual([1, 1]);
     expect(held([w.s, w.b], 'v')).toEqual([false, false]);
@@ -1079,7 +1079,7 @@ describe('layers: local channels (decision 19)', () => {
     const w = await world();
     w.s.nodes.create({ id: 'n', x: 1 });
     await w.flush();
-    const s = w.s.peer as unknown as {
+    const s = w.s.peer['core'].linking as unknown as {
       onMessage(from: string, m: unknown): void;
     };
     s.onMessage('S#a', {
@@ -1202,7 +1202,7 @@ describe('layers: rights by channel (decision 15)', () => {
     // Nor by saying the write is on a channel it isn't.
     const say = (m: object) =>
       (
-        w.s.peer as unknown as { onMessage(from: string, m: unknown): void }
+        w.s.peer['core'].linking as unknown as { onMessage(from: string, m: unknown): void }
       ).onMessage('S#a', {
         t: 'op',
         rtype: 'node',
@@ -1277,11 +1277,11 @@ describe('layers: rights by channel (decision 15)', () => {
     await w.flush();
     expect(w.a.nodes.get('n')).toBeUndefined();
     w.sent.length = 0;
-    const s = w.s.peer as unknown as {
+    const s = w.s.peer['core'].linking as unknown as {
       onMessage(from: string, m: unknown): void;
     };
     const signed = (op: object) => {
-      w.a.peer['signer'].signWrites([op as OpEnvelope]);
+      w.a.peer['core'].signer.signWrites([op as OpEnvelope]);
       return op;
     };
     const say = (m: object) =>

@@ -8,13 +8,11 @@
  * tab) as signals.
  */
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { createMeshPeer, field, model } from '@fennsorenn/mesh';
 import {
   createLoopbackPair,
-  createMeshPeer,
-  field,
-  model,
   type LoopbackPair,
-} from '@fennsorenn/mesh';
+} from '@fennsorenn/mesh/integration';
 import { WebRtcTransport } from '../src/webrtc.js';
 
 // --- a minimal in-memory RTCPeerConnection ------------------------------------

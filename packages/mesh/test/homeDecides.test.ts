@@ -254,9 +254,9 @@ describe('homeOf', () => {
     put({ id: 'mid', parentId: 'top' });
     put({ id: 'other', home: 'Q' }); // another peer's home
     put({ id: 'under', parentId: 'other' });
-    expect(p.homeOf('home', 'P')).toBe('P');
-    expect(p.homeOf('doc', 'mid')).toBe('P');
-    expect(p.homeOf('doc', 'under')).toBe('Q');
+    expect(p['core'].homes.homeOf('home', 'P')).toBe('P');
+    expect(p['core'].homes.homeOf('doc', 'mid')).toBe('P');
+    expect(p['core'].homes.homeOf('doc', 'under')).toBe('Q');
   });
 
   it('is undefined for a dangling parent and an unknown doc; a cycle is refused', async () => {
@@ -270,9 +270,9 @@ describe('homeOf', () => {
       reason: expect.stringMatching(/^cycle/),
     });
     errors.mockRestore();
-    expect(p.homeOf('doc', 'cached')).toBeUndefined();
-    expect(p.homeOf('doc', 'nope')).toBeUndefined();
-    expect(p.homeOf('doc', 'x')).toBeUndefined();
+    expect(p['core'].homes.homeOf('doc', 'cached')).toBeUndefined();
+    expect(p['core'].homes.homeOf('doc', 'nope')).toBeUndefined();
+    expect(p['core'].homes.homeOf('doc', 'x')).toBeUndefined();
   });
 });
 
@@ -280,30 +280,30 @@ describe('deciderFor: the home of the tree', () => {
   it('answers per peer as the plan says', async () => {
     const x = await collab();
     // A node in A's scene S.
-    expect(x.a.deciderFor(x.A.nodes, 'N')).toBe('self');
-    expect(x.ta.deciderFor(x.TA.nodes, 'N')).toBe('A');
+    expect(x.a['core'].homes.deciderFor(x.A.nodes, 'N')).toBe('self');
+    expect(x.ta['core'].homes.deciderFor(x.TA.nodes, 'N')).toBe('A');
     // B and T hold S without its project: a cached subtree, placed under
     // B's share document for it, whose home decides it.
     const shareId = shareIdFor('A', 'S');
     expect(x.b.tree.parentOf('S')?.id).toBe(shareId);
     expect(x.t.tree.parentOf('S')?.id).toBe(shareId);
-    expect(x.b.homeOf('node', 'N')).toBe('A');
-    expect(x.b.deciderFor(x.B.nodes, 'N')).toBe('A');
-    expect(x.t.deciderFor(x.T.nodes, 'N')).toBe('A');
+    expect(x.b['core'].homes.homeOf('node', 'N')).toBe('A');
+    expect(x.b['core'].homes.deciderFor(x.B.nodes, 'N')).toBe('A');
+    expect(x.t['core'].homes.deciderFor(x.T.nodes, 'N')).toBe('A');
     // The share document itself is B's.
     const shares = x.b.collection(SHARE_RTYPE);
-    expect(x.b.deciderFor(shares, shareId)).toBe('self');
-    expect(x.t.deciderFor(x.t.collection(SHARE_RTYPE), shareId)).toBe('B');
+    expect(x.b['core'].homes.deciderFor(shares, shareId)).toBe('self');
+    expect(x.t['core'].homes.deciderFor(x.t.collection(SHARE_RTYPE), shareId)).toBe('B');
     // B's own documents.
-    expect(x.b.deciderFor(x.B.nodes, 'NB')).toBe('self');
-    expect(x.t.deciderFor(x.T.nodes, 'NB')).toBe('B');
+    expect(x.b['core'].homes.deciderFor(x.B.nodes, 'NB')).toBe('self');
+    expect(x.t['core'].homes.deciderFor(x.T.nodes, 'NB')).toBe('B');
     // A tab's own home: the tab decides it.
-    expect(x.t.homeOf('vp', 'vp:B#t')).toBe('B#t');
-    expect(x.t.deciderFor(x.T.vps, 'vp:B#t')).toBe('self');
-    expect(x.b.deciderFor(x.B.vps, 'vp:B#t')).toBe('B#t');
+    expect(x.t['core'].homes.homeOf('vp', 'vp:B#t')).toBe('B#t');
+    expect(x.t['core'].homes.deciderFor(x.T.vps, 'vp:B#t')).toBe('self');
+    expect(x.b['core'].homes.deciderFor(x.B.vps, 'vp:B#t')).toBe('B#t');
     // No id: a tab's server, a server itself.
-    expect(x.t.deciderFor(x.T.nodes)).toBe('B');
-    expect(x.b.deciderFor(x.B.nodes)).toBe('self');
+    expect(x.t['core'].homes.deciderFor(x.T.nodes)).toBe('B');
+    expect(x.b['core'].homes.deciderFor(x.B.nodes)).toBe('self');
   });
 });
 
@@ -997,8 +997,8 @@ describe('a subtree cached under grants from two issuers', () => {
       expect(shares.get(shareIdFor('A', 'S'))).toBeTruthy();
       expect(shares.get(shareIdFor('C', 'S'))).toBeTruthy();
       expect(b.tree.parentOf('S')?.id).toBe(shareIdFor('A', 'S'));
-      expect(b.deciderFor(B.nodes, 'N')).toBe('A');
-      expect(b.deciderFor(B.nodes, 'N')).toBe('A');
+      expect(b['core'].homes.deciderFor(B.nodes, 'N')).toBe('A');
+      expect(b['core'].homes.deciderFor(B.nodes, 'N')).toBe('A');
       const overlaps = warn.mock.calls.filter((args) =>
         String(args[0]).includes('scene:S')
       );
@@ -1009,7 +1009,7 @@ describe('a subtree cached under grants from two issuers', () => {
       await flush();
       expect(shares.get(shareIdFor('A', 'S'))).toBeUndefined();
       expect(b.tree.parentOf('S')?.id).toBe(shareIdFor('C', 'S'));
-      expect(b.deciderFor(B.nodes, 'N')).toBe('C');
+      expect(b['core'].homes.deciderFor(B.nodes, 'N')).toBe('C');
     } finally {
       warn.mockRestore();
     }

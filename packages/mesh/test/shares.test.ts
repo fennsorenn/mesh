@@ -169,6 +169,28 @@ describe('a share subscribes while a mount points at it', () => {
     }
   });
 
+  // Known limit (modules/mesh.md, "Dropping a subtree"): its server answers for
+  // nothing there any more, so no comparison covers the copy. (If this starts
+  // to pass, make it a plain test.)
+  it.fails('a tab that is offline as the last mount goes lets go of its copy when it is back', async () => {
+    const x = await linked();
+    try {
+      await x.flush();
+      expect(x.tDocs.get('leaf')).toBeTruthy();
+      x.st.disconnect();
+      await x.flush();
+      x.sDocs.remove(x.mountId);
+      await x.flush();
+      expect(x.sDocs.get('leaf')).toBeUndefined();
+      x.st.connect();
+      await x.flush();
+      for (const id of ['space', 'inner', 'leaf'])
+        expect(x.tDocs.get(id)).toBeUndefined();
+    } finally {
+      x.close();
+    }
+  });
+
   it('a mount made before the share subscribes when the grant arrives', async () => {
     const x = await linked({ mount: false });
     try {
@@ -266,13 +288,13 @@ describe('who decides the cached space', () => {
       expect(x.s.tree.parentOf('space')?.id).toBe(SHARE_ID);
       expect(x.t.tree.parentOf('space')?.id).toBe(SHARE_ID);
       for (const id of ['space', 'leaf']) {
-        expect(x.s.deciderFor(x.sDocs, id)).toBe('A');
-        expect(x.t.deciderFor(x.tDocs, id)).toBe('A');
+        expect(x.s['core'].homes.deciderFor(x.sDocs, id)).toBe('A');
+        expect(x.t['core'].homes.deciderFor(x.tDocs, id)).toBe('A');
       }
-      expect(x.s.deciderFor(x.shares, SHARE_ID)).toBe('self');
-      expect(x.t.deciderFor(x.t.collection('share'), SHARE_ID)).toBe('S');
+      expect(x.s['core'].homes.deciderFor(x.shares, SHARE_ID)).toBe('self');
+      expect(x.t['core'].homes.deciderFor(x.t.collection('share'), SHARE_ID)).toBe('S');
       // The mount is S's own document.
-      expect(x.s.deciderFor(x.sDocs, x.mountId)).toBe('self');
+      expect(x.s['core'].homes.deciderFor(x.sDocs, x.mountId)).toBe('self');
       // The cached root's content is untouched: it still names A's home.
       expect(x.sDocs.get('space')).toEqual(x.aDocs.get('space'));
     } finally {
@@ -315,14 +337,14 @@ describe('who decides the cached space', () => {
       x.aDocs.remove('leaf');
       await x.flush();
       expect(x.sDocs.replica.isTombstoned('leaf')).toBe(true);
-      expect(x.s.removedChainOf('leaf')).toEqual([
+      expect(x.s['core'].homes.removedChainOf('leaf')).toEqual([
         'leaf',
         'inner',
         'space',
         SHARE_ID,
         'S',
       ]);
-      expect(x.s.isOwnHome('doc', 'leaf')).toBe(false);
+      expect(x.s.decider.isSelf('doc', 'leaf')).toBe(false);
       expect(removes.map((c) => [c.id, c.cached])).toEqual([['leaf', true]]);
     } finally {
       x.close();

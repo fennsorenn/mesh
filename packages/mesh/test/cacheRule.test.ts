@@ -467,9 +467,7 @@ describe('drops (DropMsg)', () => {
       x.note(x.a).create({ id: 'n1' });
       await x.flush();
       // B serves its tab, and subscribes to nothing there.
-      (
-        x.b as unknown as { onMessage(from: string, m: MeshMessage): void }
-      ).onMessage('B#t', { t: 'drop', docs: [{ rtype: 'note', id: 'n1' }] });
+      x.b['core'].linking.onMessage('B#t', { t: 'drop', docs: [{ rtype: 'note', id: 'n1' }] });
       await x.flush();
       expect(x.note(x.b).get('n1')).toBeDefined();
     } finally {
@@ -500,12 +498,9 @@ describe('a cached subtree (server B caches A’s space for its tab T)', () => {
         await xx.flush();
         return s;
       };
-      const spy = (
-        xx.t as unknown as { handleSubOk(from: string, m: SubOkMsg): void }
-      ).handleSubOk.bind(xx.t);
-      (
-        xx.t as unknown as { handleSubOk(from: string, m: SubOkMsg): void }
-      ).handleSubOk = (from, m) => {
+      const inner = xx.t['core'].subs;
+      const spy = inner.handleSubOk.bind(inner);
+      inner.handleSubOk = (from, m) => {
         complete.push(m.complete);
         spy(from, m);
       };
@@ -526,10 +521,8 @@ describe('a cached subtree (server B caches A’s space for its tab T)', () => {
     const xx = await linked();
     try {
       const complete: SubOkMsg['complete'][] = [];
-      const t = xx.t as unknown as {
-        handleSubOk(from: string, m: SubOkMsg): void;
-      };
-      const orig = t.handleSubOk.bind(xx.t);
+      const t = xx.t['core'].subs;
+      const orig = t.handleSubOk.bind(t);
       t.handleSubOk = (from, m) => {
         complete.push(m.complete);
         orig(from, m);
@@ -756,8 +749,8 @@ describe('a refused write over a tombstone keeps where the tombstone sat', () =>
   }
 
   const place = (peer: MeshPeer) => ({
-    chain: [...peer.removedChainOf('kid')],
-    own: peer.isOwnHome('doc', 'kid'),
+    chain: [...peer['core'].homes.removedChainOf('kid')],
+    own: peer.decider.isSelf('doc', 'kid'),
   });
 
   it('a set refused where it is decided', async () => {
