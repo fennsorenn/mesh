@@ -1,6 +1,6 @@
 {
   "name": "@fennsorenn/mesh-storage",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Storage adapters for @fennsorenn/mesh: one table of JSON documents, or a table per type.",
   "type": "module",
   "license": "UNLICENSED",

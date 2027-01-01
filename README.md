@@ -5,20 +5,23 @@ an in-memory replica, writes apply locally and fan out over links, convergence i
 per-path HLC last-write-wins, access is whitelist grants checked per document at
 one egress point, and the home at the root of each document's tree
 acks/corrects/rejects committed writes to it. Every other replica is a cache of
-its subscriptions. Durability is the app's job: durable peers hydrate with `put`
-and persist from `onCommitted`.
+its subscriptions. Linked peers compare what they hold and repair differences by
+themselves. The core keeps everything in memory; a peer that should survive a
+restart gets a storage (see [Storage](#storage)).
 
 | Package | What |
 |---|---|
-| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, `Replica`, channels as layers of a document, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control; kept at a document's home as long as something saved refers to them). Mailboxes (`peer.mailboxes`: messages consumed once, requests, queues). The core sync model (HLC, participants, grant/subscription matchers), `ContainmentIndex` |
+| `@fennsorenn/mesh` | Core: `MeshPeer`, `Collection`, channels as layers of a document, undo/redo, loopback transport. Homes and trees (a built-in `home` document per peer; every document hangs off a home, and the home of its tree decides its writes). The mesh manages the tree (parent, sibling order, moves, subtree removal). Grants as (root, types, rights) with delegation chains. Shares and mounts (a built-in `share` document per offered subtree; caches follow their subscriptions). Version check on every link (`MESH_PROTOCOL` + a hash of the declared models). Content-addressed blobs (`peer.blobs`: streaming, ranged stores, binary frames, windowed flow control; kept at a document's home as long as something saved refers to them). Mailboxes (`peer.mailboxes`: messages consumed once, requests, queues). `./integration`: what transports, stores and storage adapters need beside that, and the in-memory link for tests |
 | `@fennsorenn/mesh-transports` | `./wsServer` (Node, `ws`), `./wsClient` (browser), `./webrtc` (tab↔tab, doubling redial backoff capped by `maxRedialMs`), `./browser` (`browserTransports`: both for a tab), `./pacing` (`BinaryPacer` for binary frames) |
+| `@fennsorenn/mesh-storage` | A peer's documents and mail in SQLite or PostgreSQL: `./json` (one table of JSON documents), `./typed` (a table per type that other SQL can read) |
 | `@fennsorenn/mesh-react` | React hooks (`useMeshDoc`, `useMeshField`, …) |
 | `@fennsorenn/mesh-svelte` | Svelte 5 rune bindings (`meshDoc(...).current`, `meshField`, …) |
 
 ## Quick start
 
 ```ts
-import { createLoopbackPair, createMeshPeer, field, model } from '@fennsorenn/mesh';
+import { createMeshPeer, field, model } from '@fennsorenn/mesh';
+import { createLoopbackPair } from '@fennsorenn/mesh/integration';
 
 // A type is a class. It lists what it may sit under (default: only a home).
 @model('note', { parents: ['home', 'note'] })
@@ -62,6 +65,7 @@ notes.move('n2', { parent });                // elsewhere, with everything below
 notes.remove('n1');                          // with everything below it
 
 peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDescendant
+peer.decider.of('note', id); // whose home it is in; also isSelf, reachable
 ```
 
 - Ids are unique across all types. A create with an id another type uses is
@@ -76,8 +80,6 @@ peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDesce
   (`undo.keepRemoved`).
 - Undo turns back only the fields (and the place) an action changed, and skips
   the action if one of those was changed since.
-- A durable peer stores `change.place` from `onCommitted` and hands it back:
-  `put(doc, { v, place })`.
 
 ### Batches and outcomes
 
@@ -193,6 +195,40 @@ const outcome = await obs.request({ scene: 'outro' }); // { status: 'replied', d
   its link drops. `subscribe(fn, { name, keepMs: Infinity })` keeps it for good.
 - On a persisted channel the queue survives a restart, in the `mailStore` of the
   peer that hosts the mailbox.
+
+### Storage
+
+`@fennsorenn/mesh-storage` keeps the documents of a peer in a database the app
+opens. It needs no driver of its own, only a way to run SQL:
+
+```ts
+import { DatabaseSync } from 'node:sqlite';
+import { jsonStorage, type Row } from '@fennsorenn/mesh-storage/json';
+
+const sqlite = new DatabaseSync('app.db');
+const storage = jsonStorage({
+  sync: true,
+  run: (sql, params) => sqlite.prepare(sql).run(...(params as string[])),
+  query: (sql, params) => sqlite.prepare(sql).all(...(params as string[])) as Row[],
+});
+for (const sql of storage.schema()) sqlite.exec(sql); // or in a migration
+
+const server = createMeshPeer({ identity: { peerId: 'srv' }, models, ...storage.config });
+storage.open(server);           // brings in what is stored
+server.addTransport(transport); // only now: others find the documents here
+```
+
+- What is stored: the saved documents of the peer's own home, and its copies of
+  what others share with it. Live values, and what belongs to a tab, are not.
+- With a synchronous database, `acked` means stored, and a write that can't be
+  stored is refused. With an asynchronous one (`storage.open` is then awaited) a
+  write is acked first and stored right after: a crash loses what was still
+  waiting.
+- Types declared `lazy: true` are loaded as they are read.
+- To store documents some other way, hydrate with `put(doc, { v, place })` and
+  persist from `onCommitted`.
+
+More in [dev-notes/modules/mesh-storage.md](dev-notes/modules/mesh-storage.md).
 
 ### Models
 
