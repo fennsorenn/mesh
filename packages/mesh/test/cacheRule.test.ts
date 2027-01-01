@@ -749,8 +749,8 @@ describe('a refused write over a tombstone keeps where the tombstone sat', () =>
   }
 
   const place = (peer: MeshPeer) => ({
-    chain: [...peer.removedChainOf('kid')],
-    own: peer.isOwnHome('doc', 'kid'),
+    chain: [...peer['core'].homes.removedChainOf('kid')],
+    own: peer.decider.isSelf('doc', 'kid'),
   });
 
   it('a set refused where it is decided', async () => {

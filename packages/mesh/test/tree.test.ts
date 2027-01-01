@@ -96,7 +96,7 @@ describe('the parent is the mesh’s', () => {
       expect(ids(peer.tree.subtree('s1'))).toEqual(['s1', 'n1', 'p1']);
       expect(ids(peer.tree.ancestors('p1'))).toEqual(['n1', 's1', 'S']);
       expect(peer.tree.isDescendant('p1', 's1')).toBe(true);
-      expect(peer.homeOf('part', 'p1')).toBe('S');
+      expect(peer['core'].homes.homeOf('part', 'p1')).toBe('S');
     }
   });
 
@@ -108,7 +108,7 @@ describe('the parent is the mesh’s', () => {
     expect(x.s.peer.tree.parentOf('s1')).toEqual(home('S'));
     expect(x.a.peer.tree.parentOf('s2')).toEqual(home('S#a'));
     // The server caches the tab's home while it is linked; the tab decides.
-    expect(x.s.peer.homeOf('scene', 's2')).toBe('S#a');
+    expect(x.s.peer['core'].homes.homeOf('scene', 's2')).toBe('S#a');
   });
 
   it('replacing a document, or writing a field of it, leaves it where it is', () => {
@@ -827,7 +827,7 @@ describe('remove takes the subtree', () => {
       await x.flush();
       for (const p of [x.a, x.s, x.t])
         expect(names(p)).toEqual(['space', 'inner', 'leaf']);
-      expect(x.s.deciderFor(x.s.collection('doc'), 'leaf')).toBe('A');
+      expect(x.s['core'].homes.deciderFor(x.s.collection('doc'), 'leaf')).toBe('A');
     } finally {
       x.close();
     }

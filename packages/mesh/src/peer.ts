@@ -8,17 +8,14 @@
  * See dev-notes/plans/mesh-sync-refactor.md §8.
  */
 import type { MeshBlobs } from './blobs.js';
-import type { ChannelRegistry } from './channels.js';
 import type { HlcClock } from './clock.js';
 import type {
   Collection,
-  LocalWrite,
   ReportedOutcome,
   StoreView,
-  WriteHandle,
   WriteInfo,
 } from './collection.js';
-import type { Place, TreeApi } from './containment.js';
+import type { TreeApi } from './containment.js';
 import { GRANT_RTYPE, type GrantDoc } from './grant.js';
 import { HOME_RTYPE, type HomeDoc } from './home.js';
 import type { LazyApi } from './lazy.js';
@@ -26,6 +23,8 @@ import type { MailboxApi } from './mailbox.js';
 import type { ModelClass, ModelRead } from './model.js';
 import { Core } from './peer/core.js';
 import type {
+  DeciderApi,
+  GrantsApi,
   MeshPeerConfig,
   MeshStatus,
   MeshSubscription,
@@ -34,7 +33,6 @@ import type {
 } from './peer/types.js';
 import type { MeshValue } from './peer/value.js';
 import type { ComparisonStats } from './repair.js';
-import type { AppliedChange } from './replica.js';
 import { SHARE_RTYPE, type ShareDoc } from './share.js';
 import type { KeyPair } from './signing.js';
 import type { NodeRef } from './sync.js';
@@ -43,6 +41,8 @@ import type { SubscriptionRequest } from './wire.js';
 
 export { MeshValue } from './peer/value.js';
 export type {
+  DeciderApi,
+  GrantsApi,
   MeshPeerConfig,
   UndoPolicy,
   UndoOp,
@@ -57,26 +57,26 @@ export type {
 export class MeshPeer {
   readonly id: string;
   readonly clock: HlcClock;
-  /** The built-in channels, and those the models list. */
-  readonly channels: ChannelRegistry;
   readonly now: () => number;
   /** The whitelist. Nothing is readable or writable by another participant
    *  without a grant (principle 9). The grants issued here are documents
    *  (grant.ts): writing one through `collection('grant')` does the same. */
-  readonly grants: Core['grants'];
+  readonly grants: GrantsApi;
   /** Where documents sit (see TreeApi). */
   readonly tree: TreeApi;
   readonly mailboxes: MailboxApi;
+  /** Who decides about a document (see DeciderApi). */
+  readonly decider: DeciderApi;
   private readonly core: Core;
 
   constructor(cfg: MeshPeerConfig) {
     this.core = new Core(cfg);
     this.id = this.core.id;
     this.clock = this.core.clock;
-    this.channels = this.core.channels;
     this.now = this.core.now;
     this.grants = this.core.grants;
     this.tree = this.core.places.tree;
+    this.decider = this.core.homes.decider;
     this.mailboxes = this.core.mailing.mailboxes;
   }
 
@@ -201,23 +201,12 @@ export class MeshPeer {
     return this.core.sets.onOutcome(cb);
   }
 
-  /** PeerCore: a write refused before it is one. */
-  refuseWrite(rtype: string, w: LocalWrite, reason: string): WriteHandle {
-    return this.core.sets.refuseWrite(rtype, w, reason);
-  }
-
   /** Run `fn` once the set being committed on this peer is in (all of its
    *  taps succeeded); dropped if the set is refused. Outside a set, runs at
    *  once. For side effects of a write that must not happen for a write
    *  that doesn't stand (see ValidateContext.afterCommit). */
   afterCommit(fn: () => void): void {
     this.core.sets.afterCommit(fn);
-  }
-
-  /** PeerCore: run an observer notification now, or once the tx being
-   *  applied is all in. */
-  notifyLater(fn: () => void): void {
-    this.core.sets.notifyLater(fn);
   }
 
   /** Log a step that isn't a document write (see {@link UndoStep}) into the
@@ -298,168 +287,16 @@ export class MeshPeer {
     return this.core.connected(peerId);
   }
 
-  idClash(rtype: string, id: string): string | undefined {
-    return this.core.places.idClash(rtype, id);
-  }
-
-  indexUpsert(rtype: string, id: string, place: Place): void {
-    this.core.places.indexUpsert(rtype, id, place);
-  }
-
-  /** PeerCore: what taps are told beside a change (see AppliedChange). */
-  forTaps(c: AppliedChange<any>): Partial<AppliedChange<any>> {
-    return this.core.writes.forTaps(c);
-  }
-
   /** The documents of this peer's home that mount what is shared as `share`
-   *  (`mountOf`). */
+   *  (`mountOf`). For storage adapters: with none, what they keep of the
+   *  share can go. */
   mountsOf(share: string): NodeRef[] {
     return this.core.sharing.mountsOf(share);
-  }
-
-  /** PeerCore: before (rtype, id) goes to `place`. When that changes its
-   *  parent here: what to call once it is there, to tell the observers and
-   *  subscribers of what it carries along. */
-  beginMove(
-    rtype: string,
-    id: string,
-    place: Place
-  ): ((change: AppliedChange<any>) => void) | undefined {
-    return this.core.moves.beginMove(rtype, id, place);
-  }
-
-  /** PeerCore: a document of a type with `mountOf` changed. On a server,
-   *  one of its own home that mounts a subtree of another home counts for
-   *  that subtree's share (see reconcileShare). */
-  noteMount(rtype: string, id: string, doc: unknown, at?: number): void {
-    this.core.sharing.noteMount(rtype, id, doc, at);
-  }
-
-  /** PeerCore: since when a document of this peer's home mounts what it
-   *  mounts (see `mountOf`), if known. */
-  mountedAt(rtype: string, id: string): number | undefined {
-    return this.core.sharing.mountedAt(rtype, id);
-  }
-
-  /** PeerCore: grant document `id` was written, or went. The ones of this
-   *  peer's home are the grants it issued. */
-  noteGrant(id: string): void {
-    this.core.granting.noteGrant(id);
-  }
-
-  noteRemoved(id: string, chain: string[]): void {
-    this.core.homes.noteRemoved(id, chain);
-  }
-
-  /** @internal The chain (`id` first) a removed document had when it was
-   *  removed; empty if none is recorded. */
-  removedChainOf(id: string): readonly string[] {
-    return this.core.homes.removedChainOf(id);
-  }
-
-  indexRemove(id: string, only?: string): void {
-    this.core.places.indexRemove(id, only);
-  }
-
-  /** PeerCore: is this peer the home of (rtype, id)? Its tree ends at this
-   *  peer's home — or at no home this peer can find (an orphan, e.g. a
-   *  child applied before its parent), which counts as ours. */
-  isOwnHome(rtype: string, id: string): boolean {
-    return this.core.homes.isOwnHome(rtype, id);
-  }
-
-  /** PeerCore: a stamped change to (rtype, id) was applied here. Each leg
-   *  not active yet whose subscription selects it notes it (OutSub.touched). */
-  noteTouched(rtype: string, id: string): void {
-    this.core.noteTouched(rtype, id);
-  }
-
-  /** @internal Place a document the replica does not hold (an unstored one,
-   *  or a create not applied yet) where its op puts it. An id another type
-   *  uses is left alone. Returns whether this call created the entry: only
-   *  then may the caller take it out again. A removed document's recorded
-   *  place (tombChains, tombHomes) stays: the write may lose to its
-   *  tombstone, and that tombstone must still sit where it was (applying the
-   *  write clears it, through indexUpsert). */
-  placeUnstored(rtype: string, id: string, place: Place): boolean {
-    return this.core.places.placeUnstored(rtype, id, place);
-  }
-
-  /** The home of the tree document (rtype, id) sits in: the id of the
-   *  `home` document its ancestor chain ends at, or — for a subtree another
-   *  home shared with this peer, placed under its share document — that
-   *  share's `home` (the walk stops at the share; see share.ts). Undefined
-   *  when the chain ends elsewhere: at a parent this peer does not hold that
-   *  isn't a home (a shared root whose share document is not here yet), at
-   *  a root that isn't a home, or at a document the index doesn't hold. A
-   *  participant's home is not walked on to its server here (that hop counts
-   *  for grant coverage only). */
-  homeOf(rtype: string, id: string): string | undefined {
-    return this.core.homes.homeOf(rtype, id);
-  }
-
-  /** Who decides a committed write to (col, id): 'self' or a peer address.
-   *  It is the home of the document's tree (`homeOf`), a short-lived one (a
-   *  tab's) included: a tab decides its own home tree, its presence there;
-   *  a subtree another home shared with us is decided by that home. With no
-   *  home found, and with no `id` (what `canWrite()` asks): a participant's
-   *  server, else this peer. */
-  deciderFor(col: Collection<any>, id?: string): string {
-    return this.core.homes.deciderFor(col, id);
-  }
-
-  /** PeerCore: can a write to `decider` leave this peer right now? */
-  reachable(decider: string): boolean {
-    return this.core.homes.reachable(decider);
   }
 
   /** Loading on demand: ensure, retain, unload, completeness. */
   get lazy(): LazyApi {
     return this.core.loading.lazy;
-  }
-
-  lazyRead(id: string): void {
-    this.core.loading.lazyRead(id);
-  }
-
-  /** PeerCore: a read of `id` missed. One we decide starts loading, one of a
-   *  type we don't load has its unit subscribed; observers hear when it
-   *  arrives. */
-  lazyMiss(rtypes: string[], id: string): void {
-    this.core.loading.lazyMiss(rtypes, id);
-  }
-
-  /** PeerCore: something listed below `id`; an incomplete node we decide
-   *  starts loading its subtree, else its unit is subscribed. */
-  lazyList(rtypes: string[], id: string): void {
-    this.core.loading.lazyList(rtypes, id);
-  }
-
-  /** PeerCore: an observer watches `id`, or what is below it. */
-  lazyWatch(rtypes: string[], id: string, below: boolean): void {
-    this.core.loading.lazyWatch(rtypes, id, below);
-  }
-
-  /** PeerCore: load document `id`, of one of `rtypes`, now (see
-   *  Collection.load). */
-  async lazyFind(rtypes: string[], id: string): Promise<void> {
-    return this.core.loading.lazyFind(rtypes, id);
-  }
-
-  lazyUnknown(rtype: string, id: string): boolean {
-    return this.core.loading.lazyUnknown(rtype, id);
-  }
-
-  get inSet(): boolean {
-    return this.core.sets.inSet;
-  }
-
-  lazyIsLoading(id: string): boolean {
-    return this.core.loading.lazyIsLoading(id);
-  }
-
-  lazyIsComplete(rtypes: string[], id: string): boolean {
-    return this.core.loading.lazyIsComplete(rtypes, id);
   }
 
   /** The committed documents this peer holds, as `validate` sees them
@@ -468,24 +305,10 @@ export class MeshPeer {
     return this.core.store();
   }
 
-  localWrite<T extends object>(c: Collection<T>, w: LocalWrite): WriteHandle {
-    return this.core.writes.localWrite(c, w);
-  }
-
   /** What comparing with other peers found: each document that wasn't the
    *  same on both sides was sent again, and is counted here (repair.ts). */
   get comparisons(): Readonly<ComparisonStats> {
     return this.core.comparing.comparisons;
-  }
-
-  /** PeerCore: see Collection.cancelPreview. */
-  cancelPreview(c: Collection<any>, id: string, path: string): void {
-    this.core.layering.cancelPreview(c, id, path);
-  }
-
-  /** PeerCore: keeps the blobs that saved documents of our home refer to. */
-  noteChanged(rtype: string, c: AppliedChange<any>): void {
-    this.core.mailing.noteChanged(rtype, c);
   }
 }
 

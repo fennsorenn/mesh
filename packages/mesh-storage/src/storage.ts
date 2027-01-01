@@ -13,16 +13,18 @@
  */
 import type {
   AppliedChange,
-  BlobStore,
   Collection,
   LoadRequest,
-  MailStore,
-  MeshLoader,
   MeshPeer,
   NodeRef,
+} from '@fennsorenn/mesh';
+import type {
+  BlobStore,
+  MailStore,
+  MeshLoader,
   StoredMail,
   StoredPosition,
-} from '@fennsorenn/mesh';
+} from '@fennsorenn/mesh/integration';
 import { MAILBOX_RTYPE } from '@fennsorenn/mesh';
 import { Docs, type Bodies, type Doc, type StoredDoc } from './docs.js';
 import {

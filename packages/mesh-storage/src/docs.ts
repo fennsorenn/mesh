@@ -16,11 +16,13 @@ import {
   type NodeRef,
   type Place,
   type Position,
-  type RemovedDoc,
-  type StoredMail,
-  type StoredPosition,
-  type StoredSibling,
 } from '@fennsorenn/mesh';
+import type {
+  RemovedDoc,
+  StoredMail,
+  StoredPosition,
+  StoredSibling,
+} from '@fennsorenn/mesh/integration';
 import {
   chunks,
   marks,

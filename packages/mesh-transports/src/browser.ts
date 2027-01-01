@@ -4,7 +4,7 @@
  * the ICE servers the server hands out in its welcome (`iceServers`). Whether a
  * direct link ever forms is still the mesh's call (rosters); with this helper a minimal client takes part without extra wiring.
  */
-import type { MeshTransport } from '@fennsorenn/mesh';
+import type { MeshTransport } from '@fennsorenn/mesh/integration';
 import {
   WsBackendTransport,
   type WsBackendTransportOptions,

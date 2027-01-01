@@ -4,18 +4,20 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach } from 'vitest';
 import {
-  createLoopbackPair,
   createMeshPeer,
   defineChannel,
   field,
   model,
   type KeyPair,
-  type LoopbackPair,
   type MeshPeer,
   type MeshPeerConfig,
   type ModelClass,
   type NodeRef,
 } from '@fennsorenn/mesh';
+import {
+  createLoopbackPair,
+  type LoopbackPair,
+} from '@fennsorenn/mesh/integration';
 import { jsonStorage, type StorageOptions } from '../src/json.js';
 import {
   typedStorage,

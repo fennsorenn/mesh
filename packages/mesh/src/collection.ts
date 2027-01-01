@@ -367,7 +367,9 @@ interface Observer<T> {
 }
 
 export class Collection<T extends object> {
-  /** @internal The documents of this type itself. */
+  /** The documents by channel, under what is shown. For framework and storage
+   *  adapters, to read only (`raw`, `has`, `isTombstoned`): a write goes
+   *  through the collection. */
   readonly replica: Replica<T>;
   /** @internal The channels its documents can have values on. */
   readonly order: LayerOrder;

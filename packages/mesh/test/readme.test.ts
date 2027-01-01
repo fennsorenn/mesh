@@ -1,12 +1,12 @@
 /** Keeps the README quick start honest: same code, asserted. */
 import { expect, it } from 'vitest';
 import {
-  createLoopbackPair,
   createMeshPeer,
   field,
   model,
   type ModelFields,
 } from '../src/index.js';
+import { createLoopbackPair } from '../src/integration.js';
 
 it('README quick start works as written', async () => {
   @model('note', { parents: ['home', 'note'] })

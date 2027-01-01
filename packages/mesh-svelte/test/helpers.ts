@@ -1,10 +1,10 @@
 import {
-  createLoopbackPair,
   createMeshPeer,
   field,
   model,
   type Collection,
 } from '@fennsorenn/mesh';
+import { createLoopbackPair } from '@fennsorenn/mesh/integration';
 
 /** Notes form a tree. */
 @model('note', { parents: ['home', 'note'] })

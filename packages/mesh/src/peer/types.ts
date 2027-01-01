@@ -8,7 +8,7 @@ import type { ModelClass } from '../model.js';
 import type { ApplyMeta, DocState } from '../replica.js';
 import type { DirectSiblingsConfig } from '../siblings.js';
 import type { KeyPair, SignatureScheme } from '../signing.js';
-import type { HLC, NodeRef } from '../sync.js';
+import type { Grant, GrantInput, HLC, NodeRef } from '../sync.js';
 import type { MeshTransport } from '../transport.js';
 import type { UnitInterest } from '../units.js';
 import type {
@@ -479,4 +479,45 @@ export interface Resolved {
   e?: UndoEntry;
   col?: AnyCollection;
   step?: UndoStep;
+}
+
+/** Who decides about a document (`MeshPeer.decider`): the peer whose home its
+ *  tree ends at. Its answer to a write is the last word. */
+export interface DeciderApi {
+  /** The address of the peer whose home the document is in; undefined if this
+   *  peer doesn't know it. */
+  of(rtype: string, id: string): string | undefined;
+  /** Is it in this peer's own home? Also true for a document whose home this
+   *  peer doesn't know. */
+  isSelf(rtype: string, id: string): boolean;
+  /** Could a write to it get to who decides it right now? If not, it waits
+   *  (or is refused, see `WriteOpts`) until there is a link. */
+  reachable(rtype: string, id: string): boolean;
+}
+
+/** The whitelist (`MeshPeer.grants`). */
+export interface GrantsApi {
+  /** Issue a grant (issuer: this peer): writes its document. A grant with
+   *  the id of one already issued replaces it, but keeps the key of the
+   *  same grantee unless it names one; one that says the same writes
+   *  nothing. Returns the id. Throws if it is no valid grant (a type nobody
+   *  declared, say). */
+  grant(g: GrantInput): string;
+  /** Take back a grant this peer issued: removes its document. */
+  revoke(id: string): void;
+  /** The types to name in a grant that is to cover `models` with all that
+   *  extend them, or, without any, every type the app declares: a grant
+   *  covers exactly the types it lists, so the list is made when it is
+   *  issued, and a type declared later isn't in it. */
+  types(...models: readonly (ModelClass | string)[]): string[];
+  /** Issue and revoke several grants as one change: peers hear the
+   *  result once, after `fn`, and subscriptions are revalidated once (no
+   *  window where a revoke-then-grant drops and resends what both cover).
+   *  Nested calls join the outer one. Returns what `fn` returns. Observers
+   *  (`observe`) still hear each grant and revoke. */
+  batch<T>(fn: () => T): T;
+  /** The grants issued here, those the mesh made itself included. */
+  list(): Grant[];
+  /** Hear of every change to that list; returns how to stop. */
+  observe(cb: (grants: Grant[]) => void): () => void;
 }

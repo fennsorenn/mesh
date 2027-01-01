@@ -5,7 +5,8 @@
  * another server.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryBlobStore, shareIdFor, type MeshPeer } from '@fennsorenn/mesh';
+import { shareIdFor, type MeshPeer } from '@fennsorenn/mesh';
+import { MemoryBlobStore } from '@fennsorenn/mesh/integration';
 import {
   at,
   col,
@@ -594,13 +595,13 @@ describe.each(ways)('%s, %s', (kind, way) => {
         expect(disk.rows('SELECT * FROM scenes')).toEqual([]);
       const was = state(s.peer, 'scene', 'hs');
       expect(was.paths).toBeDefined();
-      const since = s.peer.mountedAt('mount', 'm');
+      const since = s.peer['core'].sharing.mountedAt('mount', 'm');
       expect(since).toBeDefined();
       await restart();
       // Its home is away.
       expect(state(s.peer, 'scene', 'hs')).toEqual(was);
-      expect(s.peer.isOwnHome('scene', 'hs')).toBe(false);
-      expect(s.peer.mountedAt('mount', 'm')).toBe(since);
+      expect(s.peer.decider.isSelf('scene', 'hs')).toBe(false);
+      expect(s.peer['core'].sharing.mountedAt('mount', 'm')).toBe(since);
       // Back, it says what changed meanwhile.
       h.collection('scene').update('hs', { name: 'S3' });
       h.collection('scene').create({ id: 'hs2' }, at('project', 'hp'));

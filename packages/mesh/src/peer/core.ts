@@ -62,6 +62,7 @@ import { Shares } from './shares.js';
 import { Subscribing } from './subscribing.js';
 import type {
   AnyCollection,
+  GrantsApi,
   Interest,
   MeshPeerConfig,
   MeshStatus,
@@ -456,12 +457,7 @@ export class Core {
   /** The whitelist. Nothing is readable or writable by another participant
    *  without a grant (principle 9). The grants issued here are documents
    *  (grant.ts): writing one through `collection('grant')` does the same. */
-  readonly grants = {
-    /** Issue a grant (issuer: this peer): writes its document. A grant with
-     *  the id of one already issued replaces it, but keeps the key of the
-     *  same grantee unless it names one; one that says the same writes
-     *  nothing. Returns the id. Throws if it is no valid grant (a type nobody
-     *  declared, say). */
+  readonly grants: GrantsApi = {
     grant: (g: GrantInput): string => {
       const col = this.collection(GRANT_RTYPE);
       const id = g.id ?? uuid();
@@ -483,16 +479,11 @@ export class Core {
         throw new Error(`grant '${id}' could not be written`);
       return id;
     },
-    /** Take back a grant this peer issued: removes its document. */
     revoke: (id: string): void => {
       if (this.grantStore.isDerived(id)) this.grantStore.remove(id);
       else if (this.grantStore.list().some((g) => g.id === id))
         this.collection(GRANT_RTYPE).remove(id, { undo: false });
     },
-    /** The types to name in a grant that is to cover `models` with all that
-     *  extend them, or, without any, every type the app declares: a grant
-     *  covers exactly the types it lists, so the list is made when it is
-     *  issued, and a type declared later isn't in it. */
     types: (...models: readonly (ModelClass | string)[]): string[] => {
       const of = models.map((m) => {
         const t = typeof m === 'string' ? m : modelOf(m).rtype;
@@ -513,11 +504,6 @@ export class Core {
         })
         .map(([rtype]) => rtype);
     },
-    /** Issue and revoke several grants as one change: peers hear the
-     *  result once, after `fn`, and subscriptions are revalidated once (no
-     *  window where a revoke-then-grant drops and resends what both cover).
-     *  Nested calls join the outer one. Returns what `fn` returns. Observers
-     *  (`observe`) still hear each grant and revoke. */
     batch: <T>(fn: () => T): T => {
       let out!: T;
       this.granting.batchGrants(() => {

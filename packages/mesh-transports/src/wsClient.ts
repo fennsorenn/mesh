@@ -22,7 +22,7 @@ import {
   type MeshTransport,
   type PeerLink,
   type TransportHandlers,
-} from '@fennsorenn/mesh';
+} from '@fennsorenn/mesh/integration';
 
 /** Close code the backend uses for a refused hello. */
 const UNAUTHENTICATED = 4401;

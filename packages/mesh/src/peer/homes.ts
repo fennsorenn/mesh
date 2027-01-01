@@ -1,8 +1,8 @@
-import type { Collection } from '../collection.js';
 import { HOME_RTYPE } from '../home.js';
 import { SHARE_RTYPE } from '../share.js';
 import { type NodeRef, participantServer } from '../sync.js';
 import type { Core } from './core.js';
+import type { DeciderApi } from './types.js';
 import { MAX_LAST_HOMES } from './util.js';
 
 /** Whose a document is: the home its tree ends at, also after it is gone. */
@@ -77,6 +77,13 @@ export class Homes {
       this.lastHomes.delete(this.lastHomes.keys().next().value!);
   }
 
+  /** What `MeshPeer.decider` is. */
+  readonly decider: DeciderApi = {
+    of: (rtype, id) => this.homeOf(rtype, id) ?? this.knownHome(rtype, id),
+    isSelf: (rtype, id) => this.isOwnHome(rtype, id),
+    reachable: (rtype, id) => this.reachable(this.deciderFor({ rtype }, id)),
+  };
+
   /** PeerCore: is this peer the home of (rtype, id)? Its tree ends at this
    *  peer's home — or at no home this peer can find (an orphan, e.g. a
    *  child applied before its parent), which counts as ours. */
@@ -122,7 +129,7 @@ export class Homes {
    *  a subtree another home shared with us is decided by that home. With no
    *  home found, and with no `id` (what `canWrite()` asks): a participant's
    *  server, else this peer. */
-  deciderFor(col: Collection<any>, id?: string): string {
+  deciderFor(col: { readonly rtype: string }, id?: string): string {
     const fallback = this.core.upstream ?? 'self';
     if (id === undefined) return fallback;
     const h =

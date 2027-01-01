@@ -1,9 +1,5 @@
-import {
-  createLoopbackPair,
-  createMeshPeer,
-  field,
-  model,
-} from '@fennsorenn/mesh';
+import { createMeshPeer, field, model } from '@fennsorenn/mesh';
+import { createLoopbackPair } from '@fennsorenn/mesh/integration';
 import { flushSync } from 'svelte';
 import { expect, it, vi } from 'vitest';
 import { meshChildren, meshDoc } from '../src/index.js';
