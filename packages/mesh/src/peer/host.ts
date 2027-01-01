@@ -71,7 +71,7 @@ export class CollectionHost implements PeerCore {
   }
 
   noteChanged(rtype: string, change: AppliedChange<any>): void {
-    this.core.noteChanged(rtype, change);
+    this.core.mailing.noteChanged(rtype, change);
   }
 
   indexUpsert(rtype: string, id: string, place: Place): void {
@@ -107,11 +107,11 @@ export class CollectionHost implements PeerCore {
   }
 
   noteMount(rtype: string, id: string, doc: unknown, at?: number): void {
-    this.core.noteMount(rtype, id, doc, at);
+    this.core.sharing.noteMount(rtype, id, doc, at);
   }
 
   mountedAt(rtype: string, id: string): number | undefined {
-    return this.core.mountedAt(rtype, id);
+    return this.core.sharing.mountedAt(rtype, id);
   }
 
   noteGrant(id: string): void {

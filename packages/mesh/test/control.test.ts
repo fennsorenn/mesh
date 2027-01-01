@@ -293,7 +293,7 @@ describe('a mailbox somewhere else', () => {
     const { s, h, t1, flush, record } = star();
     const { seen } = record(t1);
     await flush();
-    const relay = vi.spyOn(s['core'], 'sendMail');
+    const relay = vi.spyOn(s['core'].mailing, 'sendMail');
     h['core'].transmit('S', {
       t: 'mail',
       to: 'nobody',

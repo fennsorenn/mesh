@@ -24,19 +24,15 @@ import { HOME_RTYPE, type HomeDoc } from './home.js';
 import type { LazyApi } from './lazy.js';
 import type { MailboxApi } from './mailbox.js';
 import type { ModelClass, ModelRead } from './model.js';
-import type { MeshValue } from './peer/value.js';
 import { Core } from './peer/core.js';
 import type {
-  MeshIncompatible,
   MeshPeerConfig,
   MeshStatus,
   MeshSubscription,
-  UndoEntry,
-  UndoOp,
-  UndoPolicy,
   UndoStatus,
   UndoStep,
 } from './peer/types.js';
+import type { MeshValue } from './peer/value.js';
 import type { ComparisonStats } from './repair.js';
 import type { AppliedChange } from './replica.js';
 import { SHARE_RTYPE, type ShareDoc } from './share.js';
@@ -81,7 +77,7 @@ export class MeshPeer {
     this.now = this.core.now;
     this.grants = this.core.grants;
     this.tree = this.core.tree;
-    this.mailboxes = this.core.mailboxes;
+    this.mailboxes = this.core.mailing.mailboxes;
   }
 
   /** The id of this peer's home document: its own address. */
@@ -227,19 +223,19 @@ export class MeshPeer {
   /** Log a step that isn't a document write (see {@link UndoStep}) into the
    *  open batch's action, or as an action of its own. */
   recordUndoStep(step: UndoStep): void {
-    this.core.recordUndoStep(step);
+    this.core.history.recordUndoStep(step);
   }
 
   canUndo(): boolean {
-    return this.core.canUndo();
+    return this.core.history.canUndo();
   }
 
   canRedo(): boolean {
-    return this.core.canRedo();
+    return this.core.history.canRedo();
   }
 
   undoStatus(): UndoStatus {
-    return this.core.undoStatus();
+    return this.core.history.undoStatus();
   }
 
   /** Re-emit the inverse of this peer's last committed action as a fresh
@@ -249,45 +245,45 @@ export class MeshPeer {
    *  when what it changed isn't here any more: then it is brought in first, and
    *  what fails after that is reported (see onOutcome). */
   undo(): boolean {
-    return this.core.undo();
+    return this.core.history.undo();
   }
 
   /** Re-apply the last undone action (forward direction). Same policy gate as
    *  `undo`, checked against the value the undo restored. */
   redo(): boolean {
-    return this.core.redo();
+    return this.core.history.redo();
   }
 
   /** Drop the whole undo/redo history (e.g. on project/scene switch). */
   clearUndoHistory(): void {
-    this.core.clearUndoHistory();
+    this.core.history.clearUndoHistory();
   }
 
   /** Fire on every change to `canUndo`/`canRedo` (button enablement). */
   onUndoChange(cb: (s: UndoStatus) => void): () => void {
-    return this.core.onUndoChange(cb);
+    return this.core.history.onUndoChange(cb);
   }
 
   /** Estimated `peerClock − localClock` for a connected peer (ms). Falls back
    *  to 0 (synchronized-clocks assumption) until the first sample lands or
    *  for unknown peers. */
   clockOffset(peerId: string): number {
-    return this.core.clockOffset(peerId);
+    return this.core.timing.clockOffset(peerId);
   }
 
   /** Best-sample round-trip time to a peer (ms), if measured. */
   clockRtt(peerId: string): number | undefined {
-    return this.core.clockRtt(peerId);
+    return this.core.timing.clockRtt(peerId);
   }
 
   /** Translate a timestamp taken on `peerId`'s clock into this peer's clock. */
   toLocalTime(peerId: string, remoteTs: number): number {
-    return this.core.toLocalTime(peerId, remoteTs);
+    return this.core.timing.toLocalTime(peerId, remoteTs);
   }
 
   /** Translate a local timestamp into `peerId`'s clock. */
   toPeerTime(peerId: string, localTs: number): number {
-    return this.core.toPeerTime(peerId, localTs);
+    return this.core.timing.toPeerTime(peerId, localTs);
   }
 
   onStatus(cb: (s: MeshStatus) => void): () => void {
@@ -318,7 +314,7 @@ export class MeshPeer {
   /** The documents of this peer's home that mount what is shared as `share`
    *  (`mountOf`). */
   mountsOf(share: string): NodeRef[] {
-    return this.core.mountsOf(share);
+    return this.core.sharing.mountsOf(share);
   }
 
   /** PeerCore: before (rtype, id) goes to `place`. When that changes its
@@ -336,13 +332,13 @@ export class MeshPeer {
    *  one of its own home that mounts a subtree of another home counts for
    *  that subtree's share (see reconcileShare). */
   noteMount(rtype: string, id: string, doc: unknown, at?: number): void {
-    this.core.noteMount(rtype, id, doc, at);
+    this.core.sharing.noteMount(rtype, id, doc, at);
   }
 
   /** PeerCore: since when a document of this peer's home mounts what it
    *  mounts (see `mountOf`), if known. */
   mountedAt(rtype: string, id: string): number | undefined {
-    return this.core.mountedAt(rtype, id);
+    return this.core.sharing.mountedAt(rtype, id);
   }
 
   /** PeerCore: grant document `id` was written, or went. The ones of this
@@ -489,7 +485,7 @@ export class MeshPeer {
 
   /** PeerCore: keeps the blobs that saved documents of our home refer to. */
   noteChanged(rtype: string, c: AppliedChange<any>): void {
-    this.core.noteChanged(rtype, c);
+    this.core.mailing.noteChanged(rtype, c);
   }
 }
 

@@ -3,7 +3,7 @@
  * (../peer.ts) is its public face.
  */
 import { BlobService, MemoryBlobStore, type MeshBlobs } from '../blobs.js';
-import { channelName, type ChannelProps, ChannelRegistry, MESSAGE_CHANNELS } from '../channels.js';
+import { type ChannelProps, ChannelRegistry, MESSAGE_CHANNELS } from '../channels.js';
 import { HlcClock } from '../clock.js';
 import { Collection, type LocalWrite, type ModelDecl, type RemovedDoc, type ReportedOutcome, type StoreView, type ValidateContext, type WriteHandle, type WriteInfo, type WriteOutcome } from '../collection.js';
 import { ContainmentIndex, idInUse, type Place, type Position, type TreeApi } from '../containment.js';
@@ -12,7 +12,7 @@ import { GRANT_MODEL, GRANT_RTYPE, type GrantDoc, grantOf, grantProblem } from '
 import { applyChains, grantOverlapsSubscription, GrantStore, grantWithin } from '../grants.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from '../home.js';
 import { Lazy, type LazyApi, type StoredSibling } from '../lazy.js';
-import { isLossyMail, MAIL_TIMEOUT_MS, MAIL_WARN_AT, MAILBOX_RTYPE, type MailboxApi, type MailboxDoc, Mailboxes, mailboxModel, type MailboxOptions, MailRelay, soundMail } from '../mailbox.js';
+import { MAILBOX_RTYPE, type Mailboxes, mailboxModel } from '../mailbox.js';
 import { compileModels, declarationHash, type ModelClass, modelOf, type ModelRead, sameModel } from '../model.js';
 import { deepEqual, deletePath, type FieldWrite, fieldWrites, flattenToLeaves, getPath, hasPath, pathAtOrAbove, setPath } from '../paths.js';
 import { type ComparisonStats, Repair, type Summed } from '../repair.js';
@@ -21,14 +21,18 @@ import { roundFloats, Shapes } from '../shapes.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from '../share.js';
 import { DirectRoutes, SIBLING_DEFAULTS, SiblingPairs } from '../siblings.js';
 import { type KeyPair, KeyRing, type KeyStatement, Signer, STATEMENT_MS } from '../signing.js';
-import { compareHLC, type Grant, grantAllows, granteeCandidates, type GrantInput, type HLC, isClientParticipant, type IsDescendant, type NodeRef, participantServer, type Right, shareIdFor, subscriptionMatches } from '../sync.js';
-import { CollectionHost } from './host.js';
-import { MeshValue } from './value.js';
+import { compareHLC, type Grant, grantAllows, granteeCandidates, type GrantInput, type HLC, isClientParticipant, type IsDescendant, type NodeRef, participantServer, type Right, subscriptionMatches } from '../sync.js';
 import type { MeshTransport, PeerDirectory, PeerLink } from '../transport.js';
 import { UNIT_IDLE_MS, Units } from '../units.js';
-import { type AboveMsg, type AckMsg, decodeFrame, type DeliveredGrant, type DocOp, type DropMsg, type GoneMsg, type LinksMsg, type MailBody, type MailMsg, MESH_PROTOCOL, type MeshMessage, type OpEnvelope, type PongMsg, type RosterMsg, type SignalMsg, type SnapshotDoc, type SnapshotScope, type SnapshotTombstone, type SubOkMsg, type SubScope, type SubscribeMsg, type SubscriptionRequest, type UnitRequest, type UnsaveRequest, type VersionMsg } from '../wire.js';
-import type { AnyCollection, ClockState, ExpiredAck, ForwardedAck, InSub, Interest, LivePlaces, MeshIncompatible, MeshPeerConfig, MeshStatus, MeshSubscription, MountTime, OpenBatch, OpenSet, OutSub, PendingAck, RemovedTree, Replayed, Resolved, SetEntry, Spot, TombPlace, UndoEntry, UndoGroup, UndoPolicy, UndoStatus, UndoStep, Waiting } from './types.js';
-import { besideKey, cameFrom, CLOCK_BURST, CLOCK_BURST_MS, CLOCK_HANDSHAKE_TIMEOUT_MS, CLOCK_INTERVAL_MS, CLOCK_WINDOW, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, grantsKey, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isStamp, isUnsave, LATE_ACK_GRACE, makeUndoEntry, MAX_LAST_HOMES, MAX_ORDER_KEY, newest, NO_UNIT_YET, parentsFirst, removalKey, resolveEntry, sameGrant, SetRefused, settledStamp, SIBLING_TICK_MS, soundStamps, uuid, wholeWrites, writesEntity } from './util.js';
+import { type AboveMsg, type AckMsg, decodeFrame, type DeliveredGrant, type DocOp, type DropMsg, type GoneMsg, type LinksMsg, MESH_PROTOCOL, type MeshMessage, type OpEnvelope, type RosterMsg, type SignalMsg, type SnapshotDoc, type SnapshotScope, type SnapshotTombstone, type SubOkMsg, type SubScope, type SubscribeMsg, type SubscriptionRequest, type UnitRequest, type UnsaveRequest, type VersionMsg } from '../wire.js';
+import { PeerClocks } from './clocks.js';
+import { CollectionHost } from './host.js';
+import { MailLinks } from './mail.js';
+import { Shares } from './shares.js';
+import type { AnyCollection, ExpiredAck, ForwardedAck, InSub, Interest, LivePlaces, MeshIncompatible, MeshPeerConfig, MeshStatus, MeshSubscription, OpenBatch, OpenSet, OutSub, PendingAck, RemovedTree, SetEntry, Spot, TombPlace, UndoEntry, UndoGroup, UndoStep, Waiting } from './types.js';
+import { UndoLog } from './undo.js';
+import { besideKey, cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, grantsKey, homeGrantId, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isStamp, isUnsave, LATE_ACK_GRACE, makeUndoEntry, MAX_LAST_HOMES, MAX_ORDER_KEY, newest, NO_UNIT_YET, parentsFirst, removalKey, sameGrant, SetRefused, settledStamp, SIBLING_TICK_MS, soundStamps, uuid, viaId, wholeWrites, writesEntity } from './util.js';
+import { MeshValue } from './value.js';
 
 export class Core {
   readonly id: string;
@@ -53,7 +57,7 @@ export class Core {
   // reaches a participant address goes on at its server (coverage only).
   readonly index = new ContainmentIndex({
     outerParent: (id) =>
-      this.shareByRoot?.get(id) ??
+      this.sharing.shareByRoot?.get(id) ??
       (this.unitsAbove?.get(id) ?? this.hiddenAbove?.get(id))?.id ??
       (isClientParticipant(id) ? participantServer(id) : undefined),
   });
@@ -103,8 +107,6 @@ export class Core {
   readonly expiredAcks = new Map<string, ExpiredAck>();
   readonly statusObservers: ((s: MeshStatus) => void)[] = [];
   readonly transports: MeshTransport[];
-  /** Per-link clock-sync state (offset/rtt estimates + sampler timers). */
-  readonly clocks = new Map<string, ClockState>();
   /** On a server: its interest in each linked participant's home, by
    *  participant (see syncTabHome). */
   readonly tabHomes = new Map<string, Interest>();
@@ -143,21 +145,8 @@ export class Core {
   >();
   /** Both ends of mailboxes (mailbox.ts), and what passes through here. */
   readonly mail: Mailboxes;
-  readonly mailRelay = new MailRelay((msg) => void this.sendMail(msg));
-
-  /** Per-peer undo/redo log (committed writes only), one entry per action. */
-  readonly undoStack: UndoGroup[] = [];
-  readonly redoStack: UndoGroup[] = [];
   /** The batch currently open on this peer, if any (see `batch`). */
   currentGroup: UndoGroup | null = null;
-  readonly undoDepth: number;
-  readonly undoPolicy: UndoPolicy;
-  /** While replaying an inverse (undo) or forward (redo), local committed
-   *  writes are NOT recorded — the stacks are moved explicitly instead. */
-  replayMode: 'none' | 'undo' | 'redo' = 'none';
-  /** The action being undone or redone. */
-  replaying: { group: UndoGroup; entry?: UndoEntry } | undefined;
-  readonly undoObservers: ((s: UndoStatus) => void)[] = [];
   readonly blobService: BlobService;
 
   /** Links up whose version message we haven't matched yet: ours is sent, theirs not
@@ -189,36 +178,21 @@ export class Core {
   /** While an incoming set this peer doesn't decide is applied: the
    *  `afterCommit` callbacks to run once it is in. */
   afterQueue: (() => void)[] | null = null;
-  /** Shared root id → the share document it is placed under here (see
-   *  share.ts): the first share held for that root. */
-  readonly shareByRoot = new Map<string, string>();
-  /** Share id → the root it was recorded for in `shareByRoot`. */
-  readonly shareRoots = new Map<string, NodeRef>();
-  /** Roots shared by more than one home, already warned about. */
-  readonly warnedShares = new Set<string>();
-  /** On a server: mount document (`rtype\0id`) → the share it mounts. */
-  readonly mountShare = new Map<string, string>();
-  /** On a server: mount document (`rtype\0id`) → when it started to mount
-   *  that share. */
-  readonly mountTimes = new Map<string, MountTime>();
-  /** On a server: share id → the mount documents of its own home pointing
-   *  at it. */
-  readonly mountsByShare = new Map<string, Set<string>>();
-  /** On a server: share id → the mesh's interest in it (see
-   *  reconcileShare). */
-  readonly shareInterests = new Map<string, Interest>();
-  /** Shares to bring in line once the set being applied is in. */
-  readonly sharesDue = new Set<string>();
-  flushingShares = false;
+  readonly timing: PeerClocks;
+  readonly mailing: MailLinks;
+  readonly history: UndoLog;
+  readonly sharing: Shares;
 
   constructor(cfg: MeshPeerConfig) {
     this.cfg = cfg;
     this.id = cfg.identity.peerId;
     this.clock = new HlcClock(this.id, () => this.now());
     this.now = cfg.now ?? (() => Date.now());
+    this.timing = new PeerClocks(this);
+    this.mailing = new MailLinks(this);
+    this.history = new UndoLog(this);
+    this.sharing = new Shares(this);
     this.repair = this.newRepair();
-    this.undoDepth = cfg.undo?.depth ?? 100;
-    this.undoPolicy = cfg.undo?.policy ?? 'guarded';
     this.grantStore = new GrantStore(
       this.id,
       () => {
@@ -325,7 +299,7 @@ export class Core {
       String(cfg.modelsVersion ?? '')
     );
     this.openCollections();
-    this.mail = this.openMail();
+    this.mail = this.mailing.openMail();
     const displayName = cfg.identity.displayName;
     this.collection(HOME_RTYPE).put(
       {
@@ -344,7 +318,7 @@ export class Core {
       : undefined;
     this.pairs =
       sib && !this.upstream
-        ? new SiblingPairs(sib, (p) => this.clockRtt(p), this.now)
+        ? new SiblingPairs(sib, (p) => this.timing.clockRtt(p), this.now)
         : undefined;
     this.routes = new DirectRoutes(
       (p) =>
@@ -498,11 +472,6 @@ export class Core {
         col.extend(this.collections.get(base)!);
   }
 
-  /** The id of the grant a participant issues its server on its home. */
-  static homeGrantId(peerId: string): string {
-    return 'home:' + peerId;
-  }
-
   /** A participant (a tab) lets its server read its home tree: the home
    *  document and every type that has documents, at and below its home. The
    *  server caches that tree while the tab is linked (see syncTabHome), so
@@ -515,7 +484,7 @@ export class Core {
       .filter(([rtype, c]) => c.stores && rtype !== GRANT_RTYPE)
       .map(([rtype]) => rtype);
     this.grantStore.add({
-      id: Core.homeGrantId(this.id),
+      id: homeGrantId(this.id),
       grantee: up,
       root: { rtype: HOME_RTYPE, id: this.id },
       types,
@@ -798,8 +767,8 @@ export class Core {
     leg.interest.legs.delete(leg.peer);
     if (!tellSource) return;
     this.transmit(leg.peer, { t: 'unsub', subId: leg.subId });
-    const link = this.clocks.get(leg.peer);
-    if (link) link.ended.set(this.ping(leg.peer, link), leg.sub);
+    const link = this.timing.clocks.get(leg.peer);
+    if (link) link.ended.set(this.timing.ping(leg.peer, link), leg.sub);
   }
 
   /** What `peer` sent before it knew that subscription `sub` ended has all
@@ -837,7 +806,7 @@ export class Core {
       for (const peer of this.links.keys()) {
         if (peer === this.id) continue;
         // Not before the link's first clock sample (see ClockState.ready).
-        if (!this.clocks.get(peer)?.ready) continue;
+        if (!this.timing.clocks.get(peer)?.ready) continue;
         if (this.routes.isSibling(peer) && !this.routes.prefers(peer)) continue;
         if (peer === g.issuer) out.add(peer);
         else if (
@@ -943,7 +912,7 @@ export class Core {
     let changed = false;
     for (const peer of only ? [only] : [...this.links.keys()]) {
       if (peer === up || !this.routes.isSibling(peer)) continue;
-      if (this.routes.evaluate(peer, this.clockRtt(peer), this.clockRtt(up)))
+      if (this.routes.evaluate(peer, this.timing.clockRtt(peer), this.timing.clockRtt(up)))
         changed = true;
     }
     if (!changed) return;
@@ -1110,7 +1079,7 @@ export class Core {
       ...(path ? { path } : {}),
       op: w.op === 'fields' || w.op === 'layer' ? 'patch' : w.op,
       channel: w.channel,
-      ...(this.replayMode === 'none' ? {} : { replay: this.replayMode }),
+      ...(this.history.replayMode === 'none' ? {} : { replay: this.history.replayMode }),
     };
   }
 
@@ -1255,7 +1224,7 @@ export class Core {
     } finally {
       for (const f of after) this.runAfter(f);
       this.flushGrants();
-      this.flushShares();
+      this.sharing.flushShares();
     }
   }
 
@@ -1288,7 +1257,7 @@ export class Core {
     for (const u of set.undos) u.end = this.spotOf(u.rtype, u.id);
     this.spreadAfter(set);
     for (const s of set.settles) {
-      if (s.undo) this.pushUndo(s.undo, s.undoGroup);
+      if (s.undo) this.history.pushUndo(s.undo, s.undoGroup);
       s.resolve(s.outcome);
     }
     set.settles = [];
@@ -1411,7 +1380,7 @@ export class Core {
         if (preTomb.hadHome) this.tombHomes.set(id, preTomb.home);
       }
     }
-    if (col.cfg.mountOf) this.noteMount(col.rtype, id, doc);
+    if (col.cfg.mountOf) this.sharing.noteMount(col.rtype, id, doc);
     if (col.rtype === GRANT_RTYPE) this.noteGrant(id);
   }
 
@@ -1566,571 +1535,6 @@ export class Core {
     return order;
   }
 
-  /** Log a step that isn't a document write (see {@link UndoStep}) into the
-   *  open batch's action, or as an action of its own. */
-  recordUndoStep(step: UndoStep): void {
-    this.pushUndo(step, this.currentGroup);
-  }
-
-  canUndo(): boolean {
-    return this.undoStack.length > 0;
-  }
-
-  canRedo(): boolean {
-    return this.redoStack.length > 0;
-  }
-
-  undoStatus(): UndoStatus {
-    return { canUndo: this.canUndo(), canRedo: this.canRedo() };
-  }
-
-  /** Re-emit the inverse of this peer's last committed action as a fresh
-   *  committed write. Returns false when there's nothing to undo, the target
-   *  collection is gone, or (guarded policy) a collaborator has since changed
-   *  the doc — in which case the action is consumed without applying. True also
-   *  when what it changed isn't here any more: then it is brought in first, and
-   *  what fails after that is reported (see onOutcome). */
-  undo(): boolean {
-    return this.step('undo');
-  }
-
-  /** Re-apply the last undone action (forward direction). Same policy gate as
-   *  `undo`, checked against the value the undo restored. */
-  redo(): boolean {
-    return this.step('redo');
-  }
-
-  step(mode: 'undo' | 'redo'): boolean {
-    const [stack, other] =
-      mode === 'undo'
-        ? [this.undoStack, this.redoStack]
-        : [this.redoStack, this.undoStack];
-    const group = stack.pop();
-    if (!group) return false;
-    if (
-      this.steps.length ||
-      this.awayFor(mode, group).length ||
-      this.recallFor(mode, group).length
-    ) {
-      // (Steps go in the order they were asked for.)
-      other.push(group);
-      this.steps.push({ mode, group });
-      if (this.steps.length === 1) void this.runSteps();
-      this.notifyUndoObservers();
-      return true;
-    }
-    const ok =
-      this.stepAllowed(mode, group) && this.replay(mode, group) === undefined;
-    if (ok) other.push(group);
-    this.notifyUndoObservers();
-    return ok;
-  }
-
-  /** Undos and redos that wait for documents to come in. */
-  readonly steps: { mode: 'undo' | 'redo'; group: UndoGroup }[] = [];
-
-  async runSteps(): Promise<void> {
-    for (let next = this.steps[0]; next; next = this.steps[0]) {
-      const { mode, group } = next;
-      let why = await this.bringIn([
-        ...this.awayFor(mode, group).map((r) => this.lazyFind([r.rtype], r.id)),
-        ...this.recallFor(mode, group).map((e) => this.recall(e, e.removal)),
-      ]);
-      // (The history was cleared meanwhile.)
-      if (this.closed || this.steps[0] !== next) return;
-      if (why === undefined && !this.stepAllowed(mode, group))
-        why = 'changed since';
-      if (why !== undefined) this.reportStep(mode, group, why);
-      else why = this.replay(mode, group);
-      this.steps.shift();
-      if (why === undefined) continue;
-      // Nor is there anything to take back of it.
-      for (let i = this.steps.length - 1; i >= 0; i--)
-        if (this.steps[i].group === group) this.steps.splice(i, 1);
-      this.dropStep(group);
-    }
-  }
-
-  /** An undo (redo) that waited came to nothing before it wrote anything: told
-   *  as the first write it would have made. */
-  reportStep(
-    mode: 'undo' | 'redo',
-    { entries }: UndoGroup,
-    reason: string
-  ): void {
-    const all = entries.filter((e): e is UndoEntry => 'rtype' in e);
-    const e = mode === 'undo' ? all[all.length - 1] : all[0];
-    if (!e) return;
-    const back = mode === 'undo';
-    const op =
-      e.op === 'modified'
-        ? 'patch'
-        : e.op === 'removed'
-          ? back ? 'restore' : 'remove'
-          : back ? (e.unsaved ? 'unsave' : 'remove') : 'upsert';
-    const channel = this.collections.get(e.rtype)?.order.main ?? '';
-    this.reportOutcome(
-      { status: 'rejected', reason },
-      { rtype: e.rtype, id: e.id, op, channel, replay: mode }
-    );
-  }
-
-  /** What undoing (redoing) `group` needs here and isn't: documents of units
-   *  let go since, or unloaded. */
-  awayFor(mode: 'undo' | 'redo', group: UndoGroup): NodeRef[] {
-    const out = new Map<string, NodeRef>();
-    const need = (ref: NodeRef | null | undefined): void => {
-      if (!ref || this.index.has(ref.id)) return;
-      const { rtype, id } = ref;
-      if (this.lazyUnknown(rtype, id) || this.toSubscribe([rtype], id, false).length)
-        out.set(id, { rtype, id });
-    };
-    for (const e of group.entries) {
-      if ('undo' in e) continue;
-      const undo = mode === 'undo';
-      const absent = undo ? e.op === 'removed' : e.op === 'created' && !e.unsaved;
-      // One that is put back needs what it goes below.
-      need(absent ? (undo ? e.from : e.to)?.place.parent : e);
-    }
-    return [...out.values()];
-  }
-
-  /** The removals undoing `group` takes back of which only this peer's storage
-   *  has everything. */
-  recallFor(mode: 'undo' | 'redo', group: UndoGroup): UndoEntry[] {
-    if (mode === 'redo' || !this.cfg.loader?.removed) return [];
-    return group.entries.filter(
-      (e): e is UndoEntry =>
-        'rtype' in e &&
-        e.op === 'removed' &&
-        !!this.removedTrees.get(removalKey(e.id, e.removal))?.partial
-    );
-  }
-
-  /** Wait for `loads`. Why not, if one fails. */
-  async bringIn(
-    loads: (Promise<void> | undefined)[]
-  ): Promise<string | undefined> {
-    if (!loads.length) return undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        Promise.all(loads).then(() => undefined),
-        new Promise<string>((resolve) => {
-          timer = setTimeout(
-            () => resolve('its documents could not be fetched'),
-            this.cfg.subscribeTimeoutMs ?? 10_000
-          );
-        }),
-      ]);
-    } catch (e) {
-      return errMsg(e);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /** The policy is checked on the action's net effect, not on every write: one
-   *  that touched a document twice leaves only its final value there. (Mirrored
-   *  for redo: the value before it is the first entry's.) */
-  stepAllowed(mode: 'undo' | 'redo', group: UndoGroup): boolean {
-    return this.groupPolicyAllows(
-      group.entries.map(resolveEntry(this.collections)),
-      mode === 'undo' ? 'last' : 'first'
-    );
-  }
-
-  /** Drop the whole undo/redo history (e.g. on project/scene switch). */
-  clearUndoHistory(): void {
-    if (!this.undoStack.length && !this.redoStack.length) return;
-    this.steps.length = 0;
-    this.undoStack.length = 0;
-    this.redoStack.length = 0;
-    this.notifyUndoObservers();
-  }
-
-  /** Fire on every change to `canUndo`/`canRedo` (button enablement). */
-  onUndoChange(cb: (s: UndoStatus) => void): () => void {
-    this.undoObservers.push(cb);
-    return () => {
-      const i = this.undoObservers.indexOf(cb);
-      if (i >= 0) this.undoObservers.splice(i, 1);
-    };
-  }
-
-  /** Log one confirmed write into its action. A group reaches the stack on its
-   *  first confirmed write, so a batch whose writes all fail leaves no action;
-   *  later writes of the same batch append to the group already in place. */
-  pushUndo(
-    entry: UndoEntry | UndoStep,
-    group?: UndoGroup | null
-  ): void {
-    let g: UndoGroup = group ?? { entries: [], placed: false };
-    // Undone before another home had confirmed its part of it: that is a step
-    // of its own, and what was undone can still be redone.
-    if (this.redoStack.includes(g)) {
-      if (!g.rest || !this.undoStack.includes(g.rest)) {
-        g.rest = { entries: [], placed: true };
-        this.undoStack.push(g.rest);
-      }
-      g = g.rest;
-    }
-    g.entries.push(entry);
-    if (!g.placed) {
-      g.placed = true;
-      this.undoStack.push(g);
-      if (this.undoStack.length > this.undoDepth) this.undoStack.shift();
-      // A new action invalidates the redo future — but only when the action
-      // starts, not on every write that joins it.
-      this.redoStack.length = 0;
-    }
-    this.notifyUndoObservers();
-  }
-
-  /** Issue the writes that undo or redo `group`, for each home all or none: a
-   *  partly applied action would leave a state nobody made (half a subtree
-   *  restored). Why not, if none was accepted here; what a home refuses comes
-   *  later (replayRefused). */
-  replay(
-    mode: 'undo' | 'redo',
-    group: UndoGroup
-  ): string | undefined {
-    const resolved = group.entries.map(resolveEntry(this.collections));
-    // Children were removed before their parent, which has to be back first.
-    if (mode === 'undo') resolved.reverse();
-    this.replayMode = mode;
-    let batch!: OpenBatch;
-    try {
-      // An action travels back as it went out: one set for each home.
-      this.runLocalSet(() => {
-        batch = this.currentSet!.batch;
-        for (const r of resolved) {
-          this.replaying = { group, entry: r.e };
-          if (r.step) r.step[mode]();
-          else if (mode === 'undo') this.applyInverse(r.col!, r.e!);
-          else this.applyForward(r.col!, r.e!);
-        }
-      });
-    } finally {
-      this.replayMode = 'none';
-      this.replaying = undefined;
-    }
-    const refused = batch.parts.filter((p) => p.failed !== undefined);
-    if (batch.failed !== undefined || refused.length === batch.parts.length)
-      return batch.failed ?? refused[0]?.failed;
-    for (const p of refused) this.forgetReplayed(group, p);
-    return undefined;
-  }
-
-  /** A home refused to undo (or redo) its part of an action: there is nothing
-   *  to redo (or undo) of that then. */
-  replayRefused({ group, part }: Replayed): void {
-    this.forgetReplayed(group, part);
-    if (!group.entries.some((e) => !('undo' in e))) this.dropStep(group);
-  }
-
-  forgetReplayed(group: UndoGroup, { replayed }: OpenSet): void {
-    group.entries = group.entries.filter((e) => !replayed.has(e as UndoEntry));
-  }
-
-  /** Take `group` off the history. What had put it there? */
-  dropStep(group: UndoGroup): 'undo' | 'redo' | undefined {
-    for (const [stack, what] of [
-      [this.redoStack, 'undo'],
-      [this.undoStack, 'redo'],
-    ] as const) {
-      const i = stack.indexOf(group);
-      if (i < 0) continue;
-      stack.splice(i, 1);
-      this.notifyUndoObservers();
-      return what;
-    }
-    return undefined;
-  }
-
-  /** created → remove; removed/modified → restore the prior committed doc. */
-  applyInverse(col: AnyCollection, e: UndoEntry): void {
-    if (e.op === 'created' && e.unsaved) this.undoSave(col, e, e.unsaved);
-    else if (e.op === 'created') col.remove(e.id);
-    else if (e.op === 'removed')
-      this.localWrite(col, {
-        op: 'restore',
-        id: e.id,
-        channel: col.order.main!,
-        docs: e.docs,
-        data: e.removal,
-        place: e.from && this.placeAt(e.id, e.from),
-      });
-    else this.putBack(col, e.id, e.after, e.before, e.to, e.from);
-  }
-
-  /** A saved document goes back to what it was before (see unsave). */
-  undoSave(
-    col: AnyCollection,
-    e: UndoEntry,
-    { base, by, doc }: NonNullable<UndoEntry['unsaved']>
-  ): void {
-    if (this.channels.get(base)!.local) {
-      // Only this peer had it.
-      const place = col.replica.placeOf(e.id);
-      col.remove(e.id);
-      this.localWrite(col, {
-        op: 'upsert',
-        id: e.id,
-        data: doc,
-        channel: base,
-        place,
-      });
-      return;
-    }
-    const data: UnsaveRequest = { base, by, writes: fieldWrites(e.after, doc) };
-    this.localWrite(col, {
-      op: 'unsave',
-      id: e.id,
-      channel: col.order.main!,
-      data,
-    });
-  }
-
-  /** created/modified → re-apply the new doc; removed → remove again. */
-  applyForward(col: AnyCollection, e: UndoEntry): void {
-    if (e.op === 'removed') {
-      e.docs = this.removedDocs(col, e.id);
-      col.remove(e.id);
-      e.removal = col.replica.captureState(e.id).tomb?.v;
-    } else if (e.op === 'created') {
-      const now = e.unsaved && col.replica.raw(e.id);
-      if (e.unsaved && now) {
-        // Saved again as it is by now, with what the save changed.
-        let data: unknown = now;
-        for (const w of fieldWrites(e.unsaved.doc, e.after))
-          data = w.gone ? deletePath(data, w.path) : setPath(data, w.path, w.value);
-        e.unsaved = {
-          base: col.baseOf(e.id),
-          by: col.replica.creatorOf(e.id)?.by ?? e.unsaved.by,
-          doc: now,
-        };
-        e.after = data;
-      }
-      this.localWrite(col, {
-        op: 'upsert',
-        id: e.id,
-        data: e.after,
-        channel: col.order.main!,
-        place: e.to && this.placeAt(e.id, e.to),
-      });
-    } else this.putBack(col, e.id, e.before, e.after, e.from, e.to);
-  }
-
-  /** Turn what the replayed write changed back (or forward again): only the
-   *  fields it wrote, and the place if it moved the document (`cur` is where
-   *  it left it). What others wrote since stays. */
-  putBack(
-    col: AnyCollection,
-    id: string,
-    from: unknown,
-    to: unknown,
-    cur: Spot | undefined,
-    back: Spot | undefined
-  ): void {
-    const channel = col.order.main!;
-    const data = fieldWrites(from, to);
-    if (data.length) this.localWrite(col, { op: 'fields', id, data, channel });
-    if (
-      !back ||
-      !cur ||
-      (cur.place.parent?.id === back.place.parent?.id &&
-        cur.place.order === back.place.order)
-    )
-      return;
-    const place = this.placeAt(id, back);
-    const now = col.replica.placeOf(id);
-    if (now?.parent?.id !== place.parent?.id || now?.order !== place.order)
-      this.localWrite(col, { op: 'move', id, channel, place });
-  }
-
-  /** Guarded policy for a whole action: what it wrote must still stand,
-   *  field by field, for every document it touched; what others wrote beside
-   *  it doesn't matter. `edge` picks which end of the action to compare —
-   *  'last' (undo: as the action left it) or 'first' (redo: as it was before
-   *  the action) — so the states it passed through never count. 'naive'
-   *  always applies. */
-  groupPolicyAllows(
-    resolved: Resolved[],
-    edge: 'first' | 'last'
-  ): boolean {
-    const byDoc = new Map<string, UndoEntry[]>();
-    const keyOf = (d: NodeRef) => `${d.rtype}\0${d.id}`;
-    const touched = new Set(resolved.flatMap(({ e }) => (e ? [keyOf(e)] : [])));
-    for (const { e, col } of resolved) {
-      if (!e) continue; // a step: never checked
-      if (!col) return false;
-      // What a removal took along is gone by this action too.
-      const along = (e.op === 'removed' ? (e.docs ?? []) : [])
-        .filter((d) => d.id !== e.id && touched.has(keyOf(d)))
-        .map(({ rtype, id, doc }): UndoEntry => {
-          return { rtype, id, op: 'removed', before: doc, after: undefined };
-        });
-      for (const x of [...along, e]) {
-        const list = byDoc.get(keyOf(x));
-        if (list) list.push(x);
-        else byDoc.set(keyOf(x), [x]);
-      }
-    }
-    if (this.undoPolicy !== 'guarded') return true;
-    const mine = new Set([...byDoc.values()].map(([e]) => e.id));
-    for (const entries of byDoc.values()) {
-      const last = edge === 'last';
-      const e = entries[last ? entries.length - 1 : 0];
-      const left = last ? e.after : e.before;
-      const col = this.collections.get(e.rtype)!;
-      // Before its save, a document counts as not there.
-      const unsaved = !last && !!e.unsaved && !col.isSaved(e.id);
-      const now = unsaved ? undefined : col.replica.raw(e.id);
-      if (left === undefined || now === undefined) {
-        if (left !== now) return false;
-        continue;
-      }
-      for (const x of entries)
-        for (const { path } of fieldWrites(x.before ?? {}, x.after ?? {}))
-          if (!deepEqual(getPath(now, path), getPath(left, path))) return false;
-      // Somebody else has moved it since.
-      const ends = [entries[0].from, entries[entries.length - 1].end];
-      const [was, is] = last ? ends : ends.reverse();
-      if (was && is && was.place !== is.place && !this.sitsAt(e.rtype, e.id, is))
-        return false;
-      // Undoing a create would take what others have put below it.
-      if (last && entries[0].before === undefined && this.othersBelow(e.id, mine))
-        return false;
-    }
-    return true;
-  }
-
-  /** Did another participant put persisted documents below `id`? */
-  othersBelow(id: string, mine: ReadonlySet<string>): boolean {
-    return this.below(id).some(
-      ({ col, id: d }) =>
-        !mine.has(d) &&
-        col.isSaved(d) &&
-        col.replica.rootStamp(d)?.n !== this.id
-    );
-  }
-
-  notifyUndoObservers(): void {
-    const s = this.undoStatus();
-    for (const cb of [...this.undoObservers]) cb(s);
-  }
-
-  // --- peer clock translation ------------------------------------------------------
-  //
-  // NTP-style per-link sampler: a ping carries our send time; the pong echoes
-  // it plus the peer's receive-time clock reading. Each sample estimates
-  // `offset = tRemote + rtt/2 − now`; the estimate used is the sample with
-  // the LOWEST rtt in a sliding window (minimum-delay filter — low-rtt
-  // samples have the tightest asymmetry error bound). A short burst on
-  // connect converges fast; a slow steady-state cadence tracks drift.
-  // Consumers translate timestamps HOP-WISE: each relay rewrites a remote
-  // timestamp into its own clock before forwarding, so only per-link offsets
-  // are ever needed (no offset composition).
-
-  /** Estimated `peerClock − localClock` for a connected peer (ms). Falls back
-   *  to 0 (synchronized-clocks assumption) until the first sample lands or
-   *  for unknown peers. */
-  clockOffset(peerId: string): number {
-    return this.clocks.get(peerId)?.offset ?? 0;
-  }
-
-  /** Best-sample round-trip time to a peer (ms), if measured. */
-  clockRtt(peerId: string): number | undefined {
-    return this.clocks.get(peerId)?.rtt;
-  }
-
-  /** Translate a timestamp taken on `peerId`'s clock into this peer's clock. */
-  toLocalTime(peerId: string, remoteTs: number): number {
-    return remoteTs - this.clockOffset(peerId);
-  }
-
-  /** Translate a local timestamp into `peerId`'s clock. */
-  toPeerTime(peerId: string, localTs: number): number {
-    return localTs + this.clockOffset(peerId);
-  }
-
-  startClockSync(peerId: string): void {
-    this.stopClockSync(peerId);
-    const state: ClockState = {
-      seq: 0,
-      samples: [],
-      offset: 0,
-      rtt: undefined,
-      ready: false,
-      ended: new Map(),
-      timers: [],
-    };
-    this.clocks.set(peerId, state);
-    const ping = (): void => void this.ping(peerId, state);
-    ping();
-    // Convergence burst, then steady-state drift tracking.
-    for (let i = 1; i <= CLOCK_BURST; i++)
-      state.timers.push(setTimeout(ping, i * CLOCK_BURST_MS));
-    state.timers.push(
-      setTimeout(
-        () => this.clockReady(peerId, state),
-        this.cfg.clockHandshakeTimeoutMs ?? CLOCK_HANDSHAKE_TIMEOUT_MS
-      )
-    );
-    const interval = setInterval(ping, CLOCK_INTERVAL_MS);
-    state.timers.push(interval);
-    // Don't hold a Node process open for drift tracking (no-op in browsers).
-    for (const t of state.timers) (t as { unref?: () => void }).unref?.();
-  }
-
-  ping(peerId: string, state: ClockState): number {
-    const seq = ++state.seq;
-    this.sendTo(peerId, { t: 'ping', seq, tSent: this.now() });
-    return seq;
-  }
-
-  stopClockSync(peerId: string): void {
-    const state = this.clocks.get(peerId);
-    if (!state) return;
-    for (const t of state.timers)
-      clearTimeout(t as ReturnType<typeof setTimeout>);
-    this.clocks.delete(peerId);
-  }
-
-  handlePong(senderId: string, msg: PongMsg): void {
-    const state = this.clocks.get(senderId);
-    if (!state) return;
-    const ended = state.ended.get(msg.seq);
-    if (state.ended.delete(msg.seq)) {
-      // (What waits to be loaded came before this, too.)
-      const queued = this.lazyQueues.get(senderId);
-      const forget = () => void (this.closed || this.forgetLate(ended!));
-      if (queued) void queued.then(forget, forget);
-      else forget();
-    }
-    const now = this.now();
-    const rtt = now - msg.tSent;
-    if (rtt < 0) return; // clock stepped mid-flight — discard
-    state.samples.push({ offset: msg.tRemote + rtt / 2 - now, rtt });
-    if (state.samples.length > CLOCK_WINDOW) state.samples.shift();
-    let best = state.samples[0];
-    for (const s of state.samples) if (s.rtt < best.rtt) best = s;
-    state.offset = best.offset;
-    state.rtt = best.rtt;
-    this.clockReady(senderId, state);
-    // A new RTT for a sibling link (or for the relay leg) may flip routing.
-    if (senderId === this.upstream) this.reevaluateRoutes();
-    else if (this.routes.isSibling(senderId)) this.reevaluateRoutes(senderId);
-  }
-
-  /** The handshake's clock step is done for a link: subscribe over it. */
-  clockReady(peerId: string, state: ClockState): void {
-    if (state.ready || this.clocks.get(peerId) !== state) return;
-    state.ready = true;
-    this.reconcileInterests();
-  }
-
   onStatus(cb: (s: MeshStatus) => void): () => void {
     this.statusObservers.push(cb);
     return () => {
@@ -2153,7 +1557,7 @@ export class Core {
     for (const e of this.expiredAcks.values()) clearTimeout(e.timer);
     this.expiredAcks.clear();
     this.mail.close();
-    for (const peerId of [...this.clocks.keys()]) this.stopClockSync(peerId);
+    for (const peerId of [...this.timing.clocks.keys()]) this.timing.stopClockSync(peerId);
     this.blobService.close();
   }
 
@@ -2295,7 +1699,7 @@ export class Core {
     this.index.set(rtype, id, at.parent, at.order);
     if (this.tombChains.delete(id)) this.shake(id);
     this.tombHomes.delete(id);
-    if (rtype === SHARE_RTYPE) this.shareHeld(id);
+    if (rtype === SHARE_RTYPE) this.sharing.shareHeld(id);
     this.mail?.changed();
   }
 
@@ -2303,8 +1707,8 @@ export class Core {
    *  `place`: the root of a share this peer holds sits under its share
    *  document (see share.ts); everything else where its writer put it. */
   placement(rtype: string, id: string, place: Place): Place {
-    const shareId = this.shareByRoot.get(id);
-    if (shareId !== undefined && this.shareRoots.get(shareId)?.rtype === rtype)
+    const shareId = this.sharing.shareByRoot.get(id);
+    if (shareId !== undefined && this.sharing.shareRoots.get(shareId)?.rtype === rtype)
       return { parent: { rtype: SHARE_RTYPE, id: shareId }, order: '' };
     return place;
   }
@@ -2546,7 +1950,7 @@ export class Core {
           e[k] = { ...e[k], place };
       }
     };
-    for (const g of [...this.undoStack, ...this.redoStack])
+    for (const g of [...this.history.undoStack, ...this.history.redoStack])
       g.entries.forEach(fix);
     for (const p of this.pendingAcks.values()) if (p.undo) fix(p.undo);
   }
@@ -2723,7 +2127,7 @@ export class Core {
       const same = this.removedBodies.get(d.id);
       if (same) same.add(d);
       else this.removedBodies.set(d.id, new Set([d]));
-      this.noteBlobs(d.rtype, d.id);
+      this.mailing.noteBlobs(d.rtype, d.id);
     }
     if (trees.size > (this.cfg.undo?.keepRemoved ?? 1000))
       this.dropRemoved(trees.keys().next().value!);
@@ -2736,7 +2140,7 @@ export class Core {
       const same = this.removedBodies.get(d.id);
       same?.delete(d);
       if (!same?.size) this.removedBodies.delete(d.id);
-      this.noteBlobs(d.rtype, d.id);
+      this.mailing.noteBlobs(d.rtype, d.id);
     }
   }
 
@@ -2781,15 +2185,6 @@ export class Core {
       (id) => this.index.rtypeOf(id) === SHARE_RTYPE
     );
     return { cached: true, ...(share === undefined ? {} : { share }) };
-  }
-
-  /** The documents of this peer's home that mount what is shared as `share`
-   *  (`mountOf`). */
-  mountsOf(share: string): NodeRef[] {
-    return [...(this.mountsByShare.get(share) ?? [])].map((key) => {
-      const [rtype, id] = key.split('\0');
-      return { rtype, id };
-    });
   }
 
   /** Have the storage say what a removal took, for an undo, if it may know
@@ -3301,8 +2696,8 @@ export class Core {
         () => this.expirePending(opId),
         this.cfg.ackTimeoutMs ?? 4000
       );
-      const replays = this.replaying && {
-        group: this.replaying.group,
+      const replays = this.history.replaying && {
+        group: this.history.replaying.group,
         part: this.currentSet!,
       };
       this.pendingAcks.set(opId, { ...p, replays, timer, resolve });
@@ -3565,199 +2960,6 @@ export class Core {
     });
   }
 
-  // --- shares and mounts (share.ts) ----------------------------------------------
-  //
-  // A share document lists what another home shares with this peer; the
-  // shared root is placed under it here. On a server, mount documents of its
-  // own home (ModelDecl.mountOf) keep their share subscribed.
-
-  /** The share document `id`, if this peer holds it. */
-  shareDoc(id: string): ShareDoc | undefined {
-    return this.collections.get(SHARE_RTYPE)?.replica.raw(id) as
-      | ShareDoc
-      | undefined;
-  }
-
-  /** Share document `id` was applied here: its root goes under it. */
-  shareHeld(id: string): void {
-    const share = this.shareDoc(id);
-    if (!share) return;
-    const was = this.shareRoots.get(id);
-    if (was && was.id !== share.root.id) this.shareGone(id);
-    if (share.root.rtype !== HOME_RTYPE) {
-      const holder = this.shareByRoot.get(share.root.id);
-      if (holder === undefined || holder === id) {
-        this.shareByRoot.set(share.root.id, id);
-        this.shareRoots.set(id, share.root);
-        this.replaceRoot(share.root);
-      } else if (!this.warnedShares.has(share.root.id)) {
-        // *Inferred*: the share held first places the root and so decides
-        // who decides it; the other is listed, never placed.
-        this.warnedShares.add(share.root.id);
-        console.warn(
-          `[mesh] ${share.root.rtype}:${share.root.id} is shared by ${this.shareDoc(holder)?.home} and ${share.home}; ${this.shareDoc(holder)?.home} decides it`
-        );
-      }
-    }
-    this.shareDue(id);
-  }
-
-  /** Share document `id` is no longer held: its root goes back under its
-   *  own parent (or under another share of the same root). */
-  shareGone(id: string): void {
-    const root = this.shareRoots.get(id);
-    this.shareRoots.delete(id);
-    if (root && this.shareByRoot.get(root.id) === id) {
-      this.shareByRoot.delete(root.id);
-      const other = this.collections
-        .get(SHARE_RTYPE)
-        ?.replica.ids()
-        .find((sid) => {
-          const s = this.shareDoc(sid);
-          return sid !== id && s?.root.id === root.id;
-        });
-      if (other !== undefined) {
-        const s = this.shareDoc(other)!;
-        this.shareByRoot.set(root.id, other);
-        this.shareRoots.set(other, s.root);
-      }
-      this.replaceRoot(root);
-    }
-    this.shareDue(id);
-  }
-
-  /** Place a shared root anew (a share for it came or went), if held. Its
-   *  content and its recorded tombstone place stay as they are. */
-  replaceRoot(root: NodeRef): void {
-    if (this.index.rtypeOf(root.id) !== root.rtype) return;
-    const place = this.collections.get(root.rtype)?.replica.placeOf(root.id);
-    if (!place) return;
-    const at = this.placement(root.rtype, root.id, place);
-    this.index.set(root.rtype, root.id, at.parent, at.order);
-  }
-
-  /** PeerCore: a document of a type with `mountOf` changed. On a server,
-   *  one of its own home that mounts a subtree of another home counts for
-   *  that subtree's share (see reconcileShare). */
-  noteMount(rtype: string, id: string, doc: unknown, at?: number): void {
-    if (this.upstream) return;
-    const key = `${rtype}\0${id}`;
-    let next: string | undefined;
-    const mountOf = this.collections.get(rtype)?.cfg.mountOf;
-    if (doc !== undefined && mountOf) {
-      let m: { home: string; root: { rtype: string; id: string } } | null =
-        null;
-      try {
-        m = mountOf(doc as never);
-      } catch {
-        m = null;
-      }
-      if (m && m.home !== this.id && this.isOwnHome(rtype, id))
-        next = shareIdFor(m.home, m.root.id);
-    }
-    const prev = this.mountShare.get(key);
-    const time = this.mountTimes.get(key);
-    const was = time && { share: time.share, at: time.at };
-    if (next !== undefined && time?.share !== next) {
-      // Without a time it is a write taken back: what it mounted before it.
-      if (at !== undefined) this.mountTimes.set(key, { share: next, at, was });
-      else if (time?.was?.share === next) this.mountTimes.set(key, time.was);
-    } else if (at !== undefined && next !== undefined && prev === undefined)
-      this.mountTimes.set(key, { share: next, at, was });
-    if (prev === next) return;
-    if (prev !== undefined) {
-      const set = this.mountsByShare.get(prev);
-      set?.delete(key);
-      if (set && !set.size) this.mountsByShare.delete(prev);
-      this.shareDue(prev);
-    }
-    if (next !== undefined) {
-      this.mountShare.set(key, next);
-      let set = this.mountsByShare.get(next);
-      if (!set) this.mountsByShare.set(next, (set = new Set()));
-      set.add(key);
-      this.shareDue(next);
-    } else this.mountShare.delete(key);
-  }
-
-  /** PeerCore: since when a document of this peer's home mounts what it
-   *  mounts (see `mountOf`), if known. */
-  mountedAt(rtype: string, id: string): number | undefined {
-    const key = `${rtype}\0${id}`;
-    const time = this.mountTimes.get(key);
-    return time?.share === this.mountShare.get(key) ? time?.at : undefined;
-  }
-
-  /** Bring share `id` in line (see reconcileShare) — now, or once the set
-   *  being applied is in, so a refused set opens and closes nothing. */
-  shareDue(id: string): void {
-    if (this.upstream) return;
-    this.sharesDue.add(id);
-    this.flushShares();
-  }
-
-  flushShares(): void {
-    if (this.flushingShares || this.currentSet || this.heldNotes) return;
-    this.flushingShares = true;
-    try {
-      while (this.sharesDue.size) {
-        const id = this.sharesDue.values().next().value as string;
-        this.sharesDue.delete(id);
-        this.reconcileShare(id);
-      }
-    } finally {
-      this.flushingShares = false;
-    }
-  }
-
-  /** A share subscribes while it is held here, at least one mount of this
-   *  peer's own home points at it and its root is not a home (Decided: the
-   *  share subscribes lazily). With no mount left the interest ends, which
-   *  forgets the cache and tells this peer's subscribers (forgetUncovered).
-   *  A share's `link` follows the link to its home. */
-  reconcileShare(id: string): void {
-    if (this.upstream) return;
-    const share = this.shareDoc(id);
-    if (share && share.holder === this.id) {
-      const link = this.links.has(share.home) ? 'up' : 'down';
-      if (share.link !== link)
-        this.collection(SHARE_RTYPE).update(
-          id,
-          { link },
-          { undo: false }
-        );
-    }
-    // (A stored grant may name a type the app has dropped since.)
-    const types = (share?.types ?? []).filter((t) => this.collections.has(t));
-    const want =
-      share !== undefined &&
-      share.holder === this.id &&
-      share.root.rtype !== HOME_RTYPE &&
-      this.collections.has(share.root.rtype) &&
-      types.length > 0 &&
-      (this.mountsByShare.get(id)?.size ?? 0) > 0;
-    const had = this.shareInterests.get(id);
-    const same =
-      had !== undefined &&
-      share !== undefined &&
-      had.sub.root?.id === share.root.id &&
-      had.sub.types.length === types.length &&
-      had.sub.types.every((t) => types.includes(t));
-    if (want && !same) {
-      // The new interest first, so ending the old one forgets nothing the
-      // new one still selects.
-      const interest = this.newInterest({
-        root: { rtype: share.root.rtype, id: share.root.id },
-        types,
-      });
-      interest.share = id;
-      this.interests.set(interest.id, interest);
-      this.shareInterests.set(id, interest);
-      this.reconcileInterest(interest);
-    } else if (!want) this.shareInterests.delete(id);
-    if (had && (!want || !same)) had.handle.unsubscribe();
-  }
-
   /** Why this peer can't issue `g`, if it can't. `was`: the grant it changes,
    *  which may name types the app has dropped since. */
   grantRefusal(
@@ -3799,69 +3001,6 @@ export class Core {
         (g.narrows === undefined &&
           grantWithin(g, held, (h) => this.descFor(h)))
     );
-  }
-
-  /** Offers: the grants another server issued us ('yours', to us or to
-   *  everyone, narrowing nothing). One share document per (issuer, root),
-   *  created, updated and removed to match the delivery (Decided: a grant
-   *  delivered from another home is an offer; withdrawn, its share goes).
-   *  Local writes, off the undo stack, as one set. */
-  syncShares(sender: string, grants: DeliveredGrant[]): void {
-    if (this.upstream || sender === this.id || isClientParticipant(sender))
-      return;
-    const want = new Map<string, ShareDoc>();
-    for (const g of grants) {
-      if (g.kind !== 'yours' || g.issuer !== sender) continue;
-      if (g.narrows !== undefined) continue;
-      if (g.grantee !== this.id && g.grantee !== '*') continue;
-      const id = shareIdFor(sender, g.root.id);
-      let share = want.get(id);
-      if (!share) {
-        share = {
-          id,
-          holder: this.id,
-          home: sender,
-          root: { rtype: g.root.rtype, id: g.root.id },
-          types: [],
-          rights: {},
-          grants: [],
-          link: this.links.has(sender) ? 'up' : 'down',
-        };
-        want.set(id, share);
-      }
-      for (const t of g.types)
-        if (!share.types.includes(t)) share.types.push(t);
-      if (g.rights.create) share.rights.create = true;
-      if (g.rights.delete) share.rights.delete = true;
-      for (const r of ['read', 'update'] as const) {
-        const [had, more] = [share.rights[r], g.rights[r]];
-        if (Array.isArray(had) && Array.isArray(more))
-          share.rights[r] = [...new Set([...had, ...more])].sort();
-        else if (more && had !== true)
-          share.rights[r] = Array.isArray(more) ? [...more].sort() : true;
-      }
-      const { kind: _kind, ...grant } = g;
-      share.grants.push(grant);
-    }
-    for (const share of want.values()) {
-      share.grants.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
-      const offer = share.grants.find((g) => g.offer)?.offer;
-      if (offer) share.offer = offer;
-    }
-    const col = this.collection(SHARE_RTYPE);
-    const gone = col
-      .all()
-      .filter(
-        (d) => d.home === sender && d.holder === this.id && !want.has(d.id)
-      );
-    const changed = [...want.values()].filter(
-      (d) => !deepEqual(col.get(d.id), d)
-    );
-    if (!gone.length && !changed.length) return;
-    this.batch(() => {
-      for (const d of gone) col.remove(d.id, { undo: false });
-      for (const d of changed) col.set(d.id, '', d, { undo: false });
-    });
   }
 
   noteRemoved(id: string, chain: string[]): void {
@@ -3937,7 +3076,7 @@ export class Core {
     const rtype = this.index.rtypeOf(id);
     if (rtype !== undefined) this.unitsShift(id);
     this.index.remove(id);
-    if (rtype === SHARE_RTYPE) this.shareGone(id);
+    if (rtype === SHARE_RTYPE) this.sharing.shareGone(id);
     this.mail?.changed();
   }
 
@@ -4063,38 +3202,6 @@ export class Core {
     return { data: validated, corrected: true };
   }
 
-  /** Translate the collection's declared clock fields in incoming data from
-   *  the sender's clock onto ours. Applied per hop, so data on a link is
-   *  always in its sender's clock. */
-  localizeClocks(
-    col: AnyCollection,
-    path: string | undefined,
-    data: unknown,
-    senderId: string,
-    /** Puts them on the sender's clock first (`OpEnvelope.skew`). */
-    skew = 0
-  ): unknown {
-    const fields = col.cfg.clockFields;
-    if (!fields?.length || data === null || typeof data !== 'object') {
-      if (fields?.includes(path ?? '') && typeof data === 'number')
-        return Math.round(this.toLocalTime(senderId, data + skew));
-      return data;
-    }
-    if (path) return data; // a nested branch: clock fields are top-level
-    if (Array.isArray(data)) // op 'fields'
-      return data.map((w: FieldWrite) => ({
-        ...w,
-        value: this.localizeClocks(col, w.path, w.value, senderId, skew),
-      }));
-    let out = data as Record<string, unknown>;
-    for (const f of fields) {
-      const v = out[f];
-      if (typeof v === 'number')
-        out = { ...out, [f]: Math.round(this.toLocalTime(senderId, v + skew)) };
-    }
-    return out;
-  }
-
   // --- grant knowledge ------------------------------------------------------------------
   //
   // A peer knows the grants it issued (`grantStore`) and the grants delivered
@@ -4180,7 +3287,7 @@ export class Core {
    *  its own participants. What was shared with a server is not shared on
    *  (Decided: no re-sharing). */
   descFor(g: Grant): IsDescendant {
-    if (!this.shareRoots.size) return this.isDescendantOrWas;
+    if (!this.sharing.shareRoots.size) return this.isDescendantOrWas;
     return (rtype, childId, ancestorId) =>
       this.isDescendantOrWas(rtype, childId, ancestorId) &&
       this.sharesBetween(childId, ancestorId).every(
@@ -4198,7 +3305,7 @@ export class Core {
       if (a === ancestorId || seen.has(a)) return false;
       seen.add(a);
       if (this.index.rtypeOf(a) === SHARE_RTYPE) {
-        const share = this.shareDoc(a);
+        const share = this.sharing.shareDoc(a);
         if (share) out.push(share.holder);
       }
       return true;
@@ -4382,7 +3489,7 @@ export class Core {
       if (!p) return undefined;
       if (p.rtype === HOME_RTYPE) return p.id;
       if (p.rtype === SHARE_RTYPE) {
-        const share = this.shareDoc(p.id);
+        const share = this.sharing.shareDoc(p.id);
         if (share) return share.home;
       }
       cur = p.id;
@@ -4443,7 +3550,7 @@ export class Core {
     for (const a of ancestors) {
       const t = this.index.rtypeOf(a);
       if (t === SHARE_RTYPE) {
-        const share = this.shareDoc(a);
+        const share = this.sharing.shareDoc(a);
         if (share) return share.home;
       }
       if (t !== undefined) return this.homeOf(t, a);
@@ -4824,7 +3931,7 @@ export class Core {
 
   /** What document `id`, which this peer doesn't hold, sits under. */
   aboveUnheld(id: string): NodeRef | undefined {
-    const share = this.shareByRoot.get(id);
+    const share = this.sharing.shareByRoot.get(id);
     return share !== undefined
       ? { rtype: SHARE_RTYPE, id: share }
       : (this.unitsAbove.get(id) ?? this.hiddenAbove.get(id));
@@ -5493,12 +4600,6 @@ export class Core {
     return due;
   }
 
-  /** The id of the grant a server issues its own tabs under a grant `g`
-   *  another server issued it (see `narrowForTabs`). */
-  static viaId(g: Grant): string {
-    return 'via:' + g.issuer + ':' + g.id;
-  }
-
   /** A server keeps, for each grant another server `sender` issued it, a
    *  grant of the same scope to its own tabs that narrows it. That keeps "a
    *  grant to a server covers its participants" true under chain checking:
@@ -5524,8 +4625,8 @@ export class Core {
       if (g.kind !== 'yours' || g.issuer !== sender || g.grantee !== this.id)
         continue;
       if (narrowedByApp.has(g.id)) continue;
-      want.set(Core.viaId(g), {
-        id: Core.viaId(g),
+      want.set(viaId(g), {
+        id: viaId(g),
         grantee: this.id,
         root: g.root,
         types: g.types,
@@ -5584,7 +4685,7 @@ export class Core {
     // Forgotten while the share documents still place what is forgotten,
     // so our tabs are told (DropMsg) before a withdrawn share goes.
     if (before.length) this.forgetUnreadable(before);
-    this.syncShares(senderId, grants);
+    this.sharing.syncShares(senderId, grants);
   }
 
   /** The read grants in `old` that `next` no longer gives in full: gone, or
@@ -5828,7 +4929,7 @@ export class Core {
       : this.partFor(batch, col, w);
     if ('refused' in to) return done({ status: 'rejected', reason: to.refused });
     const { part, lost } = to;
-    if (this.replaying?.entry) part.replayed.add(this.replaying.entry);
+    if (this.history.replaying?.entry) part.replayed.add(this.history.replaying.entry);
     this.currentSet = part;
     try {
       const h = this.writeInSet(col, ch, w, meta);
@@ -6035,7 +5136,7 @@ export class Core {
       // Undoing a revoke would grant again, unseen.
       col.rtype !== GRANT_RTYPE &&
       !w.partOf &&
-      this.replayMode === 'none' &&
+      this.history.replayMode === 'none' &&
       guarded;
     // Saving a document creates it, as far as undo goes.
     const before =
@@ -6234,7 +5335,7 @@ export class Core {
     this.links.set(peerId, link);
     this.batchGrants(() => this.pinKeys());
     this.warnOtherKey(peerId);
-    this.startClockSync(peerId);
+    this.timing.startClockSync(peerId);
     this.keysSent.delete(peerId);
     if (this.isOwnParticipant(peerId)) this.stateKey(peerId);
     this.sendKeys();
@@ -6244,7 +5345,7 @@ export class Core {
     this.announceLinks();
     this.reconcileInterests();
     this.linkChanged(peerId);
-    this.mailLink(peerId, true);
+    this.mailing.mailLink(peerId, true);
     this.blobService.peerLinked(peerId);
     this.notifyStatus();
   }
@@ -6256,7 +5357,7 @@ export class Core {
     if (this.upstream) return;
     for (const share of this.collection(SHARE_RTYPE).all())
       if (share.home === peer && share.holder === this.id)
-        this.shareDue(share.id);
+        this.sharing.shareDue(share.id);
   }
 
   /** Tell our server which participants we get data from directly (see
@@ -6300,7 +5401,7 @@ export class Core {
     if (this.rosters.delete(peerId) && peerId === this.upstream)
       this.notifyWanted();
     this.sendRosters();
-    this.stopClockSync(peerId);
+    this.timing.stopClockSync(peerId);
     this.blobService.peerGone(peerId);
     for (const leg of [...this.outSubs.values()])
       if (leg.peer === peerId) this.dropLeg(leg, false);
@@ -6312,7 +5413,7 @@ export class Core {
     this.announceLinks();
     this.reconcileInterests();
     this.linkChanged(peerId);
-    this.mailLink(peerId, false);
+    this.mailing.mailLink(peerId, false);
     this.notifyStatus();
   }
 
@@ -6440,7 +5541,7 @@ export class Core {
         if (this.routes.isSibling(senderId)) return;
         return this.handleAck(senderId, msg);
       case 'mail':
-        return this.handleMail(senderId, msg);
+        return this.mailing.handleMail(senderId, msg);
       case 'ping':
         // Answer immediately — any handling delay inflates the rtt estimate.
         return this.sendTo(senderId, {
@@ -6450,7 +5551,7 @@ export class Core {
           tRemote: this.now(),
         });
       case 'pong':
-        return this.handlePong(senderId, msg);
+        return this.timing.handlePong(senderId, msg);
     }
   }
 
@@ -6748,7 +5849,7 @@ export class Core {
       for (const note of notes) this.notifyLater(note);
       for (const f of after) this.runAfter(f);
       this.flushGrants();
-      this.flushShares();
+      this.sharing.flushShares();
     }
   }
 
@@ -7001,7 +6102,7 @@ export class Core {
         const data: UnsaveRequest = {
           ...env.data,
           writes: col.cfg.clockFields
-            ? (this.localizeClocks(
+            ? (this.timing.localizeClocks(
                 col,
                 undefined,
                 env.data.writes,
@@ -7074,7 +6175,7 @@ export class Core {
       if (col.cfg.clockFields && env.data !== undefined)
         env = {
           ...env,
-          data: this.localizeClocks(
+          data: this.timing.localizeClocks(
             col,
             env.path,
             env.data,
@@ -7613,7 +6714,7 @@ export class Core {
     this.asSent.set(env, {
       ...arrived,
       skew: col.cfg.clockFields
-        ? this.toLocalTime(senderId, arrived.skew ?? 0)
+        ? this.timing.toLocalTime(senderId, arrived.skew ?? 0)
         : undefined,
     });
   }
@@ -8241,7 +7342,7 @@ export class Core {
       }
       const at = d.at!;
       let data = col.cfg.clockFields
-        ? this.localizeClocks(col, undefined, d.doc, senderId)
+        ? this.timing.localizeClocks(col, undefined, d.doc, senderId)
         : d.doc;
       // A snapshot is its source's state, not a write this peer decides
       // (inferred: `decides` is false for snapshot documents).
@@ -8902,7 +8003,7 @@ export class Core {
       if (!msg.lost) this.forgetLoose(p);
       // What this peer writes elsewhere is told once it is in.
       for (const e of [p, ...(p.carried ?? [])]) this.tellStanding(e.col, e.id);
-      if (p.undo && !msg.lost) this.pushUndo(p.undo, p.undoGroup);
+      if (p.undo && !msg.lost) this.history.pushUndo(p.undo, p.undoGroup);
       this.settleOwed(p);
       p.resolve({ status: 'acked' });
       return;
@@ -8911,7 +8012,7 @@ export class Core {
     if (msg.value !== undefined && p.col.cfg.clockFields)
       msg = {
         ...msg,
-        value: this.localizeClocks(p.col, undefined, msg.value, senderId),
+        value: this.timing.localizeClocks(p.col, undefined, msg.value, senderId),
       };
     if (msg.status === 'corrected') {
       // A correction carries the whole corrected document, whatever shape
@@ -8923,7 +8024,7 @@ export class Core {
       if (p.undo) {
         p.undo.after = p.col.replica.raw(p.id);
         p.undo.to = this.spotOf(p.col.rtype, p.id);
-        this.pushUndo(p.undo, p.undoGroup);
+        this.history.pushUndo(p.undo, p.undoGroup);
       }
       this.settleOwed(p);
       p.resolve({ status: 'corrected', value: msg.value });
@@ -8935,7 +8036,7 @@ export class Core {
     this.converge(senderId, p.col, p.id, msg);
     tell();
     this.settleOwed();
-    if (p.replays) this.replayRefused(p.replays);
+    if (p.replays) this.history.replayRefused(p.replays);
     p.resolve({
       status: 'rejected',
       reason: msg.reason ?? 'rejected',
@@ -8950,7 +8051,7 @@ export class Core {
     if (msg.value !== undefined && col.cfg.clockFields)
       msg = {
         ...msg,
-        value: this.localizeClocks(col, undefined, msg.value, from),
+        value: this.timing.localizeClocks(col, undefined, msg.value, from),
       };
     if (msg.status === 'acked') {
       if (
@@ -9042,7 +8143,7 @@ export class Core {
     this.pendingAcks.delete(opId);
     this.takeBack(p)();
     this.settleOwed();
-    if (p.replays) this.replayRefused(p.replays);
+    if (p.replays) this.history.replayRefused(p.replays);
     p.resolve({ status: 'reverted' });
     // The ack may only be late (a slow decider, a busy link): keep the write
     // for a while so a late verdict still converges us (handleLateAck).
@@ -9080,7 +8181,7 @@ export class Core {
     if (msg.value !== undefined && e.col.cfg.clockFields)
       msg = {
         ...msg,
-        value: this.localizeClocks(e.col, undefined, msg.value, senderId),
+        value: this.timing.localizeClocks(e.col, undefined, msg.value, senderId),
       };
     this.converge(senderId, e.col, e.id, msg);
     this.restate(e.col, e.id);
@@ -9286,7 +8387,7 @@ export class Core {
     moved?.(restored);
     if (!col.replica.has(id)) this.yieldMovesInto(id);
     this.flushGrants();
-    this.flushShares();
+    this.sharing.flushShares();
   }
 
   // --- layers ----------------------------------------------------------------------------------
@@ -9485,7 +8586,7 @@ export class Core {
     }
     let writes = env.data as LayerWrite[];
     if (col.cfg.clockFields)
-      writes = this.localizeClocks(
+      writes = this.timing.localizeClocks(
         col,
         undefined,
         writes,
@@ -9548,7 +8649,7 @@ export class Core {
     if (col.cfg.clockFields)
       env = {
         ...env,
-        data: this.localizeClocks(
+        data: this.timing.localizeClocks(
           col,
           env.path,
           env.data,
@@ -9782,7 +8883,7 @@ export class Core {
     for (const [ch, sent] of Object.entries(got)) {
       const props = this.channels.get(ch);
       if (!props || props.local || !col.order.has(ch) || !sent.length) continue;
-      let writes = this.localizeClocks(
+      let writes = this.timing.localizeClocks(
         col,
         undefined,
         sent,
@@ -10709,200 +9810,6 @@ export class Core {
         return c;
       }
     return undefined;
-  }
-
-  // --- mailboxes (mailbox.ts) ------------------------------------------------------------
-
-  readonly mailboxes: MailboxApi = {
-    create: (which: string | ModelClass, opts: MailboxOptions = {}) => {
-      const type = this.messageType(which);
-      const channels = this.models.get(type)!.channels!;
-      const channel = channelName(opts.channel ?? channels[0]);
-      const id = opts.id ?? uuid();
-      const { quiet } = opts;
-      const ms =
-        opts.timeoutMs ??
-        (this.channels.get(channel)?.persisted ? Infinity : MAIL_TIMEOUT_MS);
-      const timeoutMs = ms === Infinity ? null : ms;
-      const doc: MailboxDoc = { id, type, channel, timeoutMs };
-      const col = this.collection(MAILBOX_RTYPE) as Collection<any>;
-      const had = col.replica.raw(id) as MailboxDoc | undefined;
-      const same =
-        had && had.type === type && had.channel === channel;
-      const { ack } =
-        same && had.timeoutMs === timeoutMs
-          ? done({ status: 'acked' })
-          : same
-            ? col.set(id, 'timeoutMs', timeoutMs, { undo: false, quiet })
-            : had
-              ? this.refuseWrite(
-                  MAILBOX_RTYPE,
-                  { op: 'upsert', id, channel: 'committed', quiet },
-                  `id-in-use: mailbox '${id}' is for '${had.type}' on '${had.channel}'`
-                )
-              : col.create(doc, { parent: opts.parent, undo: false, quiet });
-      return { ...this.mail.open(type, id), ack };
-    },
-    open: (which: string | ModelClass, id: string, opts?: { home?: string }) =>
-      this.mail.open(this.messageType(which), id, opts?.home),
-  };
-
-  messageType(which: string | ModelClass): string {
-    const type = typeof which === 'string' ? which : modelOf(which).rtype;
-    if (!this.models.get(type)?.message)
-      throw new Error(`'${type}' is no type of messages declared in models`);
-    return type;
-  }
-
-  openMail(): Mailboxes {
-    const col = this.collection(MAILBOX_RTYPE) as AnyCollection;
-    const peer = this;
-    const mail = new Mailboxes({
-      id: this.id,
-      now: () => this.now(),
-      stamp: () => this.clock.tick(),
-      send: (msg) => this.sendMail(msg),
-      reaches: (who) => this.mailHop(who) !== undefined,
-      doc: (id) => col.replica.raw(id) as MailboxDoc | undefined,
-      load: (id) =>
-        !col.replica.has(id) && this.lazyUnknown(MAILBOX_RTYPE, id)
-          ? this.lazyFind([MAILBOX_RTYPE], id)
-          : undefined,
-      homeOf: (id) => {
-        const d = this.deciderFor(col, id);
-        return d === 'self' ? this.id : d;
-      },
-      channel: (name) => this.channels.get(name),
-      model: (type) => {
-        const m = this.models.get(type);
-        return m?.message ? m : undefined;
-      },
-      get documents() {
-        return peer.replicaView;
-      },
-      mayRead: (who, type, box) =>
-        this.allows(this.grantsFor(who), type, box, 'read'),
-      maySend: (who, type, box, id) => this.canCreate(who, type, id, box),
-      sign: (msg) => this.signer.signMail(msg),
-      unproven: (msg) => {
-        const { from, body } = msg;
-        if (body.k !== 'send' || typeof body.sig !== 'string') return 'unsigned';
-        const keys = this.keyRing.of(from, body.v.t);
-        if (!keys.length) return `unknown-key: '${from}'`;
-        return this.signer.verifyMail(msg, keys) ? undefined : 'bad-signature';
-      },
-      store: this.cfg.mailStore,
-      watch: (h, w) => this.watch(h, w),
-      warnAt: this.cfg.mailWarnAt ?? MAIL_WARN_AT,
-      ackTimeoutMs: this.cfg.ackTimeoutMs ?? 4000,
-    });
-    col.observe('**', (c: AppliedChange<any>) => {
-      if (c.op === 'remove' && !c.dropped) mail.removed(c.id);
-      else mail.changed();
-    });
-    return mail;
-  }
-
-  /** Saved documents whose home isn't known (yet), for `noteBlobs`. */
-  readonly homeless = new Set<string>();
-
-  /** PeerCore: keeps the blobs that saved documents of our home refer to. */
-  noteChanged(rtype: string, c: AppliedChange<any>): void {
-    const col = this.collections.get(rtype);
-    if (!col?.stores || c.op === 'layer') return;
-    this.noteBlobs(rtype, c.id);
-    // What was loaded before what it is in.
-    if (this.homeless.size && c.doc !== undefined)
-      for (const id of this.index.subtree(c.id))
-        if (this.homeless.has(id)) this.placedAtLast(this.index.rtypeOf(id)!, id);
-  }
-
-  /** What document `id` is in has come: taps hear of it again, now that they
-   *  can be told whose it is. */
-  placedAtLast(rtype: string, id: string): void {
-    this.noteBlobs(rtype, id);
-    if (this.homeless.has(id)) return;
-    const col = this.collections.get(rtype)!;
-    if (col.replica.has(id)) this.tellStanding(col, id);
-  }
-
-  noteBlobs(rtype: string, id: string): void {
-    const col = this.collections.get(rtype)!;
-    const saved = col.replica.has(id) && col.isSaved(id);
-    const home = saved ? this.homeKey(rtype, id) : undefined;
-    if (saved && home === undefined) this.homeless.add(id);
-    else this.homeless.delete(id);
-    const bodies = [...(this.removedBodies.get(id) ?? [])].map((d) => d.doc);
-    if (saved && home === this.id) bodies.push(col.replica.raw(id));
-    this.blobService.noteDoc({ rtype, id }, bodies);
-  }
-
-  /** Where a message to or from a mailbox goes next: between two tabs, always
-   *  through their server. */
-  mailHop(to: string, exclude?: string): string | undefined {
-    for (const c of [to, participantServer(to), this.upstream])
-      if (
-        c &&
-        c !== exclude &&
-        c !== this.id &&
-        this.links.has(c) &&
-        !this.routes.isSibling(c)
-      )
-        return c;
-    return undefined;
-  }
-
-  sendMail(msg: MailMsg, from?: string): boolean {
-    const hop = this.mailHop(msg.to, from);
-    if (hop === undefined) return false;
-    this.transmit(hop, msg, isLossyMail(msg));
-    return true;
-  }
-
-  handleMail(senderId: string, msg: MailMsg): void {
-    const { to, from, box, body } = msg;
-    if (!soundMail(msg)) {
-      console.warn(`[mesh] dropped a malformed 'mail' from ${senderId}`);
-      return;
-    }
-    // A participant speaks for itself, its server and ours pass it on.
-    if (from === this.id) return;
-    if (this.routes.isSibling(senderId)) return;
-    if (
-      senderId !== from &&
-      senderId !== participantServer(from) &&
-      senderId !== this.upstream
-    )
-      return;
-    this.blobService.noteIngress(senderId, msg);
-    const skew = msg.skew ?? 0;
-    if (to === this.id)
-      return this.mail.receive(msg, (t) => this.toLocalTime(senderId, t + skew));
-    // Between: only for our own participants.
-    if (!this.isOwnParticipant(from) && !this.isOwnParticipant(to)) return;
-    if (body.k === 'sub') this.mailRelay.note(to, from);
-    // (After a sleep, the timer that renews its key may not have run yet.)
-    if (body.k === 'send' && this.isOwnParticipant(from) && this.stateKey(from))
-      this.sendKeys();
-    if (this.sendMail({ ...msg, skew: this.toLocalTime(senderId, skew) }, senderId))
-      return;
-    const back: MailBody | undefined =
-      body.k === 'send'
-        ? { k: 'sent', id: body.id, reason: 'unreachable' }
-        : body.k === 'sub'
-          ? { k: 'off' }
-          : undefined;
-    if (back) this.sendMail({ t: 'mail', to: from, from: to, box, body: back });
-  }
-
-  mailLink(peer: string, up: boolean): void {
-    if (this.routes.isSibling(peer)) return;
-    if (up) this.mail.linkUp();
-    else this.mail.linkDown();
-    this.mailRelay.link(
-      up,
-      (who) => who === peer || participantServer(who) === peer
-    );
   }
 
   /** Drop the subscriptions no grant covers any more, and send the others a

@@ -352,3 +352,14 @@ export function wholeWrites(
 export function isObject(x: unknown): x is Record<string, unknown> {
   return typeof x === 'object' && x !== null && !Array.isArray(x);
 }
+
+/** The id of the grant a participant issues its server on its home. */
+export function homeGrantId(peerId: string): string {
+  return 'home:' + peerId;
+}
+
+/** The id of the grant a server issues its own tabs under a grant `g`
+ *  another server issued it (see `narrowForTabs`). */
+export function viaId(g: Grant): string {
+  return 'via:' + g.issuer + ':' + g.id;
+}

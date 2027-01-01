@@ -733,8 +733,8 @@ describe('order', () => {
     await w.settle();
     // S holds the next one back as the direct link comes up.
     const late: [string, MailMsg][] = [];
-    const pass = (s as any).core.handleMail.bind((s as any).core);
-    (s as any).core.handleMail = (from: string, m: MailMsg) =>
+    const pass = (s as any).core.mailing.handleMail.bind((s as any).core.mailing);
+    (s as any).core.mailing.handleMail = (from: string, m: MailMsg) =>
       m.body.k === 'mail' ? void late.push([from, m]) : pass(from, m);
     void send(h, 2);
     await w.settle();
