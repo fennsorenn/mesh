@@ -33,7 +33,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
 | Storage adapters (0.4, M9): optional package for peers that store their tree in SQLite or PostgreSQL; one JSON table (`/json`) or a table per type (`/typed`) | `@fennsorenn/mesh-storage` | implemented (on `dev`, unreleased) | [modules/mesh-storage.md](modules/mesh-storage.md); [the core's side](modules/mesh.md#what-the-core-offers-a-storage) |
-| Repair by comparison (0.4, M11): linked peers compare hashes of what they hold, on reconnect and when a link goes quiet, and send only what differs | `@fennsorenn/mesh` | WIP (on `feature/mesh-0.4-converge`, nothing built yet) | [modules/mesh.md](modules/mesh.md#repair-by-comparison-wip) |
+| Repair by comparison (0.4, M11): linked peers compare hashes of what they hold, on reconnect and when documents were quiet after changes, and send only what differs (`compareAfterMs`, `peer.comparisons`) | `@fennsorenn/mesh` | implemented (on `feature/mesh-0.4-converge`, not merged) | [modules/mesh.md](modules/mesh.md#repair-by-comparison) |
 | Residency (on-demand loading / eviction) | — | not in the code since 4f4fa8b (history: dev c02a378); superseded by lazy types | [plans/on-demand-loading.md](plans/on-demand-loading.md) |
 | Per-document revision history | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/versioning.md](plans/versioning.md) |
 | TURN detection | — | not in the code since 4f4fa8b (history: dev c02a378) | [plans/sibling-direct-links.md](plans/sibling-direct-links.md) |
@@ -44,6 +44,8 @@ Plan for 0.4: `dev-notes/plans/mesh-0.4-implementation.md` in the vspark repo, b
 
 - Every participant runs a `MeshPeer` with an in-memory `Replica` per collection.
   Writes apply locally, fan out over links, and converge by per-path HLC LWW.
+  What a lost or crossing message leaves different, linked peers find by comparing
+  hashes, and the source of the subscription sends it again.
 - Every peer has a `home` document; every document hangs off a home, directly
   or through its ancestors. The mesh keeps where each document sits (parent and
   sibling order), with its own stamp; apps give it at `create` and `move` and

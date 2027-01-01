@@ -25,9 +25,9 @@ a layer of a document. See [Channels and layers](#channels-and-layers).
 a package of their own, and what the core tells and asks them. See [Storage
 adapters](#storage-adapters).
 
-**0.4, phase M11 (WIP, on `feature/mesh-0.4-converge`):** linked peers compare what
-they hold and repair what differs. Nothing is built yet. See [Repair by
-comparison](#repair-by-comparison-wip).
+**0.4, phase M11 (on `feature/mesh-0.4-converge`, not merged yet):** linked peers
+compare what they hold and repair what differs. See [Repair by
+comparison](#repair-by-comparison).
 
 A **schema-agnostic in-memory replicated store** with a symmetric read/write API
 on every peer (browser tab or server), HLC last-write-wins convergence per path,
@@ -813,7 +813,8 @@ displayName?, keys? }` and `signatures` (see [Signed writes](#signed-writes)), `
 fields](#clock-fields)), `now` (the wall-clock source; it drives both the
 peer-clock sampler and the HLC write stamps, so a test can give a peer a skewed
 clock), `loader`, `unloadIdleMs` (see [Lazy loading](#lazy-loading)),
-`unitIdleMs` (see [Units](#units)), `undo { depth, policy, keepRemoved }`, `blobStore`, `maxBlobBytes`, `hasher` (see
+`unitIdleMs` (see [Units](#units)), `compareAfterMs` (see [Repair by
+comparison](#repair-by-comparison)), `undo { depth, policy, keepRemoved }`, `blobStore`, `maxBlobBytes`, `hasher` (see
 [Blobs](#blobs)), and `commitSet` (see [Sending a
 set](#sending-a-set-batch-txscope)).
 
@@ -914,6 +915,9 @@ it for free, collaboration-safe by construction.
   other, with `replay: 'undo'` or `'redo'` (see [Write outcomes are
   visible](#write-outcomes-are-visible)). A step the policy skips at once is not
   reported: `undo()` returns false.
+- **An undo (or redo) that times out** is treated the same: its part goes from the
+  step, so nothing is left to redo (`expirePending` → `replayRefused`). A late ack
+  applies the write again, but doesn't bring the step back.
 - **API:** `undo()`, `redo()`, `canUndo()`, `canRedo()`, `undoStatus()`,
   `clearUndoHistory()`, `onUndoChange(cb)`, `recordUndoStep(step)`. Test
   matrix in `packages/mesh/test/undo.test.ts`.
@@ -1059,9 +1063,10 @@ home, a `drop` to subscribers for documents (`writersGone`, `dropGone`,
 
 The writer, and every peer on its side of the broken link, keeps them whatever a
 snapshot says (`outlives`) and sends them again once the link is back
-(`sendAgain`). So a runtime value also survives a restart of the home. A server
-sends its own and its tabs' again, and signs both itself (see [Signed
-writes](#signed-writes)).
+(`sendAgain`). If a comparison shows that the other side still lacks them after
+that, they go (see [Repair by comparison](#repair-by-comparison)). So a runtime
+value also survives a restart of the home. A server sends its own and its tabs'
+again, and signs both itself (see [Signed writes](#signed-writes)).
 
 A saved document can't sit below one that goes with its creator (`parent-ends`,
 see [Placement](#placement)). Without the flag, values and documents stay.
@@ -1472,6 +1477,10 @@ What the receiver does with what the snapshot lacks, and with its own
 tombstones there, depends on whether the sender answers for that part
 completely: see the next section.
 
+A subscriber that comes back over a new link and still holds documents mostly gets
+no full snapshot, but a hash to compare: see [Repair by
+comparison](#repair-by-comparison).
+
 ### Caches follow their subscriptions
 
 **Decided** (user, 2026-12-23; phase 4, from the review notes' "everywhere else
@@ -1557,7 +1566,8 @@ A document is **kept** whatever the snapshot says when:
 - it is based on a `local` channel, or on one with `endsWithWriter` and didn't
   come from the sender of the snapshot (`outlives`): only this side of the link
   knows it, and sends it again (see [What ends with its
-  writer](#what-ends-with-its-writer)). It goes only if something above it goes.
+  writer](#what-ends-with-its-writer)). It goes only if something above it goes,
+  or if the snapshot is the answer to a comparison and it was sent again before.
 
 The layers of a document in the snapshot follow the same rule (`takeLayers`):
 values the sender doesn't have go, unless they were written here since the leg's
@@ -1605,6 +1615,14 @@ except by a drop marked `refused`.
 is forgotten unless this peer keeps it or another interest selects it and a
 received read grant covers it. It forgets exactly what the subscription
 selected; it doesn't expand to subtrees (*inferred*).
+
+<a id="known-gap-late-write-after-unmount"></a>
+**A late write after an unsubscribe** (`forgetLate`). What the source sent before it
+knew of the `unsub` still arrives. So a ping goes out right after the `unsub`. Its pong
+comes after all of that. Then, and after the loads that were queued for that peer, what
+the subscription selected is forgotten once more, along with documents that sit below
+nothing. What this peer keeps, or another subscription covers, stays. Tests: "crosses
+the last unmount" in `shares.test.ts`, seed 115 of `mesh-storage`'s `fuzz.test.ts`.
 
 **Grant loss** (`handleGrants` → `forgetUnreadable`). On a grant delivery over
 a live link, the documents that were readable through that peer's old grants
@@ -2689,14 +2707,19 @@ these go through one private primitive, `forgetDocs`, described under [Caches
 follow their subscriptions](#caches-follow-their-subscriptions). Observers and
 taps see a `remove` with `dropped: true`.
 
-The old eviction had two known limits. The first, a write from the home already on its
-way when the subscription ended, is confirmed under the cache rule: see [the known
-gap](#known-gap-late-write-after-unmount). The second, a tab not linked at the moment of
-the drop, has no test of its own. *Inferred* from the
-code: a tab that is disconnected while its server forgets a cache, and that
-reconnects while that cache's author is offline (or after the server stopped
-caching it), gets no complete scope for those documents from its server and
-keeps its copy until a later snapshot or drop covers it.
+The old eviction had two known limits. The first is closed: a write from the home that
+is already on its way when the subscription ends is forgotten when it has come (see [A
+late write after an unsubscribe](#known-gap-late-write-after-unmount)).
+
+The second still holds in part, and has no test of its own. *Inferred* from the code: a
+tab is disconnected while its server forgets a cache. It reconnects while that cache's
+author is offline, or after the server stopped caching it. The server then answers for
+nothing there, so those documents are in no comparison, and the tab keeps its copy.
+What [comparisons](#repair-by-comparison) change is how it ends: once the server has
+caught up with the author again, it compares with its tabs by itself, and the tab lets
+go of what isn't there. Documents whose parents have gone at the tab are compared in any
+case. If the server never caches that part again, the copy stays until a drop or an
+unsubscribe.
 
 ## Moving and removing subtrees
 
@@ -2862,8 +2885,18 @@ seed with a tab that subscribes to a part of A's home, in every fourth with
 parts that B and its tabs can't see. Each seed runs twice: without layers, and
 with documents that have layers and any base channel. `TWO_FUZZ_LAYERS=1` runs
 only the layered ones, `0` none of them, unset both. A failure prints its
-script: cut it down and add it to `passedOn.test.ts`, or, if it stays open, to
-`divergences.test.ts`.
+script and what was repaired: cut it down and add it to `passedOn.test.ts`.
+
+The peers in these worlds compare what they hold after 6 ms of quiet, and the test
+waits until no comparison is due. It also checks that no kept hash is out of date.
+`compareAfterMs: 0` in `WorldOptions` turns this off, to see what differs without it.
+
+- `divergences.test.ts`: scripts whose peers differ until they compare. Each has to end
+  the same **and** have a repair on record, so a script that no longer diverges is
+  noticed. Whether the writes cross hangs on when the links deliver, so a script is played
+  again (up to 10 times) until they did; every one of these has to end the same.
+- `droppedLinks.test.ts`: 100 random seeds of 60 steps, with and without layers, while
+  the links are cut and restored. Before M11 about 1 in 10 ended with a difference.
 
 ```
 TWO_FUZZ_SEEDS=500 TWO_FUZZ_STEPS=15 pnpm exec vitest run twoServersFuzz
@@ -2874,37 +2907,6 @@ TWO_FUZZ_SEEDS=500 TWO_FUZZ_LAYERS=1 pnpm exec vitest run twoServersFuzz   # onl
 Not covered: a third server, direct links between tabs, subscriptions to some
 types only.
 
-**Known gap** (seed 139 with `TWO_FUZZ_DROPS=ab,bt,aa`): a tab writes on a
-channel without acks while its link is down, and its server's link to the home
-is down too. When the tab reconnects first, its server can't vouch for the
-home's tree yet, so the tab keeps the value, and nobody else ever has it. The
-same with a removal that times out then, of a document the home never got: the
-tab brings it back, alone. It
-goes when the tab's subscription is next answered in full.
-
-**Known gap** (random edits, about 1 run in 900): a write without an ack crosses
-the removal of the node it goes under, or the refusal of the batch it is in.
-Another write brings the document back at the home, and one peer that has just
-let go of it doesn't get it again until its subscription is next answered. Two
-scripts:
-
-```
-s2 below n0; n3 below n1 (B). A#a removes n1, B#u moves s2 below n3, A moves s2 to R: B#u lacks s2.
-B#t in one batch: n23 below n14, s24 after n14; A removes n14; B#t creates s24 again: B and its tabs lack s24.
-```
-
-With layers, about 1 run in 160 at 15 to 60 steps ends with one peer missing or
-keeping one layer value or non-saved document until the next write or snapshot,
-and with links that drop about 1 in 8. `divergences.test.ts` holds the known
-ones as scripts that are expected to fail, for 0.4 M11 ([repair by comparison](#repair-by-comparison-wip)).
-
-**Known gap** (seed 94016 with 15 steps and `TWO_FUZZ_DROPS=ab`; 1 of 480 seeds
-run with link drops): B's tab creates a document without an ack below a node
-while A's removal of that node is on its way, and the link between A and B drops.
-After the reconnect B holds the document below a node that is gone. The same seed
-passes without the drop, and fails the same on the code before M2. Cause not
-investigated.
-
 `batchFuzz.test.ts` makes random batches over two homes, by both servers and a
 tab, with refusals, undo and redo, on a clock the test steps. It checks that each
 home takes all of its part or nothing, and that all peers end up the same:
@@ -2913,62 +2915,111 @@ home takes all of its part or nothing, and that all peers end up the same:
 BATCH_FUZZ_FROM=2001 BATCH_FUZZ_SEEDS=500 BATCH_FUZZ_STEPS=25 pnpm exec vitest run batchFuzz
 ```
 
-**Known gap** (about 1 `batchFuzz` seed in 100, as often as before M7 with batches
-of one home; with taps as often): peers differ after a write that crosses the refusal of what it is
-below. The seeds are a todo in `divergences.test.ts`, for 0.4 M11.
+A batch that crosses the refusal of what it is below leaves peers different until they
+compare. The seeds that showed it run with the default ones (`KNOWN`, `KNOWN_TAPS`),
+unless `BATCH_FUZZ_FROM` is set.
 
-**Known gap** (for 0.4 M11; older than M7): a tab removes document `d`, then
-creates a document of another type with the same id in another home. If the home
-refuses the removal, putting `d` back throws `id-in-use` inside the ack handler,
-and acks are left hanging.
+**Two cases that comparing doesn't cover**, as they aren't differences between peers:
 
-**Known gap** (for 0.4 M11; older than M7): an undo or redo that times out
-(`reverted`) is reported, but its step stays on the other stack, as if it had
-been done: `expirePending` doesn't call `replayRefused`.
+- **The id was taken meanwhile** (`idTaken`). A tab removes document `d`, then creates
+  one of another type with the same id in another home. If the home refuses the removal,
+  `d` is not taken back here: that is logged as `id-in-use`, `d` is forgotten, and the
+  acks arrive as usual. The same holds for a refused set and for the state a home sends.
+  While a peer remembers that it removed a document of its own home, it takes no other
+  home's word on that id (`ownsAgainst`); only a tab's own server may say something.
+- **An unsaved document removed in a batch that was refused already** is gone either way,
+  since it is no part of what the home decides. What sits below it goes along.
 
-<a id="known-gap-late-write-after-unmount"></a>
-**Known gap** (for 0.4 M11; `mesh-storage`'s `fuzz.test.ts`, seed 115): a write from a
-home that is already on its way when the last mount of its share goes stays in this
-server's memory until a restart. A todo in `divergences.test.ts`. It is the first limit
-named under [Dropping a subtree](#dropping-a-subtree-formerly-meshpeerevict).
+### Repair by comparison
 
-### Repair by comparison (WIP)
+<a id="repair-by-comparison-wip"></a>
+0.4, phase M11, built on `feature/mesh-0.4-converge`. Code: `repair.ts` (`Repair`: when
+to compare, what to send again), `newRepair` in `peer.ts` (what it needs of the peer),
+`digest` in `replica.ts` (the hashes). Tests: `repair.test.ts`, and the random ones
+[above](#how-peers-agree-again-after-refused-and-racing-writes).
 
-0.4, phase M11. Nothing is built yet; this is what is **decided** (supervising
-session, 2027-01-01). The phase is to close the known gaps above.
+A message can be lost with a link, or cross the refusal of the write it was about. What
+it left behind would stay different until the next write. So the source of a
+subscription and its subscriber compare hashes, and only what differs is sent again.
 
-- **When.** Two linked peers compare what they hold on reconnect, again once a server
-  has itself caught up with the home, and on a live link once it was quiet after
-  changes (default about 2 s, configurable). Nothing is sent while nothing changes.
-- **How.** One hash per subscription. If it differs, a list of document ids with a
-  short hash each. Then only the documents that differ.
-- **Cost.** The short hash per document is kept and updated on write. The hashes are
-  combined independently of order, so a quiet check doesn't rehash every document.
-  What a receiver may see under partial grants is a filter over them.
-- **What the hash covers.** Stamps, not values: of the document, its fields, its place
-  and its layers, plus parent, order and base channel.
-- **Quiet is judged per document.** One that is still changing (a runtime value that
-  streams) is left out of the comparison and doesn't keep the others from it.
-- **Unsaved values** (`preview` and `runtime` layers). A peer sends again the values and
-  clears that it wrote itself and still holds, if they are newer by stamp. The home
-  checks grants as usual and passes them on. What it refuses is dropped at the writer.
-- **Saved writes** keep their ack and timeout rules, and the home decides.
-- **Repairs stay visible.** Every comparison that finds a difference is counted,
-  reported at debug level and exposed for tests. The tests of the known divergences
-  assert both that the state heals and that the cause is recorded.
-- **Not differences between peers**, so they need fixes of their own: the `id-in-use`
-  throw in the ack handler, the redo step an undo keeps when it times out, and
-  documents left below a parent that is gone.
+**When:**
 
-Measured before the phase: of 600 random two-server runs with dropped links (60 steps),
-about 50 end in disagreement:
+- **A link comes back.** The subscriber says in its `sub` that it still holds documents
+  (`have`), and gets a hash instead of a snapshot.
+- **A server has caught up** with a home over a new subscription: it compares with all
+  its subscribers, who may have asked before (`caughtUp`).
+- **Documents changed and then were quiet** for `compareAfterMs` (default 2000). Nothing
+  is sent while nothing changes. The source starts. The subscriber asks (`sum_ask`) only
+  if it changed something and the source didn't compare by itself.
 
-| Runs | What happens |
+`compareAfterMs: 0` compares only when a link comes back.
+
+**Quiet is judged per document.** What changed a moment ago is left out (`except`), as
+what is on its way would look like a difference. So a value that streams doesn't keep the
+others from being compared. What was left out is compared later. The source names only
+documents the subscriber gets: `except` must not tell of others. After a reconnect nothing
+is left out, since nothing sent before is still on its way.
+
+**Messages** (`wire.ts`):
+
+1. `sum`, from the source: one hash for the subscription, the scopes it answers for
+   completely, and what it left out. Is the subscriber's hash the same, that is all.
+   Has the subscriber a write to one of the documents on its way, it answers `sum_ask`
+   with those in `except` instead, and they are compared later.
+2. `sums`, from the subscriber: the hash of each document it holds there. An empty one
+   asks for the document in any case (a write of the subscriber to it is unanswered).
+3. `sub_ok` with `compared: { gone }`, from the source: a snapshot of only the documents
+   that differ, and the ids it doesn't have. What is in neither is the same on both sides.
+
+**What the hash covers.** Stamps, which stand for the values: of the document, its
+fields, its place and its layer values, plus type, id, parent, order and base channel.
+Marks of cleared values are left out, as not every peer has them, and so are `local`
+channels. The hash is kept per document until the document next changes (`touch`), and per
+layer, so that each subscriber's hash holds only what it may see. They are added up
+(`addHash`), so the order doesn't matter. A change to a document in the replica has to go
+through `touch`, or the kept hash is out of date.
+
+**Taking the answer** (`handleSubOk`). The source's state of a document replaces ours in
+place (`takeState`), without a drop first, so observers see only real changes. What
+changed here since `sums` went out stays, and is compared later. Documents that sit below
+nothing (`isLoose`, `loose`) are always among those the subscriber names: the source sends
+where they are, or that they are gone.
+
+**Unsaved values.** Nobody answers for these, so their writer can't know that one got lost.
+Values, clears and documents that this peer or its tabs wrote and the source lacks are
+sent again **once** per link (`once`, `layerOnce`, `sendOnce`, `sendAgain`). If a later
+comparison finds them missing still, the source's state counts, and they go. So a
+**preview that is refused** gets no answer, and goes with the next comparison. With
+`compareAfterMs: 0` there is none on a live link, so a peer that sent something again
+asks for one right after it (`sum_ask`).
+
+Saved writes keep their acks and timeouts, and the home decides.
+
+**If it doesn't help.** Something may be in the way, such as an unanswered removal of the
+parent. The same state of a document is sent up to three times without an extra wait, one
+quiet time apart. Then the wait doubles each time, up to 5 minutes. From the 7th time it
+counts as `stuck`. It is still tried.
+
+**What was found** is in `peer.comparisons`:
+
+| Field | What it counts |
 |---|---|
-| 18 | heals on any re-link |
-| 14 | a server answers its tab before it has caught up with the home |
-| 13 | mostly unsaved values that nobody else got |
-| 5 | mostly documents left below a parent that is gone |
+| `compared`, `unequal` | hashes compared as a subscriber, and how many differed |
+| `sent`, `taken` | documents sent again to a subscriber, and taken from a source |
+| `stuck` | documents that stayed different after 7 tries |
+| `due` | is a comparison still to come? Tests wait for `false` |
+| `last` | the last 200 repairs: peer, direction, id, what differed (`whatDiffers`), `back` if a link had come back |
+
+Each repair is also logged with `console.debug` (`[mesh] repair: …`).
+
+**Limits:**
+
+- Only what the source answers for completely is compared (`completeScopes`). On a
+  reconnect it sends a full snapshot if anything it would send lies outside
+  (`answersWhole`), such as the cache of a home that is offline.
+- Subscriptions to a [unit](#units) get a full snapshot on a reconnect, too. On a live link
+  they are compared like others.
+- [Sibling links](#sibling-links-tabs-of-one-server) aren't compared.
 
 ## Data shapes
 
@@ -3319,6 +3370,7 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 - `packages/mesh/src/collection.ts` — `Collection`, `ModelDecl`,
   `ValidateContext`, `StoreView`, write API, `WriteInfo`, `ReportedOutcome`.
 - `packages/mesh/src/replica.ts` — LWW storage, layers, `forget`.
+- `packages/mesh/src/repair.ts` — `Repair`, `ComparisonStats`: comparing and repairing.
 - `packages/mesh/src/grants.ts` — `GrantStore`, `grantOverlapsSubscription`,
   `applyChains`.
 - `packages/mesh/src/units.ts` — `Units`: which units reading holds, and how
