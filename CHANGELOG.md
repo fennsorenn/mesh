@@ -2,7 +2,7 @@
 
 All five packages have the same version. Newest first.
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2027-01-01)
 
 The mesh now keeps the tree itself, channels are layers of a document, writes are signed,
 and peers that differ repair themselves. Much of the API changed.
