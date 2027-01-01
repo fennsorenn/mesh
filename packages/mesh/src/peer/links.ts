@@ -134,7 +134,7 @@ export class Links {
         changed = true;
     }
     if (!changed) return;
-    this.core.reconcileInterests();
+    this.core.subs.reconcileInterests();
     this.announceLinks();
     this.core.notifyStatus();
   }
@@ -272,7 +272,7 @@ export class Links {
     this.rosterSent.delete(peerId);
     this.sendRosters();
     this.announceLinks();
-    this.core.reconcileInterests();
+    this.core.subs.reconcileInterests();
     this.linkChanged(peerId);
     this.core.mailing.mailLink(peerId, true);
     this.core.blobService.peerLinked(peerId);
@@ -297,7 +297,7 @@ export class Links {
     const server = this.core.upstream;
     if (!server || !this.core.links.has(server)) return;
     const peers = new Set<string>();
-    for (const s of this.core.outSubs.values())
+    for (const s of this.core.subs.outSubs.values())
       if (
         s.peer !== server &&
         s.status === 'active' &&
@@ -319,13 +319,13 @@ export class Links {
     if (this.incompatible.delete(peerId)) this.core.notifyStatus();
     if (!this.core.links.has(peerId)) return; // never opened: nothing to undo
     this.core.links.delete(peerId);
-    this.core.hiddenTold.delete(peerId);
+    this.core.unitLegs.hiddenTold.delete(peerId);
     this.core.sentOnce.delete(peerId);
     this.core.shapes.forget(peerId);
-    for (const s of this.core.inSubs.get(peerId) ?? [])
+    for (const s of this.core.serving.inSubs.get(peerId) ?? [])
       this.core.repair.ended(s.subId);
-    this.core.inSubs.delete(peerId);
-    this.core.pendingIn.delete(peerId);
+    this.core.serving.inSubs.delete(peerId);
+    this.core.serving.pendingIn.delete(peerId);
     this.directLinks.delete(peerId);
     this.core.pairs?.forget(peerId);
     this.core.routes.drop(peerId);
@@ -337,15 +337,15 @@ export class Links {
     this.sendRosters();
     this.core.timing.stopClockSync(peerId);
     this.core.blobService.peerGone(peerId);
-    for (const leg of [...this.core.outSubs.values()])
-      if (leg.peer === peerId) this.core.dropLeg(leg, false);
+    for (const leg of [...this.core.subs.outSubs.values()])
+      if (leg.peer === peerId) this.core.subs.dropLeg(leg, false);
     this.core.writersGone(peerId);
-    if (isClientParticipant(peerId)) this.core.forgetShortLivedHome(peerId);
+    if (isClientParticipant(peerId)) this.core.caches.forgetShortLivedHome(peerId);
     // What it granted us stays known (the next delivery replaces it): a space
     // someone shared with us is still theirs to decide while they are away —
     // read-only, not ours.
     this.announceLinks();
-    this.core.reconcileInterests();
+    this.core.subs.reconcileInterests();
     this.linkChanged(peerId);
     this.core.mailing.mailLink(peerId, false);
     this.core.notifyStatus();
@@ -414,14 +414,14 @@ export class Links {
       case 'signal':
         return this.routeSignal(msg, senderId);
       case 'sub_wait': {
-        const leg = this.core.outSubs.get(msg.subId);
+        const leg = this.core.subs.outSubs.get(msg.subId);
         if (leg?.peer === senderId && leg.status === 'pending') {
           clearTimeout(leg.timer);
           leg.status = 'waiting';
         }
         if (leg?.peer === senderId) {
           leg.loading = msg.loading;
-          if (!msg.loading) this.core.unitGone(leg);
+          if (!msg.loading) this.core.unitLegs.unitGone(leg);
         }
         return;
       }
@@ -434,15 +434,15 @@ export class Links {
         return this.core.handleTx(senderId, msg.ops);
       case 'above':
         if (this.core.routes.isSibling(senderId)) return;
-        return this.core.handleAbove(senderId, msg);
+        return this.core.unitLegs.handleAbove(senderId, msg);
       case 'drop':
         if (this.core.routes.isSibling(senderId)) return;
-        return this.core.handleDrop(senderId, msg);
+        return this.core.caches.handleDrop(senderId, msg);
       case 'gone':
         if (this.core.routes.isSibling(senderId)) return;
         return this.core.handleGone(senderId, msg);
       case 'sub':
-        return this.core.handleSub(senderId, msg);
+        return this.core.serving.handleSub(senderId, msg);
       case 'sum':
         if (this.core.routes.isSibling(senderId)) return;
         return this.core.repair.onSum(senderId, msg);
@@ -452,27 +452,27 @@ export class Links {
         return this.core.repair.offer(senderId, msg.subId, msg.except);
       case 'sub_ok':
         this.core.blobService.noteIngress(senderId, msg);
-        return this.core.handleSubOk(senderId, msg);
+        return this.core.subs.handleSubOk(senderId, msg);
       case 'sub_err': {
-        const leg = this.core.outSubs.get(msg.subId);
+        const leg = this.core.subs.outSubs.get(msg.subId);
         if (leg?.peer !== senderId) return;
-        this.core.dropLeg(leg, false);
+        this.core.subs.dropLeg(leg, false);
         if (leg.interest.request.unit)
-          this.core.unitAnswered(leg.interest, new Error(msg.reason));
+          this.core.unitLegs.unitAnswered(leg.interest, new Error(msg.reason));
         // The next read asks again.
         if (leg.interest.auto && !leg.interest.legs.size) leg.interest.end();
         return;
       }
       case 'unsub': {
-        const list = this.core.inSubs.get(senderId);
+        const list = this.core.serving.inSubs.get(senderId);
         if (list)
-          this.core.inSubs.set(
+          this.core.serving.inSubs.set(
             senderId,
             list.filter((s) => s.subId !== msg.subId)
           );
-        const waiting = this.core.pendingIn.get(senderId);
+        const waiting = this.core.serving.pendingIn.get(senderId);
         if (waiting)
-          this.core.pendingIn.set(
+          this.core.serving.pendingIn.set(
             senderId,
             waiting.filter((s) => s.subId !== msg.subId)
           );

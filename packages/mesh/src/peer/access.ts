@@ -107,7 +107,7 @@ export class Access {
     };
     let cur = childId;
     for (;;) {
-      const p = this.core.index.parentOf(cur) ?? this.core.aboveUnheld(cur)?.id;
+      const p = this.core.index.parentOf(cur) ?? this.core.unitLegs.aboveUnheld(cur)?.id;
       if (p === undefined) {
         for (const a of (this.core.homes.tombChains.get(cur) ?? []).slice(1))
           if (!visit(a)) break;

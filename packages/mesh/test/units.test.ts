@@ -156,8 +156,8 @@ describe('a read subscribes its unit', () => {
     // Which unit an id is in only S knows: one question for each, one answer.
     expect(w.subs()).toBe(3);
     expect(w.snapshots()).toBe(1);
-    expect([...w.t['core'].interests.values()]).toHaveLength(1);
-    expect(w.s['core'].inSubs.get('S#t')).toHaveLength(1);
+    expect([...w.t['core'].subs.interests.values()]).toHaveLength(1);
+    expect(w.s['core'].serving.inSubs.get('S#t')).toHaveLength(1);
   });
 
   it('listing asks too, also below a document not here; reading one that is, doesn’t', async () => {
@@ -293,7 +293,7 @@ describe('how long a unit stays', () => {
     expect(held(w.t)).toBe('n1 n2 s1 t1');
     await w.idle(w.t, IDLE);
     expect(held(w.t)).toBe('');
-    expect(w.s['core'].inSubs.get('S#t')).toEqual([]);
+    expect(w.s['core'].serving.inSubs.get('S#t')).toEqual([]);
     expect(w.t['core'].units['timer']).toBeUndefined();
     // And comes back.
     col(w.t, 'node').get('n1');
@@ -353,7 +353,7 @@ describe('how long a unit stays', () => {
     col(w.t, 'node').get('n1');
     await w.flush();
     // The second question is answered "you have it", just as it is let go.
-    const [first] = w.t['core'].interests.values();
+    const [first] = w.t['core'].subs.interests.values();
     w.t['core'].units.want({ rtype: 'node', id: 'late' }, []);
     col(w.s, 'node').create({ id: 'late' }, at('scene', 's1'));
     await Promise.resolve();
@@ -571,7 +571,7 @@ describe('changes while a unit is held', () => {
     col(w.t, 'node').get('n1');
     col(w.t, 'folder').get('f1');
     await w.flush();
-    const p1 = [...w.t['core'].interests.values()].find((i) => i.sub.root?.id === 'p1')!;
+    const p1 = [...w.t['core'].subs.interests.values()].find((i) => i.sub.root?.id === 'p1')!;
     p1.handle.unsubscribe();
     // (Scene s1 says where f1 is.)
     col(w.s, 'folder').create({ id: 'f8' }, at('folder', 'f1'));
@@ -612,7 +612,7 @@ describe('changes while a unit is held', () => {
     col(w.t, 'node').get('n1');
     col(w.t, 'node').get('n3');
     await w.flush();
-    const s2 = [...w.t['core'].interests.values()].find((i) => i.sub.root?.id === 's2')!;
+    const s2 = [...w.t['core'].subs.interests.values()].find((i) => i.sub.root?.id === 's2')!;
     s2.handle.unsubscribe();
     // S hasn't heard of that yet.
     col(w.s, 'node').move('n3', { parent: { rtype: 'scene', id: 's1' } });
@@ -625,7 +625,7 @@ describe('changes while a unit is held', () => {
     col(w.t, 'node').get('n1');
     col(w.t, 'node').get('n3');
     await w.flush();
-    const s2 = [...w.t['core'].interests.values()].find((i) => i.sub.root?.id === 's2')!;
+    const s2 = [...w.t['core'].subs.interests.values()].find((i) => i.sub.root?.id === 's2')!;
     s2.handle.unsubscribe();
     // S hasn't heard of that yet.
     col(w.s, 'node').move('n1', { parent: { rtype: 'scene', id: 's2' } });
@@ -646,7 +646,7 @@ describe('changes while a unit is held', () => {
       col(w.t, 'node').get('n1');
       col(w.t, 'node').get('n3');
       await w.flush();
-      const s2 = [...w.t['core'].interests.values()].find((i) => i.sub.root?.id === 's2')!;
+      const s2 = [...w.t['core'].subs.interests.values()].find((i) => i.sub.root?.id === 's2')!;
       s2.handle.unsubscribe();
       // Neither has heard of the other's.
       if (first) col(w.t, 'node').remove('n1');
@@ -739,9 +739,9 @@ describe('who subscribes and who loads: whether it has a loader', () => {
     expect(col(s, 'node').isLoading('n4')).toBe(false);
     // Its own it knows.
     col(s, 'project').create({ id: 'mine' });
-    const n = s['core'].interests.size;
+    const n = s['core'].subs.interests.size;
     expect(col(s, 'folder').children('mine')).toEqual([]);
-    expect(s['core'].interests.size).toBe(n);
+    expect(s['core'].subs.interests.size).toBe(n);
   });
 
   it('a tab with one loads', async () => {
@@ -786,11 +786,11 @@ describe('a source that loads', () => {
           if (fail.on) throw new Error('down');
           const row = rows.find((r) => r.id === req.id);
           if (!row) return null;
-          const root = from['core'].unitOf(req.id)!;
+          const root = from['core'].unitLegs.unitOf(req.id)!;
           for (const a of from.tree.ancestors(root.id).reverse())
             if (a.rtype !== 'home') put(a);
           for (const r of rows)
-            if (from['core'].unitOf(r.id)?.id === root.id) put(r);
+            if (from['core'].unitLegs.unitOf(r.id)?.id === root.id) put(r);
         },
       },
     }));

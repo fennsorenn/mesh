@@ -152,7 +152,7 @@ export class UndoLog {
       const { rtype, id } = ref;
       if (
         this.core.loading.lazyUnknown(rtype, id) ||
-        this.core.toSubscribe([rtype], id, false).length
+        this.core.unitLegs.toSubscribe([rtype], id, false).length
       )
         out.set(id, { rtype, id });
     };

@@ -145,11 +145,11 @@ async function run(seed: number) {
       TYPES.flatMap((t) =>
         col(p, t)
           .all()
-          .filter((d) => unit === undefined || s['core'].unitOf(d.id)?.id === unit)
+          .filter((d) => unit === undefined || s['core'].unitLegs.unitOf(d.id)?.id === unit)
           .map((d) => `${d.id}<${p.tree.parentOf(d.id)?.id} x${d.x}`)
       ).sort();
     for (const t of tabs) {
-      const units = [...t['core'].interests.values()].flatMap((i) =>
+      const units = [...t['core'].subs.interests.values()].flatMap((i) =>
         i.sub.root ? [i.sub.root.id] : []
       );
       expect(new Set(units).size, `${t.id}: one subscription a unit`).toBe(units.length);

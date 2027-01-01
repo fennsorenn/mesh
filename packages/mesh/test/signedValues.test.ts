@@ -331,7 +331,7 @@ describe('a home’s documents come from the home', () => {
     const w = await between(true);
     w.toHome!.disconnect();
     await w.flush();
-    const leg = [...w.t['core'].outSubs.values()].find((l) => l.peer === 'S')!;
+    const leg = [...w.t['core'].subs.outSubs.values()].find((l) => l.peer === 'S')!;
     expect(leg).toBeDefined();
     const v = { t: Date.now() + 50, c: 0, n: 'S' };
     const gone = [{ rtype: 'node', id: 'n' }];

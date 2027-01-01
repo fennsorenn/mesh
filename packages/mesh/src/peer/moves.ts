@@ -57,7 +57,7 @@ export class Moves {
    *  endpoint (a tab) serves only its own home. */
   servedAmong(ids: readonly string[]): Map<string, Set<string>> {
     const out = new Map<string, Set<string>>();
-    if (!this.core.inSubs.size) return out;
+    if (!this.core.serving.inSubs.size) return out;
     const docs = ids.flatMap((id) => {
       const rtype = this.core.index.rtypeOf(id);
       const col = rtype ? this.core.collections.get(rtype) : undefined;
@@ -69,7 +69,7 @@ export class Moves {
         return [];
       return [{ col, id }];
     });
-    for (const [peer, subs] of this.core.inSubs) {
+    for (const [peer, subs] of this.core.serving.inSubs) {
       if (!this.core.links.has(peer) || this.core.routes.isSibling(peer))
         continue;
       const mine = docs.filter(
@@ -97,7 +97,7 @@ export class Moves {
     const more = this.core.places.refs(this.core.index.subtree(refs[0].id));
     refs = [...refs, ...more.filter((r) => !seen.has(r.id))];
     const ids = refs.map((r) => r.id);
-    this.core.tellAbove(refs);
+    this.core.unitLegs.tellAbove(refs);
     const now = this.servedAmong(ids);
     this.core.txScope(() => {
       for (const [peer, is] of now) {
@@ -148,17 +148,17 @@ export class Moves {
    *  subtree a subscription of ours covered there and none covers now. */
   forgetLeft(id: string, from: NodeRef | null | undefined): void {
     if (!from || this.core.index.parentOf(id) === from.id) return;
-    const covered = this.core.coveredNow();
-    const pending = this.core.pendingKeys();
+    const covered = this.core.subs.coveredNow();
+    const pending = this.core.caches.pendingKeys();
     const roots = [
-      ...this.core.interests.values(),
+      ...this.core.subs.interests.values(),
       ...this.core.granting.tabHomes.values(),
     ];
     const out = this.core.places
       .refs(this.core.index.subtree(id))
       .filter(({ rtype, id: d }) => {
         const col = this.core.collections.get(rtype);
-        if (!col || this.core.isKept(col, d, pending) || covered(rtype, d))
+        if (!col || this.core.caches.isKept(col, d, pending) || covered(rtype, d))
           return false;
         return roots.some(
           ({ sub }) =>
@@ -172,6 +172,6 @@ export class Moves {
               ))
         );
       });
-    if (out.length) this.core.forgetDocs(out);
+    if (out.length) this.core.caches.forgetDocs(out);
   }
 }

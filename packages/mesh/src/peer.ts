@@ -157,7 +157,7 @@ export class MeshPeer {
     sub: SubscriptionRequest,
     opts?: { signal?: AbortSignal }
   ): Promise<MeshSubscription> {
-    return this.core.subscribe(sub, opts);
+    return this.core.subs.subscribe(sub, opts);
   }
 
   status(): MeshStatus {
@@ -475,7 +475,7 @@ export class MeshPeer {
   /** What comparing with other peers found: each document that wasn't the
    *  same on both sides was sent again, and is counted here (repair.ts). */
   get comparisons(): Readonly<ComparisonStats> {
-    return this.core.comparisons;
+    return this.core.comparing.comparisons;
   }
 
   /** PeerCore: see Collection.cancelPreview. */

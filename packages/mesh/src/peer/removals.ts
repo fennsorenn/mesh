@@ -1,28 +1,12 @@
-import type {
-  LocalWrite,
-  RemovedDoc,
-  WriteHandle,
-  WriteOutcome,
-} from '../collection.js';
+import type { LocalWrite, RemovedDoc, WriteHandle, WriteOutcome } from '../collection.js';
 import type { Place } from '../containment.js';
 import { HOME_RTYPE } from '../home.js';
 import { withoutWrite } from '../replica.js';
 import { SHARE_RTYPE } from '../share.js';
-import {
-  compareHLC,
-  type HLC,
-  type NodeRef,
-  participantServer,
-} from '../sync.js';
+import { compareHLC, type HLC, type NodeRef, participantServer } from '../sync.js';
 import type { OpEnvelope } from '../wire.js';
 import type { Core } from './core.js';
-import type {
-  AnyCollection,
-  OpenSet,
-  RemovedTree,
-  SetEntry,
-  Waiting,
-} from './types.js';
+import type { AnyCollection, OpenSet, RemovedTree, SetEntry, Waiting } from './types.js';
 import { done, isFieldWrite, isStamp, removalKey, uuid } from './util.js';
 
 /** Removing subtrees, taking that back, and restoring them. */
@@ -98,7 +82,7 @@ export class Removals {
       for (const c of this.core.index.childrenOf(from)) {
         const col = this.core.collections.get(this.core.index.rtypeOf(c) ?? '');
         // What waits says itself where it and all below it go.
-        if (seen.has(c) || !col || this.core.isWaitedOn(col, c)) continue;
+        if (seen.has(c) || !col || this.core.caches.isWaitedOn(col, c)) continue;
         seen.add(c);
         if (col.replica.has(c)) out.push({ rtype: col.rtype, id: c });
         walk(c);

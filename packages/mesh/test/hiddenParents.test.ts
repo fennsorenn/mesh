@@ -262,7 +262,7 @@ describe('below a parent the subscriber isn’t shown', () => {
       docs: [{ of: { rtype: 'folder', id: 'f8' }, up: [{ rtype: 'home', id: 'S#a' }] }],
     });
     for (const p of [w.s, w.a])
-      expect([...p['core'].hiddenAbove.keys()].sort()).toEqual(['f1', 'f2', 'n1']);
+      expect([...p['core'].unitLegs.hiddenAbove.keys()].sort()).toEqual(['f1', 'f2', 'n1']);
     op('n2', 'f2', 9);
     for (const f of ['f9', 'f8', 'f6']) op(`in ${f}`, f, 9);
     await w.flush();

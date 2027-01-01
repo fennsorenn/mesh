@@ -141,7 +141,7 @@ export class Loading {
     // brought them doesn't bring them twice.
     const rtype = this.core.index.rtypeOf(root);
     if (!rtype || this.core.homes.homeKey(rtype, root) !== this.core.id) return true;
-    for (const list of this.core.inSubs.values())
+    for (const list of this.core.serving.inSubs.values())
       for (const { sub } of list) {
         if (sub.bounded) {
           if (ids.has(sub.root!.id)) return true;
@@ -198,13 +198,13 @@ export class Loading {
   lazyMiss(rtypes: string[], id: string): void {
     if (rtypes.some((t) => this.lazyUnknown(t, id)))
       this.lazyFind(rtypes, id).catch(() => {});
-    this.core.wantUnit(rtypes, id, false);
+    this.core.unitLegs.wantUnit(rtypes, id, false);
   }
 
   /** PeerCore: something listed below `id`; an incomplete node we decide
    *  starts loading its subtree, else its unit is subscribed. */
   lazyList(rtypes: string[], id: string): void {
-    this.core.wantUnit(rtypes, id, true);
+    this.core.unitLegs.wantUnit(rtypes, id, true);
     this.core.units.read(id);
     const lazy = this.core.lazyState;
     if (!lazy.active || lazy.isComplete(id)) return;
@@ -216,13 +216,13 @@ export class Loading {
   /** PeerCore: an observer watches `id`, or what is below it. */
   lazyWatch(rtypes: string[], id: string, below: boolean): void {
     if (below || !this.core.index.has(id))
-      this.core.wantUnit(rtypes, id, below);
+      this.core.unitLegs.wantUnit(rtypes, id, below);
   }
 
   /** PeerCore: load document `id`, of one of `rtypes`, now (see
    *  Collection.load). */
   async lazyFind(rtypes: string[], id: string): Promise<void> {
-    const unit = this.core.wantUnit(rtypes, id, false);
+    const unit = this.core.unitLegs.wantUnit(rtypes, id, false);
     if (unit) return this.core.units.settled(unit);
     if (!this.core.lazyState.active) return;
     // Asked for as each type in turn: a loader answers for the type it is
@@ -249,7 +249,7 @@ export class Loading {
   }
 
   lazyIsComplete(rtypes: string[], id: string): boolean {
-    if (this.core.toSubscribe(rtypes, id, true).length)
+    if (this.core.unitLegs.toSubscribe(rtypes, id, true).length)
       return this.core.units.find(id)?.answered() ?? false;
     return !this.core.lazyState.active || this.core.lazyState.isComplete(id);
   }

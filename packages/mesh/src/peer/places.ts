@@ -70,7 +70,7 @@ export class Places {
     if (home === undefined || home === this.core.id) return;
     if (home !== this.core.homes.homeKey(parent.rtype, parent.id)) return;
     if (this.core.homes.hopToward(home) !== senderId) return;
-    this.core.announceDrops([{ col, id }], senderId);
+    this.core.caches.announceDrops([{ col, id }], senderId);
     col.forgetLocal(id, { origin: senderId, channel: col.baseOf(id) });
     // Should the home accept ours after all (it removed its own meanwhile),
     // the ack brings it back.
@@ -131,10 +131,10 @@ export class Places {
     const at = this.placement(rtype, id, place);
     // (One that is awaited may have been placed ahead: placeUnstored.)
     if (
-      this.core.unitsAwaited.has(id) ||
+      this.core.unitLegs.unitsAwaited.has(id) ||
       this.core.index.parentOf(id) !== at.parent?.id
     )
-      this.core.unitsShift(id);
+      this.core.unitLegs.unitsShift(id);
     this.core.index.set(rtype, id, at.parent, at.order);
     if (this.core.homes.tombChains.delete(id)) this.core.shake(id);
     this.core.homes.tombHomes.delete(id);
@@ -254,7 +254,7 @@ export class Places {
   /** Take `id` out of the index. */
   unplace(id: string): void {
     const rtype = this.core.index.rtypeOf(id);
-    if (rtype !== undefined) this.core.unitsShift(id);
+    if (rtype !== undefined) this.core.unitLegs.unitsShift(id);
     this.core.index.remove(id);
     if (rtype === SHARE_RTYPE) this.core.sharing.shareGone(id);
     this.core.mail?.changed();

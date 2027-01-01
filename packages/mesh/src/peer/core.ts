@@ -8,14 +8,14 @@ import { HlcClock } from '../clock.js';
 import { Collection, type LocalWrite, type ModelDecl, type ReportedOutcome, type StoreView, type ValidateContext, type WriteHandle, type WriteInfo, type WriteOutcome } from '../collection.js';
 import { ContainmentIndex, idInUse, type Place } from '../containment.js';
 import { GRANT_MODEL, GRANT_RTYPE, type GrantDoc } from '../grant.js';
-import { grantOverlapsSubscription, GrantStore } from '../grants.js';
+import { GrantStore } from '../grants.js';
 import { HOME_MODEL, HOME_RTYPE, type HomeDoc } from '../home.js';
 import { Lazy } from '../lazy.js';
 import { MAILBOX_RTYPE, type Mailboxes, mailboxModel } from '../mailbox.js';
 import { compileModels, declarationHash, type ModelClass, modelOf, type ModelRead, sameModel } from '../model.js';
 import { deepEqual, deletePath, type FieldWrite, fieldWrites, flattenToLeaves, getPath, hasPath, pathAtOrAbove, setPath } from '../paths.js';
-import { type ComparisonStats, Repair, type Summed } from '../repair.js';
-import { addHash, type AppliedChange, type Creator, type DocState, docWrites, type LayerValue, type LayerWrite } from '../replica.js';
+import type { Repair } from '../repair.js';
+import { type AppliedChange, type Creator, type DocState, docWrites, type LayerValue, type LayerWrite } from '../replica.js';
 import { roundFloats, Shapes } from '../shapes.js';
 import { SHARE_MODEL, SHARE_RTYPE, type ShareDoc } from '../share.js';
 import { DirectRoutes, SIBLING_DEFAULTS, SiblingPairs } from '../siblings.js';
@@ -23,9 +23,11 @@ import { type KeyPair, KeyRing, Signer } from '../signing.js';
 import { compareHLC, type Grant, grantAllows, type GrantInput, type HLC, isClientParticipant, type NodeRef, participantServer, type Right, subscriptionMatches } from '../sync.js';
 import type { MeshTransport, PeerLink } from '../transport.js';
 import { UNIT_IDLE_MS, Units } from '../units.js';
-import type { AboveMsg, AckMsg, DocOp, DropMsg, GoneMsg, MeshMessage, OpEnvelope, SnapshotDoc, SnapshotScope, SnapshotTombstone, SubOkMsg, SubScope, SubscribeMsg, SubscriptionRequest, UnitRequest, UnsaveRequest } from '../wire.js';
+import type { AckMsg, DocOp, GoneMsg, MeshMessage, OpEnvelope, SnapshotDoc, SnapshotScope, SubScope, UnsaveRequest } from '../wire.js';
 import { Access } from './access.js';
+import { Caches } from './caches.js';
 import { PeerClocks } from './clocks.js';
+import { Comparing } from './comparing.js';
 import { GrantDelivery } from './grants.js';
 import { Homes } from './homes.js';
 import { CollectionHost } from './host.js';
@@ -37,10 +39,13 @@ import { Moves } from './moves.js';
 import { Ordering } from './order.js';
 import { Places } from './places.js';
 import { Removals } from './removals.js';
+import { Serving } from './serving.js';
 import { Shares } from './shares.js';
-import type { AnyCollection, ExpiredAck, ForwardedAck, InSub, Interest, LivePlaces, MeshPeerConfig, MeshStatus, MeshSubscription, OpenBatch, OpenSet, OutSub, PendingAck, SetEntry, TombPlace, UndoGroup, Waiting } from './types.js';
+import { Subscribing } from './subscribing.js';
+import type { AnyCollection, ExpiredAck, ForwardedAck, Interest, LivePlaces, MeshPeerConfig, MeshStatus, OpenBatch, OpenSet, OutSub, PendingAck, SetEntry, TombPlace, UndoGroup, Waiting } from './types.js';
 import { UndoLog } from './undo.js';
-import { cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, grantsKey, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isUnsave, LATE_ACK_GRACE, makeUndoEntry, newest, NO_UNIT_YET, parentsFirst, removalKey, SetRefused, SIBLING_TICK_MS, uuid, wholeWrites } from './util.js';
+import { UnitLegs } from './unitLegs.js';
+import { cameFrom, CLOSED, done, errMsg, FAR_AHEAD, fieldAt, isFieldOp, isFieldWrite, isFieldWrites, isObject, isPlace, isSettled, isUnsave, LATE_ACK_GRACE, makeUndoEntry, newest, NO_UNIT_YET, removalKey, SetRefused, SIBLING_TICK_MS, uuid, wholeWrites } from './util.js';
 import { MeshValue } from './value.js';
 
 export class Core {
@@ -63,21 +68,14 @@ export class Core {
   readonly index = new ContainmentIndex({
     outerParent: (id) =>
       this.sharing.shareByRoot?.get(id) ??
-      (this.unitsAbove?.get(id) ?? this.hiddenAbove?.get(id))?.id ??
+      (this.unitLegs.unitsAbove?.get(id) ?? this.unitLegs.hiddenAbove?.get(id))?.id ??
       (isClientParticipant(id) ? participantServer(id) : undefined),
   });
   readonly grantStore: GrantStore;
   readonly signer: Signer;
   readonly keyRing: KeyRing;
   readonly links = new Map<string, PeerLink>();
-  /** participant → admitted incoming subscriptions (what we fan out to them). */
-  readonly inSubs = new Map<string, InSub[]>();
   readonly units: Units<Interest>;
-  /** Subscription legs we sent, by subId. */
-  readonly outSubs = new Map<string, OutSub>();
-  readonly interests = new Map<string, Interest>();
-  /** Subscriptions we hold until a grant covers them, by sender. */
-  readonly pendingIn = new Map<string, SubscribeMsg[]>();
   /** Acks we wait for on behalf of the writer we forwarded a write for;
    *  `key` is the written document (`rtype\0id`), a pending write here. */
   readonly forwardedAcks = new Map<string, ForwardedAck>();
@@ -90,8 +88,6 @@ export class Core {
   readonly statusObservers: ((s: MeshStatus) => void)[] = [];
   readonly transports: MeshTransport[];
   readonly repair: Repair;
-  /** Legs not active yet (pending or waiting): what `noteTouched` marks. */
-  readonly unsettledLegs = new Set<OutSub>();
   /** Documents that came back from a removal here, or had a move without an
    *  ack refused → when. A writer below one may have let go of what it writes
    *  to (see answerUnacked). */
@@ -144,6 +140,11 @@ export class Core {
   readonly places: Places;
   readonly removals: Removals;
   readonly moves: Moves;
+  readonly unitLegs: UnitLegs;
+  readonly serving: Serving;
+  readonly subs: Subscribing;
+  readonly comparing: Comparing;
+  readonly caches: Caches;
 
   constructor(cfg: MeshPeerConfig) {
     this.cfg = cfg;
@@ -164,7 +165,12 @@ export class Core {
     this.places = new Places(this);
     this.removals = new Removals(this);
     this.moves = new Moves(this);
-    this.repair = this.newRepair();
+    this.unitLegs = new UnitLegs(this);
+    this.serving = new Serving(this);
+    this.subs = new Subscribing(this);
+    this.comparing = new Comparing(this);
+    this.caches = new Caches(this);
+    this.repair = this.comparing.newRepair();
     this.grantStore = new GrantStore(
       this.id,
       () => {
@@ -243,10 +249,10 @@ export class Core {
       {
         now: () => this.now(),
         open: (ref, as) => {
-          const i = this.newInterest({ unit: ref, ...(as.length ? { as } : {}) });
+          const i = this.subs.newInterest({ unit: ref, ...(as.length ? { as } : {}) });
           i.auto = true;
-          this.interests.set(i.id, i);
-          this.reconcileInterest(i);
+          this.subs.interests.set(i.id, i);
+          this.subs.reconcileInterest(i);
           return i;
         },
         contains: (i, id) =>
@@ -257,8 +263,8 @@ export class Core {
             id,
             true
           ),
-        interests: () => this.unitInterests(),
-        watched: () => this.watchedDocs(),
+        interests: () => this.unitLegs.unitInterests(),
+        watched: () => this.unitLegs.watchedDocs(),
       },
       cfg.unitIdleMs ?? UNIT_IDLE_MS
     );
@@ -414,7 +420,7 @@ export class Core {
         col.replica.onTouch = (id) => {
           this.repair.touched(rtype, id);
           // Since we said what we hold: the answer doesn't know it.
-          for (const leg of this.unsettledLegs)
+          for (const leg of this.subs.unsettledLegs)
             if (leg.status === 'active') leg.touched.add(`${rtype}\0${id}`);
         };
     for (const col of this.collections.values())
@@ -514,127 +520,6 @@ export class Core {
       this.grantStore.observe(cb),
   };
 
-  /** Declare interest in what `sub` selects. The mesh serves it from every
-   *  peer that granted us read on it — over the most direct link there is —
-   *  and keeps doing so as grants and links change. Resolves once the first
-   *  source has sent its snapshot; a subscription no grant covers yet waits.
-   *
-   *  `opts.signal` ends the interest when aborted, at once, also while it
-   *  still waits for its first source (the handle only exists after that):
-   *  a snapshot that arrives later is not applied. The promise then resolves
-   *  with the ended handle.
-   *
-   *  `{ unit: ref }` selects the unit document `ref` is in instead of types
-   *  (units.ts), and follows `ref` when it moves to another.
-   *
-   *  Throws for a type nobody declared: it would wait forever; and for a
-   *  unit of a type that is never in one. */
-  subscribe(
-    sub: SubscriptionRequest,
-    opts?: { signal?: AbortSignal }
-  ): Promise<MeshSubscription> {
-    const why = this.undeclaredIn(sub);
-    if (why) throw new Error(`subscribe: ${why}`);
-    return new Promise<MeshSubscription>((resolve) => {
-      const interest = this.newInterest(sub, resolve);
-      const signal = opts?.signal;
-      if (signal) {
-        const end = () => {
-          interest.handle.unsubscribe();
-          interest.resolve = undefined;
-          resolve(interest.handle);
-        };
-        if (signal.aborted) return end();
-        signal.addEventListener('abort', end, { once: true });
-      }
-      this.interests.set(interest.id, interest);
-      this.reconcileInterest(interest);
-    });
-  }
-
-  /** Why `sub` can't be: it names a type nobody declared. */
-  undeclaredIn(sub: SubscriptionRequest): string | undefined {
-    const named = sub.unit
-      ? [sub.unit.rtype, ...(sub.as ?? [])]
-      : [...sub.types, ...(sub.root ? [sub.root.rtype] : [])];
-    const bad = named.find((t) => !this.collections.has(t));
-    if (bad !== undefined) return `unknown-type: '${bad}'`;
-    if (sub.unit && !named.some((t) => this.lazyState.onDemand(t)))
-      return `no-unit: '${sub.unit.rtype}' is neither lazy nor below a lazy type`;
-    return undefined;
-  }
-
-  /** An interest and its handle. Unsubscribing ends its legs and forgets
-   *  what it held that nothing else covers (see forgetUncovered). */
-  newInterest(
-    request: SubscriptionRequest,
-    resolve?: (s: MeshSubscription) => void,
-    tabHome?: string
-  ): Interest {
-    const id = uuid();
-    const interest: Interest = {
-      id,
-      request,
-      sub: request.unit ? NO_UNIT_YET : request,
-      ref: request.unit?.id ?? '',
-      auto: false,
-      answered: () => this.isAnswered(interest),
-      end: () => interest.handle.unsubscribe(),
-      legs: new Map(),
-      resolve,
-      tabHome,
-      handle: {
-        sub: request,
-        sources: () =>
-          [...interest.legs.values()]
-            .filter((l) => l.status === 'active')
-            .map((l) => l.peer),
-        unsubscribe: () => {
-          if (this.interests.get(id) !== interest) return;
-          this.interests.delete(id);
-          for (const leg of [...interest.legs.values()])
-            this.dropLeg(leg, true);
-          this.units.ended(interest);
-          if (interest.above) this.mapAbove();
-          this.forgetUncovered(interest.sub);
-        },
-      },
-    };
-    return interest;
-  }
-
-  /** An interest ended: forget what it selected that this peer holds for no
-   *  other reason — not its home, not a pending write of its own, and not
-   *  selected by another interest that a received read grant covers. */
-  forgetUncovered(sub: SubScope): void {
-    const covered = this.coveredNow();
-    const out: { rtype: string; id: string }[] = [];
-    this.eachHeld(sub, (col, id) => {
-      if (this.isKept(col, id) || covered(col.rtype, id)) return;
-      out.push({ rtype: col.rtype, id });
-    });
-    if (out.length) this.forgetDocs(out);
-  }
-
-  /** Is a document selected by one of this peer's interests that a received
-   *  read grant covers? */
-  coveredNow(): (rtype: string, id: string) => boolean {
-    const grants = this.access.receivedGrants().filter((g) => g.rights.read);
-    const interests = [...this.interests.values(), ...this.granting.tabHomes.values()];
-    return (rtype, id) => {
-      const by = interests.filter((i) => this.selects(i.sub, rtype, id, true));
-      if (!by.length) return false;
-      if (grants.some((g) => this.access.covers(g, rtype, id))) return true;
-      // A unit below something we don't hold: moved there a moment ago, and
-      // its source hasn't said where that is (SubOkMsg.above).
-      return (
-        by.some((i) => i.sub.bounded) &&
-        this.homes.homeKey(rtype, id) === undefined &&
-        grants.some((g) => g.types.includes(rtype))
-      );
-    };
-  }
-
   /** Every document and tombstone this peer holds that `sub` selects. */
   eachHeld(
     sub: SubScope,
@@ -651,108 +536,6 @@ export class Core {
     }
   }
 
-  /** Bring an interest's legs in line with its current sources. */
-  reconcileInterest(interest: Interest): void {
-    const want = this.sourcesFor(
-      interest.sub === NO_UNIT_YET ? null : interest.sub,
-      interest.tabHome
-    );
-    for (const leg of [...interest.legs.values()])
-      if (!want.has(leg.peer)) this.dropLeg(leg, true);
-    for (const peer of want) {
-      if (interest.legs.has(peer)) continue;
-      const leg: OutSub = {
-        subId: uuid(),
-        peer,
-        sub: interest.sub,
-        interest,
-        status: 'pending',
-        touched: new Set(),
-        since: this.now(),
-      };
-      this.unsettledLegs.add(leg);
-      leg.timer = setTimeout(
-        () => this.dropLeg(leg, true),
-        this.cfg.subscribeTimeoutMs ?? 10_000
-      );
-      interest.legs.set(peer, leg);
-      this.outSubs.set(leg.subId, leg);
-      this.transmit(peer, {
-        t: 'sub',
-        subId: leg.subId,
-        sub: interest.request,
-        ...(this.holdsSome(leg) ? { have: true as const } : {}),
-      });
-    }
-  }
-
-  reconcileInterests(): void {
-    for (const interest of this.interests.values())
-      this.reconcileInterest(interest);
-    for (const interest of this.granting.tabHomes.values())
-      this.reconcileInterest(interest);
-  }
-
-  dropLeg(leg: OutSub, tellSource: boolean): void {
-    clearTimeout(leg.timer);
-    this.unsettledLegs.delete(leg);
-    this.outSubs.delete(leg.subId);
-    this.repair.ended(leg.subId);
-    leg.interest.legs.delete(leg.peer);
-    if (!tellSource) return;
-    this.transmit(leg.peer, { t: 'unsub', subId: leg.subId });
-    const link = this.timing.clocks.get(leg.peer);
-    if (link) link.ended.set(this.timing.ping(leg.peer, link), leg.sub);
-  }
-
-  /** What `peer` sent before it knew that subscription `sub` ended has all
-   *  come: forget that, too. What it sits below is gone already. */
-  forgetLate(sub: SubScope): void {
-    this.forgetUncovered(sub);
-    const covered = this.coveredNow();
-    const out = this.loose(sub)
-      .filter(({ col, id }) => !this.isKept(col, id) && !covered(col.rtype, id))
-      .map(({ col, id }) => ({ rtype: col.rtype, id }));
-    if (out.length) this.forgetDocs(out);
-  }
-
-  /** The linked peers that can serve `sub`: those that granted us read on any
-   *  of it, and their own participants (who serve on their server's behalf
-   *  over a direct link). Another tab of our own server only while its
-   *  direct link beats the relay through that server (siblings.ts), and then
-   *  only for its messages and lossy values. A grant one of our own participants
-   *  issued us (on its home) serves only the interest in that home
-   *  (`tabHome`). `sub` null: a unit nobody has placed yet, which anybody may
-   *  have that granted us any of what can be in one. */
-  sourcesFor(sub: SubScope | null, tabHome?: string): Set<string> {
-    const out = new Set<string>();
-    const ownServer = participantServer(this.id);
-    // A root we don't hold yet can't be placed here: see subCovered.
-    for (const g of this.access.receivedGrants()) {
-      if (this.homes.isOwnParticipant(g.issuer) && g.issuer !== tabHome) continue;
-      if (tabHome !== undefined && g.issuer !== tabHome) continue;
-      if (
-        sub
-          ? !this.subCovered([g], sub)
-          : !g.rights.read || !g.types.some((t) => this.lazyState.onDemand(t))
-      )
-        continue;
-      for (const peer of this.links.keys()) {
-        if (peer === this.id) continue;
-        // Not before the link's first clock sample (see ClockState.ready).
-        if (!this.timing.clocks.get(peer)?.ready) continue;
-        if (this.routes.isSibling(peer) && !this.routes.prefers(peer)) continue;
-        if (peer === g.issuer) out.add(peer);
-        else if (
-          participantServer(peer) === g.issuer &&
-          (participantServer(peer) !== ownServer || this.routes.prefers(peer))
-        )
-          out.add(peer);
-      }
-    }
-    return out;
-  }
-
   status(): MeshStatus {
     return {
       peers: [...this.links.keys()].map((id) => ({ id })),
@@ -760,7 +543,7 @@ export class Core {
       pendingAcks: this.pendingAcks.size,
       // The mesh's own interests (tab homes, shares, units that were read)
       // are not listed.
-      subscriptions: [...this.interests.values()]
+      subscriptions: [...this.subs.interests.values()]
         .filter((i) => i.share === undefined && !i.auto)
         .map((i) => ({
           sub: i.request,
@@ -1119,10 +902,10 @@ export class Core {
     }
     for (const { rtype, id, under } of looseNow()) {
       if (under.col.replica.has(under.id)) continue;
-      this.forgetDocs([{ rtype, id }]);
+      this.caches.forgetDocs([{ rtype, id }]);
       if (!this.upstream)
         for (const p of had.get(id) ??
-          [...this.inSubs.keys()].filter((p) => this.homes.isOwnParticipant(p)))
+          [...this.serving.inSubs.keys()].filter((p) => this.homes.isOwnParticipant(p)))
           this.transmit(p, { t: 'drop', docs: [{ rtype, id }], refused: true });
     }
     for (const p of pending.reverse())
@@ -1572,9 +1355,9 @@ export class Core {
   /** PeerCore: a stamped change to (rtype, id) was applied here. Each leg
    *  not active yet whose subscription selects it notes it (OutSub.touched). */
   noteTouched(rtype: string, id: string): void {
-    if (this.unsettledLegs.size === 0) return;
+    if (this.subs.unsettledLegs.size === 0) return;
     const key = `${rtype}\0${id}`;
-    for (const leg of this.unsettledLegs)
+    for (const leg of this.subs.unsettledLegs)
       if (leg.sub === NO_UNIT_YET || this.selects(leg.sub, rtype, id, true))
         leg.touched.add(key);
   }
@@ -1688,22 +1471,7 @@ export class Core {
     return this.currentSet !== null;
   }
 
-  // --- units (units.ts) --------------------------------------------------------------
-
-  *unitInterests(): Iterable<Interest> {
-    for (const i of this.interests.values()) if (i.request.unit) yield i;
-  }
-
-  /** What holds a unit here: observers, and writes awaiting their answer. */
-  *watchedDocs(): Iterable<{ id: string; ask: () => void }> {
-    for (const col of this.collections.values()) yield* col.watched();
-    for (const w of this.waiting()) yield { id: w.id, ask: () => {} };
-  }
-
   closed = false;
-  /** Subscriptions to units held in pendingIn wait for these documents. */
-  readonly unitsAwaited = new Set<string>();
-  unitsDue = false;
 
   /** Does `sub` select document (rtype, id), as it sits or, with `was`, as it
    *  sat before it was removed? */
@@ -1720,525 +1488,7 @@ export class Core {
         id,
         was ? this.homes.isDescendantOrWas : this.index.isDescendant
       ) &&
-      (!sub.bounded || !this.lazyBetween(rtype, id, sub.root!.id))
-    );
-  }
-
-  /** Is (rtype, id), below `root`, or something between them lazy? Then it is
-   *  in another unit. */
-  lazyBetween(rtype: string, id: string, root: string): boolean {
-    const isLazy = (t: string | undefined): boolean =>
-      t !== undefined && !!this.collections.get(t)?.cfg.lazy;
-    if (id === root) return false;
-    if (isLazy(rtype)) return true;
-    const seen = new Set([id]);
-    let cur: string | null | undefined = id;
-    for (;;) {
-      const up: string | null | undefined =
-        this.index.parentOf(cur) ?? this.homes.tombChains.get(cur)?.[1];
-      if (!up || up === root || seen.has(up)) return false;
-      seen.add(up);
-      if (isLazy(this.index.rtypeOf(up) ?? this.removedType(up))) return true;
-      cur = up;
-    }
-  }
-
-  /** The lazy type removed document `id` was of. */
-  removedType(id: string): string | undefined {
-    for (const [rtype, col] of this.collections)
-      if (col.cfg.lazy && col.replica.isTombstoned(id)) return rtype;
-    return undefined;
-  }
-
-  /** The root of the unit held document `id` is in: its nearest lazy
-   *  ancestor-or-self; without one, the topmost below the home. */
-  unitOf(id: string): NodeRef | undefined {
-    const rtype = this.index.rtypeOf(id);
-    if (rtype === undefined || !this.lazyState.onDemand(rtype)) return undefined;
-    const seen = new Set<string>();
-    let cur: NodeRef = { rtype, id };
-    while (!seen.has(cur.id)) {
-      seen.add(cur.id);
-      if (this.collections.get(cur.rtype)?.cfg.lazy) break;
-      const up = this.index.parentRefOf(cur.id);
-      if (!up || !this.index.has(up.id)) break;
-      if (up.rtype === HOME_RTYPE || up.rtype === SHARE_RTYPE) break;
-      cur = up;
-    }
-    return { rtype: cur.rtype, id: cur.id };
-  }
-
-  /** What a subscription to the unit under `root` selects: every type that can
-   *  sit in one. */
-  unitScope(root: NodeRef, channels?: string[]): SubScope {
-    const types = [...this.models]
-      .filter(([t, m]) => !m.lazy && this.lazyState.onDemand(t))
-      .map(([t]) => t);
-    if (!types.includes(root.rtype)) types.push(root.rtype);
-    return {
-      types,
-      root: { rtype: root.rtype, id: root.id },
-      bounded: true,
-      ...(channels ? { channels } : {}),
-    };
-  }
-
-  /** What `sub` selects here; undefined for the unit of a document that isn't
-   *  here. */
-  scopeOf(sub: SubscriptionRequest): SubScope | undefined {
-    if (!sub.unit) return sub;
-    const root = this.unitOf(sub.unit.id);
-    return root && this.unitScope(root, sub.channels);
-  }
-
-  /** The parents of documents this peer doesn't hold, above the units it
-   *  subscribes. */
-  readonly unitsAbove = new Map<string, NodeRef>();
-
-  mapAbove(): void {
-    this.unitsAbove.clear();
-    for (const { above, sub } of this.interests.values()) {
-      if (!above || !sub.root) continue;
-      let cur = sub.root;
-      for (const up of above) {
-        this.unitsAbove.set(cur.id, up);
-        cur = up;
-      }
-    }
-  }
-
-  /** What document `id`, which this peer doesn't hold, sits under. */
-  aboveUnheld(id: string): NodeRef | undefined {
-    const share = this.sharing.shareByRoot.get(id);
-    return share !== undefined
-      ? { rtype: SHARE_RTYPE, id: share }
-      : (this.unitsAbove.get(id) ?? this.hiddenAbove.get(id));
-  }
-
-  /** `SubOkMsg.above` for the unit under `root`. */
-  aboveUnit(peer: string, root: NodeRef): NodeRef[] {
-    const grants = this.access.grantsFor(peer);
-    const out: NodeRef[] = [];
-    let cur = root;
-    const seen = new Set<string>();
-    while (!seen.has(cur.id)) {
-      seen.add(cur.id);
-      const up = this.index.parentRefOf(cur.id) ?? this.aboveUnheld(cur.id);
-      if (!up) return out;
-      // (By their roots alone: a covered folder may be of a type left out.)
-      const { rtype, id } = up;
-      if (
-        rtype !== HOME_RTYPE &&
-        !grants.some(
-          (g) => id === g.root.id || this.access.descFor(g)(rtype, id, g.root.id)
-        )
-      )
-        break;
-      out.push({ rtype, id });
-      cur = up;
-    }
-    const home = this.homes.homeOf(cur.rtype, cur.id);
-    if (home !== undefined) out.push({ rtype: HOME_RTYPE, id: home });
-    return out;
-  }
-
-  /** What the units under some of `refs` sit below changed: tell who
-   *  subscribes one and may not hold what moved. */
-  tellAbove(refs: readonly NodeRef[]): void {
-    const moved = new Set(refs.map((r) => r.id));
-    this.tellHidden((id) => moved.has(id));
-    for (const [peer, subs] of this.inSubs)
-      for (const { subId, sub } of subs)
-        if (sub.bounded && moved.has(sub.root!.id) && this.links.has(peer))
-          this.sendTo(peer, {
-            t: 'sub_ok',
-            subId,
-            docs: [],
-            tombstones: [],
-            complete: [],
-            watermark: this.clock.tick(),
-            unit: sub.root,
-            above: this.aboveUnit(peer, sub.root!),
-            same: subId,
-          });
-  }
-
-  /** What documents sit below that this peer doesn't hold, but others under
-   *  them, as their source said (AboveMsg). */
-  readonly hiddenAbove = new Map<string, NodeRef>();
-
-  /** What we told each peer of that kind: by document, what it sits below. */
-  readonly hiddenTold = new Map<
-    string,
-    Map<string, { of: NodeRef; said: string }>
-  >();
-
-  /** Is `peer` served document `ref`? */
-  isServed(peer: string, { rtype, id }: NodeRef): boolean {
-    const col = this.collections.get(rtype);
-    return (
-      !!col?.replica.has(id) &&
-      !this.isLocal(col, id) &&
-      !!this.inSubs.get(peer)?.some((s) => this.selects(s.sub, rtype, id)) &&
-      this.access.readable(peer, rtype, id)
-    );
-  }
-
-  /** Before `msg` goes to `peer`: say what the parents in it that `peer` isn't
-   *  served sit below, if it wasn't said. */
-  tellParents(peer: string, msg: MeshMessage): void {
-    if (!this.inSubs.get(peer)?.length || this.routes.isSibling(peer)) return;
-    const parents = new Map<string, NodeRef>();
-    const add = (at?: Place): void => {
-      const p = at?.parent;
-      if (p && p.rtype !== HOME_RTYPE && p.rtype !== SHARE_RTYPE) parents.set(p.id, p);
-    };
-    if (msg.t === 'op' || msg.t === 'ack') add(msg.at);
-    else if (msg.t === 'tx') for (const op of msg.ops) add(op.at);
-    else if (msg.t === 'sub_ok') for (const d of msg.docs) add(d.at);
-    if (!parents.size) return;
-    this.say(
-      peer,
-      [...parents.values()].filter((p) => !this.isServed(peer, p))
-    );
-  }
-
-  say(peer: string, refs: readonly NodeRef[]): void {
-    let told = this.hiddenTold.get(peer);
-    const docs: AboveMsg['docs'] = [];
-    for (const { rtype, id } of refs) {
-      const of = { rtype, id };
-      const up = this.aboveUnit(peer, of);
-      const said = JSON.stringify(up);
-      // (Whose it is, isn't known here either.)
-      if (up.at(-1)?.rtype !== HOME_RTYPE || told?.get(id)?.said === said) continue;
-      if (!told) this.hiddenTold.set(peer, (told = new Map()));
-      told.set(id, { of, said });
-      docs.push({ of, up });
-    }
-    if (docs.length) this.transmit(peer, { t: 'above', docs });
-  }
-
-  /** What some of the documents we told of sit below may have changed. */
-  tellHidden(which: (id: string) => boolean): void {
-    for (const [peer, told] of this.hiddenTold)
-      this.say(
-        peer,
-        [...told.values()].flatMap(({ of }) => (which(of.id) ? [of] : []))
-      );
-  }
-
-  handleAbove(from: string, msg: AboveMsg): void {
-    if (!Array.isArray(msg.docs)) return;
-    const isRef = (r: NodeRef | undefined): boolean =>
-      typeof r?.id === 'string' && this.collections.has(r.rtype);
-    const put: [string, NodeRef][] = [];
-    for (const { of, up } of msg.docs) {
-      if (!isRef(of) || !Array.isArray(up) || !up.every(isRef)) continue;
-      const home = up.at(-1);
-      if (home?.rtype !== HOME_RTYPE || home.id === this.id) continue;
-      if (!this.access.speaksFor(from, home.id)) continue;
-      const chain = [of, ...up];
-      // Another home's stay as that says.
-      if (
-        chain.some(({ rtype, id }) => {
-          const is = this.homes.homeKey(rtype, id);
-          return is !== undefined && is !== home.id && !this.access.speaksFor(from, is);
-        })
-      )
-        continue;
-      for (let i = 0; i + 1 < chain.length; i++) {
-        const had = this.hiddenAbove.get(chain[i].id);
-        if (had?.id === chain[i + 1].id) continue;
-        put.push([chain[i].id, chain[i + 1]]);
-      }
-    }
-    if (!put.length) return;
-    // What is below them moves along.
-    const moved = new Set(put.map(([id]) => id));
-    for (const id of moved)
-      for (const [d, up] of this.hiddenAbove) if (up.id === id) moved.add(d);
-    const refs = [...moved].flatMap((id) =>
-      this.index.has(id)
-        ? []
-        : this.index.childrenOf(id).flatMap((c) => this.places.refs(this.index.subtree(c)))
-    );
-    const was = this.moves.servedAmong(refs.map((r) => r.id));
-    for (const [id, up] of put) this.hiddenAbove.set(id, up);
-    this.tellHidden(() => true);
-    if (refs.length) this.moves.serveMoved(refs, was, new Map());
-  }
-
-  typesNamed(sub: UnitRequest): string[] {
-    return [...new Set([sub.unit.rtype, ...(sub.as ?? [])])];
-  }
-
-  /** Has the unit `sub` asks for to be loaded before it can be served? */
-  unitToLoad(sub: UnitRequest): boolean {
-    if (!this.lazyState.active) return false;
-    const { id } = sub.unit;
-    const root = this.unitOf(id);
-    return root
-      ? !this.lazyState.isWhole(root.id) && this.loading.lazyDecides(root)
-      : this.typesNamed(sub).some((t) => this.loading.lazyUnknown(t, id));
-  }
-
-  /** Those of `rtypes` whose document `id`, or what of them is `below` it, is
-   *  to be subscribed by unit: this peer doesn't load them, and no
-   *  subscription of the app's brings them. */
-  toSubscribe(rtypes: string[], id: string, below: boolean): string[] {
-    const held = this.index.rtypeOf(id);
-    // (Of a removed one, whoever serves it says when it is back.)
-    if (held !== undefined ? !below : this.homes.tombChains.has(id)) return [];
-    if (held !== undefined && this.homes.homeKey(held, id) === this.id) return [];
-    return rtypes.filter(
-      (t) =>
-        this.lazyState.onDemand(t) &&
-        !this.lazyState.loads(t) &&
-        (held === undefined || this.lazyState.onDemand(held)) &&
-        ![...this.interests.values()].some(
-          ({ auto, sub }) =>
-            !auto &&
-            sub.types.includes(t) &&
-            (!sub.root ||
-              (held !== undefined &&
-                this.selects({ ...sub, types: [held] }, held, id)))
-        )
-    );
-  }
-
-  /** Subscribe the unit of `id`, a document of one of `rtypes` or (`below`) one
-   *  they sit below, if it is to be and isn't. Returns the interest in it. */
-  wantUnit(
-    rtypes: string[],
-    id: string,
-    below: boolean
-  ): Interest | undefined {
-    if (this.closed || this.units.recent(id))
-      return this.units.recent(id) ? this.units.find(id) : undefined;
-    const due = this.toSubscribe(rtypes, id, below);
-    if (!due.length) return undefined;
-    const held = this.index.rtypeOf(id);
-    // What it may be: of these types or, listed below, whatever they sit under.
-    const as = new Set(held !== undefined ? [held] : due);
-    if (below && held === undefined)
-      for (const t of as)
-        for (const p of this.models.get(t)?.parents ?? [])
-          if (this.lazyState.onDemand(p)) as.add(p);
-    const [rtype, ...more] = as;
-    return this.units.want({ rtype, id }, more);
-  }
-
-  /** `from` sent a document we don't hold, of a unit we have let go (it hadn't
-   *  heard of that): nothing would keep it up to date. */
-  isStray(from: string, env: OpEnvelope): boolean {
-    const { rtype, id } = env;
-    return (
-      this.lazyState.onDemand(rtype) &&
-      !this.lazyState.loads(rtype) &&
-      !this.homes.isOwnParticipant(from) &&
-      env.origin !== this.id &&
-      this.homes.homeKey(rtype, id) !== this.id &&
-      !this.isSubscribed(rtype, id)
-    );
-  }
-
-  isSubscribed(rtype: string, id: string): boolean {
-    for (const { sub } of this.interests.values())
-      if (this.selects(sub, rtype, id, true)) return true;
-    return false;
-  }
-
-  /** What a peer makes or puts where it subscribes nothing is no longer kept
-   *  up to date, so that counts as reading it. */
-  keepWritten(rtype: string, w: LocalWrite): void {
-    const { id } = w;
-    if (this.closed || w.hydrateV || !this.lazyState.onDemand(rtype)) return;
-    if (this.lazyState.loads(rtype)) return;
-    if (!this.index.has(id) && w.op !== 'restore') return;
-    if (this.homes.homeKey(rtype, id) === this.id) return;
-    if (this.isLocal(this.collections.get(rtype)!, id)) return;
-    if (!this.isSubscribed(rtype, id)) this.units.want({ rtype, id }, []);
-  }
-
-  /** Has a source that may have the unit said whether it does? A participant
-   *  speaks for its own home only: that it hasn't got it says nothing. */
-  isAnswered(interest: Interest): boolean {
-    const legs = [...interest.legs.values()].filter(
-      (l) => !this.routes.isSibling(l.peer)
-    );
-    if (legs.some((l) => l.status === 'active')) return true;
-    const servers = legs.filter((l) => !isClientParticipant(l.peer));
-    return (
-      servers.length > 0 &&
-      servers.every((l) => l.status === 'waiting' && !l.loading)
-    );
-  }
-
-  /** `from` moved a document we don't hold into a unit we do: it took us for
-   *  still holding the unit it comes from, which we had just let go. Ask for
-   *  this one again. */
-  movedInUnheld(from: string, env: OpEnvelope): void {
-    const up = env.at?.parent;
-    const type = up && this.index.rtypeOf(up.id);
-    if (!type || this.collections.get(env.rtype)?.cfg.lazy) return;
-    if (this.index.has(env.id) || this.homes.tombChains.has(env.id)) return;
-    this.askAgain(from, type, up.id);
-  }
-
-  /** We couldn't take news from `from`. If it is of a unit that we just moved
-   *  below what we don't hold, we don't know whose it is until `from` says
-   *  where that is (tellAbove), or the move is undone: then ask for it again. */
-  missedInUnit(from: string, env: OpEnvelope): void {
-    const id = this.index.has(env.id) ? env.id : env.at?.parent?.id;
-    const type = id === undefined ? undefined : this.index.rtypeOf(id);
-    if (id === undefined || !type || this.homes.homeKey(type, id) !== undefined) return;
-    for (const { sub, above, legs } of this.interests.values()) {
-      const leg = legs.get(from);
-      if (!leg || !sub.bounded || !this.selects(sub, type, id)) continue;
-      if (above?.[0]?.id !== this.index.parentOf(sub.root!.id)) leg.missed = true;
-    }
-  }
-
-  /** Ask for the units again that we missed news of, once we know whose they
-   *  are. */
-  askMissed(): void {
-    for (const leg of [...this.outSubs.values()]) {
-      const { root } = leg.sub;
-      if (!leg.missed || !root) continue;
-      if (this.homes.homeKey(root.rtype, root.id) === undefined) continue;
-      this.dropLeg(leg, true);
-      this.reconcileInterest(leg.interest);
-    }
-  }
-
-  /** Have `from` send the units we hold `id` in once more. */
-  askAgain(from: string, rtype: string, id: string): void {
-    for (const interest of [...this.interests.values()]) {
-      const leg = interest.legs.get(from);
-      if (!interest.request.unit || leg?.status !== 'active') continue;
-      if (!this.selects(interest.sub, rtype, id)) continue;
-      this.dropLeg(leg, true);
-      this.reconcileInterest(interest);
-    }
-  }
-
-  /** Interest `i` in a unit is in none we know of: let go of what it held. */
-  unplaceUnit(i: Interest): void {
-    const left = i.sub;
-    i.sub = NO_UNIT_YET;
-    for (const l of i.legs.values()) l.sub = i.sub;
-    // (Before it is forgotten where that sits.)
-    this.forgetUncovered(left);
-    i.above = undefined;
-    this.mapAbove();
-  }
-
-  /** The source of `leg` has nothing for us of the unit it asks for. If that is
-   *  its home, there is nothing: it went while we weren't linked, say. */
-  unitGone(leg: OutSub): void {
-    const { interest } = leg;
-    const { root } = interest.sub;
-    if (
-      interest.request.unit &&
-      root &&
-      this.homes.homeKey(root.rtype, root.id) === leg.peer
-    )
-      this.unplaceUnit(interest);
-    this.unitAnswered(interest);
-  }
-
-  unitAnswered(interest: Interest, failed?: Error): void {
-    if (interest.request.unit)
-      this.units.answered(interest, (id) => this.index.has(id), failed);
-  }
-
-  /** A source answered which unit it is that `leg` asked for. False: nothing
-   *  more to do with the answer. */
-  settleUnit(leg: OutSub, msg: SubOkMsg): boolean {
-    const { interest } = leg;
-    const root = msg.unit;
-    if (!root || typeof root.id !== 'string' || !this.collections.has(root.rtype))
-      return false;
-    if (msg.same !== undefined) {
-      const other = this.outSubs.get(msg.same);
-      if (other?.status !== 'active' || other.sub.root?.id !== root.id) {
-        // We have ended that one since: ask for it whole.
-        this.dropLeg(leg, true);
-        this.reconcileInterest(interest);
-        return false;
-      }
-    }
-    interest.above = (Array.isArray(msg.above) ? msg.above : []).filter(
-      (r) => typeof r?.id === 'string' && this.collections.has(r.rtype)
-    );
-    if (interest.sub.root?.id !== root.id) {
-      interest.sub = this.unitScope(root, interest.request.channels);
-      for (const l of interest.legs.values()) l.sub = interest.sub;
-    }
-    this.mapAbove();
-    if (leg.missed && msg.same === leg.subId) {
-      this.askMissed();
-      if (!this.outSubs.has(leg.subId)) return false;
-    }
-    leg.missed = false;
-    if (!interest.auto) return true;
-    // It is the unit that is held from here on, wherever `ref` goes.
-    interest.request = { unit: interest.sub.root! };
-    for (const other of this.interests.values())
-      if (
-        other !== interest &&
-        other.auto &&
-        other.sub.root?.id === root.id
-      ) {
-        // (The one that is served stays.)
-        if (msg.same === undefined) this.units.merge(other, interest);
-        else {
-          this.units.merge(interest, other);
-          this.unitAnswered(other);
-          return false;
-        }
-      }
-    return true;
-  }
-
-  /** Document `id` is placed elsewhere, comes or goes: who waits for it is
-   *  answered, and the app's subscriptions to a unit follow their document,
-   *  once the set it is in is through. */
-  unitsShift(id: string): void {
-    this.units.moved(id);
-    const awaited = this.unitsAwaited.has(id);
-    if (this.unitsDue || (!awaited && !this.unitsFollowed().length)) return;
-    this.unitsDue = true;
-    queueMicrotask(() => {
-      this.unitsDue = false;
-      if (this.closed) return;
-      if (this.unitsAwaited.size) this.admitPending();
-      for (const i of [...this.unitsFollowed()]) {
-        const { id: ref } = i.request.unit!;
-        const rtype = this.index.rtypeOf(ref);
-        if (
-          rtype !== undefined
-            ? this.selects(i.sub, rtype, ref)
-            : this.homes.tombChains.has(ref)
-        )
-          continue;
-        for (const leg of [...i.legs.values()]) this.dropLeg(leg, true);
-        this.unplaceUnit(i);
-        this.reconcileInterest(i);
-      }
-    });
-  }
-
-  /** The app's subscriptions to units that are served, by a document in the
-   *  unit other than its root. */
-  unitsFollowed(): Interest[] {
-    return [...this.interests.values()].filter(
-      (i) =>
-        !i.auto &&
-        i.request.unit !== undefined &&
-        i.sub.root !== undefined &&
-        i.sub.root.id !== i.ref
+      (!sub.bounded || !this.unitLegs.lazyBetween(rtype, id, sub.root!.id))
     );
   }
 
@@ -2268,7 +1518,7 @@ export class Core {
     this.warnUnbatched(col.rtype, w);
     const h = this.write(col, w);
     if (w.op === 'upsert' || w.op === 'move' || w.op === 'restore')
-      this.afterTx(() => this.keepWritten(col.rtype, w));
+      this.afterTx(() => this.unitLegs.keepWritten(col.rtype, w));
     const out = !ends.length
       ? h
       : {
@@ -3178,7 +2428,7 @@ export class Core {
         for (const id of provisional) this.places.unplace(id);
         return items.flatMap((it) => this.applyTx(senderId, [it.arrived]));
       }
-      for (const it of items) this.missedInUnit(senderId, it.env);
+      for (const it of items) this.unitLegs.missedInUnit(senderId, it.env);
       for (const it of items) place(it);
       for (const it of items) this.refuseOp(senderId, it.col, it.env, reason);
       for (const { col, env } of items) this.layersAgain(col, env.id, senderId);
@@ -3708,7 +2958,7 @@ export class Core {
       this.owedDrops.delete(`${env.rtype}\0${env.id}`);
     const anew = !it.guarded && col.replica.isTombstoned(env.id);
     const fresh = env.op === 'upsert' && !col.replica.has(env.id);
-    if (fresh && this.isStray(senderId, env)) {
+    if (fresh && this.unitLegs.isStray(senderId, env)) {
       if (it.provisional) this.places.unplace(env.id);
       return;
     }
@@ -3726,7 +2976,7 @@ export class Core {
     if (!change) {
       if (it.provisional) this.places.unplace(env.id);
       if (env.op === 'remove') this.layersBefore(senderId, col, env, preRecipients);
-      if (env.op === 'move') this.movedInUnheld(senderId, env);
+      if (env.op === 'move') this.unitLegs.movedInUnheld(senderId, env);
       // Its writer moved it on meanwhile, and still has to hear (noteSettled).
       if (isSettled(env.at) && col.replica.has(env.id))
         this.relay(col, env, senderId, preRecipients, it.decider);
@@ -3742,7 +2992,7 @@ export class Core {
     // Of one that isn't persisted, its home may not have heard yet, and says
     // what goes along: some of it may have been moved out there.
     if (env.op === 'remove' && !it.guarded && this.channels.get(env.ch)!.persisted)
-      this.forgetDocs(this.removals.unackedBelow(env.id), { except: senderId });
+      this.caches.forgetDocs(this.removals.unackedBelow(env.id), { except: senderId });
     // Non-deciding peers persist remote committed state through taps too
     // (the symmetric-mount case); failures here can't nack, so they log.
     try {
@@ -3776,7 +3026,7 @@ export class Core {
     if (
       up !== undefined &&
       this.access.receivedGrants().some((g) => g.rights.read && g.types.includes(up)) &&
-      this.isStray(senderId, env)
+      this.unitLegs.isStray(senderId, env)
     )
       this.moves.forgetLeft(env.id, wasUnder);
     this.answerUnacked(senderId, it);
@@ -4034,824 +3284,6 @@ export class Core {
     return env.at.parent.id === from.id ? undefined : env.at.parent.id;
   }
 
-  // --- subscriptions (incoming) ---------------------------------------------------------
-
-  /** Admitted when some read grant overlaps the subscription; what it then
-   *  receives — snapshot included — is projected per message at egress. One
-   *  no grant covers yet is held, and admitted when one appears. */
-  handleSub(
-    senderId: string,
-    msg: SubscribeMsg,
-    loaded = false
-  ): void {
-    const { sub } = msg;
-    const reason = this.undeclaredIn(sub);
-    if (reason) {
-      console.error(
-        `[mesh] refused a subscription from ${senderId}: ${reason}`
-      );
-      return void this.sendTo(senderId, {
-        t: 'sub_err',
-        subId: msg.subId,
-        reason,
-      });
-    }
-    // A subscription rooted in our tree is served whole: its subtree is
-    // loaded first, while the subscriber waits (lazy.ts).
-    if (sub.unit && !loaded && this.unitToLoad(sub)) {
-      this.sendTo(senderId, { t: 'sub_wait', subId: msg.subId, loading: true });
-      const run = () => this.handleSub(senderId, msg, true);
-      this.lazyState
-        .ensureUnit(sub.unit.id, this.typesNamed(sub))
-        .then(run, () =>
-          this.sendTo(senderId, {
-            t: 'sub_err',
-            subId: msg.subId,
-            reason: 'load-failed',
-          })
-        );
-      return;
-    }
-    const root = sub.root;
-    if (
-      !loaded &&
-      root &&
-      this.lazyState.active &&
-      !this.lazyState.isCompleteFor(root.id, sub.types) &&
-      this.loading.lazyDecides(root)
-    ) {
-      this.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
-      const run = () => this.handleSub(senderId, msg, true);
-      this.lazyState.ensureTypes(root, sub.types).then(run, () =>
-        this.sendTo(senderId, {
-          t: 'sub_err',
-          subId: msg.subId,
-          reason: 'load-failed',
-        })
-      );
-      return;
-    }
-    if (this.admitSub(senderId, msg)) return;
-    const waiting = this.pendingIn.get(senderId) ?? [];
-    waiting.push(msg);
-    if (sub.unit) this.unitsAwaited.add(sub.unit.id);
-    this.pendingIn.set(senderId, waiting);
-    this.sendTo(senderId, { t: 'sub_wait', subId: msg.subId });
-  }
-
-  /** Admit the held subscriptions a grant now covers. */
-  admitPending(): void {
-    for (const [peerId, waiting] of [...this.pendingIn]) {
-      const left = waiting.filter((msg) => !this.admitSub(peerId, msg));
-      if (left.length) this.pendingIn.set(peerId, left);
-      else this.pendingIn.delete(peerId);
-    }
-    this.unitsAwaited.clear();
-    for (const waiting of this.pendingIn.values())
-      for (const { sub } of waiting)
-        if (sub.unit) this.unitsAwaited.add(sub.unit.id);
-  }
-
-  /** Does some read grant in `grants` overlap `sub`? A subscription rooted
-   *  at a document we don't hold (yet) can't be placed: a read grant on its
-   *  types then admits it, and egress decides per document as always. */
-  subCovered(grants: Grant[], sub: SubScope): boolean {
-    const unplaced = sub.root !== undefined && !this.index.has(sub.root.id);
-    return grants.some(
-      (g) =>
-        grantOverlapsSubscription(g, sub, this.access.descFor(g)) ||
-        (unplaced &&
-          !!g.rights.read &&
-          sub.types.some((t) => g.types.includes(t)))
-    );
-  }
-
-  admitSub(senderId: string, msg: SubscribeMsg): boolean {
-    const grants = this.access.grantsFor(senderId);
-    const sub = this.scopeOf(msg.sub);
-    if (!sub || !this.subCovered(grants, sub)) return false;
-    const list = this.inSubs.get(senderId) ?? [];
-    const same =
-      sub.bounded &&
-      list.find(
-        (s) =>
-          s.sub.bounded &&
-          s.sub.root!.id === sub.root!.id &&
-          deepEqual(s.sub.channels ?? [], sub.channels ?? [])
-      );
-    list.push({ subId: msg.subId, sub, grants: grantsKey(grants) });
-    this.inSubs.set(senderId, list);
-    if (same)
-      this.sendTo(senderId, {
-        t: 'sub_ok',
-        subId: msg.subId,
-        docs: [],
-        tombstones: [],
-        complete: [],
-        watermark: this.clock.tick(),
-        unit: sub.root,
-        above: this.aboveUnit(senderId, sub.root!),
-        same: same.subId,
-      });
-    else if (msg.have && !sub.bounded && this.answersWhole(sub))
-      this.repair.offerBack(senderId, msg.subId);
-    else this.sendSnapshot(senderId, msg.subId, sub);
-    return true;
-  }
-
-  /** `from` said that `gone` is gone. What it kept below them, since a write
-   *  to it waits there, or left out of a comparison, sits below nothing now:
-   *  that goes too, but for what waits for an answer here. */
-  forgetLeftBelow(
-    gone: readonly { id: string }[],
-    from: string
-  ): void {
-    const left = gone
-      .filter((d) => !this.index.has(d.id))
-      .flatMap((d) => this.removals.below(d.id))
-      .filter((d) => this.isLoose(d.col.rtype, d.id))
-      .map((d) => ({ rtype: d.col.rtype, id: d.id }));
-    if (left.length) this.forgetDocs(left, { origin: from });
-  }
-
-  /** Does it sit below nothing, neither here nor as its source said? */
-  isLoose(rtype: string, id: string): boolean {
-    return this.index.has(id) && this.homes.homeOf(rtype, id) === undefined;
-  }
-
-  /** Documents of `sub`'s types that sit below none we know. */
-  loose(sub: SubScope): { col: AnyCollection; id: string }[] {
-    const out: { col: AnyCollection; id: string }[] = [];
-    for (const [rtype, col] of this.collections)
-      if (sub.types.includes(rtype))
-        for (const id of col.replica.ids())
-          if (!this.isLocal(col, id) && this.isLoose(rtype, id))
-            out.push({ col, id });
-    return out;
-  }
-
-  /** Do we hold documents of others that `leg` covers? */
-  holdsSome(leg: OutSub): boolean {
-    if (leg.sub === NO_UNIT_YET || leg.sub.bounded) return false;
-    for (const [rtype, col] of this.collections) {
-      if (!leg.sub.types.includes(rtype)) continue;
-      for (const id of col.replica.ids())
-        if (this.selects(leg.sub, rtype, id) && this.homes.homeKey(rtype, id) !== this.id)
-          return true;
-    }
-    return false;
-  }
-
-  /** Is all we'd send for `sub` inside what we answer for completely? */
-  answersWhole(sub: SubScope): boolean {
-    const complete = this.completeScopes(sub);
-    let whole = true;
-    this.eachHeld(sub, (col, id) => {
-      whole &&= this.isLocal(col, id) || this.inScopes(col.rtype, id, complete);
-    });
-    return whole;
-  }
-
-  newRepair(): Repair {
-    return new Repair(
-      {
-        served: () => this.eachInSub(),
-        taken: () => this.eachOutSub(),
-        covers: (peer, sub, ours, rtype, id) => {
-          const scope = ours
-            ? this.outSubs.get(sub)?.sub
-            : this.inSubs.get(peer)?.find((s) => s.subId === sub)?.sub;
-          if (!scope || scope === NO_UNIT_YET) return false;
-          if (!scope.types.includes(rtype)) return false;
-          // Forgotten, nothing says where it was. Below nothing, neither.
-          if (ours ? this.isLoose(rtype, id) : !this.index.has(id)) return true;
-          return this.selects(scope, rtype, id, true);
-        },
-        given: (peer, subId) => {
-          const sub = this.inSubs.get(peer)?.find((s) => s.subId === subId)?.sub;
-          if (!sub) return undefined;
-          const complete = this.completeScopes(sub);
-          const docs: Summed[] = [];
-          this.eachHeld(sub, (col, id, tombstoned) => {
-            if (tombstoned || this.isLocal(col, id)) return;
-            if (!this.inScopes(col.rtype, id, complete)) return;
-            if (!this.access.readable(peer, col.rtype, id)) return;
-            const hash = this.hashOf(
-              col,
-              id,
-              (ch) => this.channelOk(sub, ch) && this.access.readable(peer, col.rtype, id, ch)
-            );
-            docs.push({ id, hash });
-          });
-          return { complete, docs };
-        },
-        held: (peer, subId, scopes) => {
-          const leg = this.outSubs.get(subId);
-          if (leg?.peer !== peer || leg.sub === NO_UNIT_YET) return undefined;
-          const complete = this.acceptedScopes(peer, { complete: scopes });
-          const pending = this.pendingKeys();
-          const docs: Summed[] = [];
-          this.eachHeld(leg.sub, (col, id, tombstoned) => {
-            const waits =
-              pending.has(`${col.rtype}\0${id}`) || this.isWaitedOn(col, id);
-            if ((tombstoned && !waits) || this.isLocal(col, id)) return;
-            if (!waits && this.isLoose(col.rtype, id)) return; // below
-            if (this.homes.homeKey(col.rtype, id) === this.id) return;
-            if (!this.inScopes(col.rtype, id, complete)) return;
-            docs.push({
-              id,
-              hash: waits
-                ? NaN
-                : this.hashOf(col, id, (ch) => this.channelOk(leg.sub, ch)),
-            });
-          });
-          // Below nothing: the source knows where it is, or that it is gone.
-          // (Any hash but its own, and none that adds nothing to the sum.)
-          for (const { col, id } of this.loose(leg.sub))
-            if (!pending.has(`${col.rtype}\0${id}`)) docs.push({ id, hash: 1 });
-          return docs;
-        },
-        send: (peer, subId, ids, gone) => {
-          const s = this.inSubs.get(peer)?.find((x) => x.subId === subId);
-          if (s) this.sendSnapshot(peer, subId, s.sub, { ids, gone });
-        },
-        equal: (peer, subId, complete) => {
-          if (this.outSubs.get(subId)?.status === 'active') return;
-          this.handleSubOk(peer, {
-            t: 'sub_ok',
-            subId,
-            docs: [],
-            tombstones: [],
-            complete,
-            watermark: this.clock.tick(),
-            compared: { gone: [] },
-          });
-        },
-        awaitPart: (subId) => {
-          const leg = this.outSubs.get(subId);
-          if (!leg || leg.status !== 'active') return;
-          leg.touched = new Set();
-          this.unsettledLegs.add(leg);
-        },
-        isActive: (subId) => this.outSubs.get(subId)?.status === 'active',
-        transmit: (peer, msg) => this.sendTo(peer, msg),
-      },
-      this.cfg.compareAfterMs ?? 2000
-    );
-  }
-
-  /** What comparing with other peers found: each document that wasn't the
-   *  same on both sides was sent again, and is counted here (repair.ts). */
-  get comparisons(): Readonly<ComparisonStats> {
-    return this.repair.stats;
-  }
-
-  *eachInSub(): Iterable<[string, string]> {
-    for (const [peer, subs] of this.inSubs)
-      if (this.links.has(peer) && !this.routes.isSibling(peer))
-        for (const s of subs) yield [peer, s.subId];
-  }
-
-  *eachOutSub(): Iterable<[string, string]> {
-    for (const leg of this.outSubs.values())
-      if (leg.status === 'active' && !this.routes.isSibling(leg.peer))
-        yield [leg.peer, leg.subId];
-  }
-
-  hashOf(
-    col: AnyCollection,
-    id: string,
-    wants: (ch: string) => boolean
-  ): number {
-    const d = col.replica.digest(id)!;
-    let out = d.doc;
-    for (const [ch, h] of d.layers)
-      if (!this.channels.get(ch)!.local && wants(ch)) out = addHash(out, h);
-    return out;
-  }
-
-  /** How what we hold differs from `d`, for `comparisons`. */
-  whatDiffers(sub: SubScope, col: AnyCollection, d: SnapshotDoc): string[] {
-    const r = col.replica;
-    if (!r.has(d.id)) return ['missing'];
-    const same = (a: HLC | undefined, b: HLC | undefined): boolean =>
-      a && b ? compareHLC(a, b) === 0 : a === b;
-    const out: string[] = [];
-    const at = r.placeOf(d.id);
-    if (r.baseOf(d.id) !== d.ch) out.push('base');
-    if (
-      at?.parent?.id !== d.at?.parent?.id ||
-      at?.order !== d.at?.order ||
-      !same(at?.v, d.at?.v)
-    )
-      out.push('place');
-    if (
-      !same(r.rootStamp(d.id), d.v) ||
-      !deepEqual(r.pathStampsOf(d.id) ?? {}, d.paths ?? {})
-    )
-      out.push('document');
-    const theirs = d.layers ?? {};
-    for (const ch of new Set([...r.layersOf(d.id).keys(), ...Object.keys(theirs)])) {
-      if (this.channels.get(ch)?.local) continue;
-      if (!this.channelOk(sub, ch)) continue;
-      const live = (ws: Iterable<readonly [string, { gone?: true; v?: HLC }]>) =>
-        Object.fromEntries([...ws].filter(([, w]) => !w.gone).map(([p, w]) => [p, w.v]));
-      const a = live(r.layersOf(d.id).get(ch) ?? []);
-      const b = live((theirs[ch] ?? []).map((w) => [w.path, w] as const));
-      if (!deepEqual(a, b)) out.push(`layer ${ch}`);
-    }
-    return out;
-  }
-
-  /** The subscription's snapshot: what it matches here, egress filtering per
-   *  document on the way out. Sent when it is admitted, and again whenever
-   *  the subscriber's grants change (revalidateInSubs). */
-  sendSnapshot(
-    senderId: string,
-    subId: string,
-    sub: SubScope,
-    /** Of a comparison: only these, and what isn't here (repair.ts). */
-    part?: { ids: ReadonlySet<string>; gone: string[] }
-  ): void {
-    const msg = { subId, sub };
-    const docs: SnapshotDoc[] = [];
-    const tombstones: SnapshotTombstone[] = [];
-    const complete = this.completeScopes(sub);
-    for (const [rtype, col] of this.collections) {
-      if (!msg.sub.types.includes(rtype)) continue;
-      for (const id of part?.ids ?? col.replica.ids()) {
-        if (part && !col.replica.has(id)) continue;
-        if (!this.selects(msg.sub, rtype, id))
-          continue;
-        if (this.isLocal(col, id)) continue;
-        const layers = this.layersFor(senderId, col, id, (ch) =>
-          this.channelOk(sub, ch)
-        );
-        docs.push({
-          rtype,
-          id,
-          doc: col.replica.raw(id),
-          v: col.replica.rootStamp(id),
-          paths: col.replica.pathStampsOf(id),
-          at: col.replica.placeOf(id),
-          ch: col.baseOf(id),
-          by: col.replica.creatorOf(id)?.by,
-          ...(layers ? { layers } : {}),
-        });
-      }
-      // Removed entities are placed where they were (tombChains), so only the
-      // tombstones inside the subscription's scope go out; egress then drops
-      // any the subscriber's grants don't cover. Inside a complete scope a
-      // document's absence says enough: no tombstone for it.
-      for (const t of part ? [] : col.replica.tombstones()) {
-        if (!this.selects(msg.sub, rtype, t.id, true))
-          continue;
-        if (this.inScopes(rtype, t.id, complete)) continue;
-        tombstones.push({ rtype, id: t.id, v: t.v });
-      }
-    }
-    this.sendTo(senderId, {
-      t: 'sub_ok',
-      subId: msg.subId,
-      docs,
-      tombstones,
-      complete,
-      watermark: this.clock.tick(),
-      ...(part ? { compared: { gone: part.gone } } : {}),
-      ...(sub.bounded && !part
-        ? { unit: sub.root, above: this.aboveUnit(senderId, sub.root!) }
-        : {}),
-    });
-  }
-
-  handleSubOk(senderId: string, msg: SubOkMsg): void {
-    const entry = this.outSubs.get(msg.subId);
-    // An active leg gets a snapshot again when our grants there changed (see
-    // revalidateInSubs): it reconciles the same way as the first one.
-    if (!entry || entry.peer !== senderId) return;
-    clearTimeout(entry.timer);
-    const wasActive = entry.status === 'active';
-    entry.status = 'active';
-    this.unsettledLegs.delete(entry);
-    if (senderId !== this.upstream) this.linking.announceLinks();
-    // A sibling serves the subscription's messages and lossy values only: its
-    // snapshot carries nothing, and the server's answers the subscribe().
-    if (this.routes.isSibling(senderId)) return;
-    this.clock.observe(msg.watermark);
-    const left = entry.interest.sub;
-    const part = msg.compared;
-    if (!part && entry.interest.request.unit && !this.settleUnit(entry, msg))
-      return;
-
-    // Where the snapshot is complete, and what it does not decide there.
-    const scopes = this.acceptedScopes(senderId, msg);
-    const touched = entry.touched;
-    entry.touched = new Set();
-    const pending = this.pendingKeys();
-    const movedIn = scopes.length ? this.movedInto(entry.sub, scopes) : [];
-    const inside = (col: AnyCollection, id: string): boolean =>
-      scopes.length > 0 &&
-      this.inScopes(col.rtype, id, scopes) &&
-      !movedIn.some((m) => id === m || this.places.tree.isDescendant(id, m));
-    const kept = (col: AnyCollection, id: string): boolean =>
-      this.isKept(col, id, pending) ||
-      touched.has(`${col.rtype}\0${id}`) ||
-      // (A comparison sends it again once, and then takes the answer.)
-      (!part && this.outlives(col, id, senderId));
-    /** Do its layers there stand in place of ours? */
-    const wholly = (col: AnyCollection, id: string): boolean =>
-      inside(col, id) && !(part && touched.has(`${col.rtype}\0${id}`));
-
-    // 1. Our tombstones inside a complete scope: the snapshot answers for
-    //    those documents, so their delete records go (a cache keeps none
-    //    lasting). What the snapshot carries applies below as if new.
-    if (scopes.length) {
-      const resets = new Map<string, { rtype: string; id: string }>();
-      this.eachHeld(entry.sub, (col, id, tombstoned) => {
-        if (tombstoned && inside(col, id) && !kept(col, id))
-          resets.set(id, { rtype: col.rtype, id });
-      });
-      // And of those it carries that were somewhere else when they went here.
-      const whole = scopes.some((s) => s.root && s.root.id === entry.sub.root?.id);
-      for (const { rtype, id } of msg.docs) {
-        const col = this.collections.get(rtype);
-        if (
-          col?.replica.isTombstoned(id) &&
-          (whole || inside(col, id)) &&
-          !kept(col, id)
-        )
-          resets.set(id, { rtype, id });
-      }
-      if (resets.size)
-        this.forgetDocs([...resets.values()], { except: senderId, origin: senderId });
-    }
-
-    // 2. The documents. Snapshot state is new state for OUR subscribers too —
-    //    relay each applied change onward exactly like a live op (a tab
-    //    subscribed before its server reconciled would otherwise never see
-    //    the snapshot's docs).
-    for (const d of parentsFirst(msg.docs)) {
-      const col = this.collections.get(d.rtype);
-      if (part && col)
-        this.repair.took(
-          senderId,
-          d.id,
-          this.whatDiffers(entry.sub, col, d),
-          !wasActive
-        );
-      if (!col)
-        console.error(
-          `[mesh] skipped ${d.rtype} '${d.id}' from ${senderId}: unknown-type: '${d.rtype}'`
-        );
-      if (!col?.order.has(d.ch) || this.channels.get(d.ch)!.local) continue;
-      if (
-        this.access.ownsAgainst(senderId, d) ||
-        this.access.ownsAgainst(senderId, d.at?.parent)
-      )
-        continue;
-      if (isPlace(d.at)) this.places.yieldId(senderId, d.rtype, d.id, d.at.parent);
-      if (!this.access.maySay(senderId, { ...d, origin: '' }, d.at?.parent)) continue;
-      const why = isPlace(d.at)
-        ? this.places.placeRefusal(col, d.id, d.at)
-        : 'no-place';
-      if (why !== undefined) {
-        console.error(
-          `[mesh] skipped ${d.rtype} '${d.id}' from ${senderId}: ${why}`
-        );
-        continue;
-      }
-      const at = d.at!;
-      let data = col.cfg.clockFields
-        ? this.timing.localizeClocks(col, undefined, d.doc, senderId)
-        : d.doc;
-      // A snapshot is its source's state, not a write this peer decides
-      // (inferred: `decides` is false for snapshot documents).
-      const after: (() => void)[] = [];
-      if (this.channels.get(d.ch)!.validated)
-        try {
-          data = col.validateDoc(data, senderId, col.replica.raw(d.id), {
-            parent: at.parent,
-            decides: false,
-            store: this.replicaView,
-            afterCommit: (fn) => after.push(fn),
-          });
-        } catch {
-          continue; // snapshot doc fails validation — skip it
-        }
-      const decider = this.homes.deciderFor(col, d.id);
-      let anyApplied = false;
-      const v = d.v ?? { t: 0, c: 0, n: senderId };
-      // Our unanswered writes go back on top. The answer to one may have been
-      // lost with the last link: timed out, it goes back to what is here now.
-      // And a comparison found ours to be another state than there.
-      if (
-        this.isWaitedOn(col, d.id) ||
-        (part &&
-          col.replica.has(d.id) &&
-          (inside(col, d.id) || this.isLoose(d.rtype, d.id)) &&
-          !kept(col, d.id) &&
-          !this.sendOnce(col, d.id, senderId, d))
-      ) {
-        const had = this.holders(col, d.id);
-        this.takeState(senderId, col, d.id, {
-          doc: data as Record<string, unknown>,
-          root: v,
-          paths: new Map(Object.entries(d.paths ?? {})),
-          place: at,
-          tomb: undefined,
-          ...this.baseFrom(col, d.id, senderId, d.ch, d.by),
-        });
-        this.takeLayers(senderId, col, d, entry, wholly(col, d.id));
-        this.restate(col, d.id, had, senderId);
-        for (const f of after) this.runAfter(f);
-        continue;
-      }
-      // Inside a complete scope the snapshot's copy is the state there, even
-      // when ours carries a newer stamp (the sender's clock restarted behind
-      // the stamps it gave out before).
-      // Our subscribers' copies are stamped newer too: they forget theirs
-      // first (a drop), and the relayed copy then applies there as well.
-      if (
-        col.replica.has(d.id) &&
-        inside(col, d.id) &&
-        !kept(col, d.id) &&
-        this.heldIsNewer(col, d)
-      ) {
-        this.announceDrops([{ col, id: d.id }], senderId);
-        col.replica.forgetStamps(d.id);
-      }
-      // Saved here, but not there: the save didn't stand.
-      const held = col.replica.baseOf(d.id);
-      if (
-        held !== undefined &&
-        col.order.above(d.ch, held) &&
-        inside(col, d.id) &&
-        !kept(col, d.id)
-      ) {
-        this.announceDrops([{ col, id: d.id }], senderId);
-        col.forgetLocal(d.id, { origin: senderId, channel: held });
-      }
-      const fresh = !col.replica.has(d.id);
-      const meta = {
-        origin: senderId,
-        channel: d.ch,
-        via: senderId,
-        by: d.by,
-      };
-      const applied = (
-        change: ReturnType<AnyCollection['applyOp']>,
-        env: OpEnvelope,
-        pre?: string[]
-      ): void => {
-        if (!change) return;
-        anyApplied = true;
-        try {
-          col.runTaps(change);
-        } catch (e) {
-          console.error(
-            `[mesh] snapshot tap failed for ${d.rtype}:${d.id}:`,
-            e
-          );
-        }
-        if (fresh) this.firm.add(env);
-        this.relay(col, env, senderId, pre, decider);
-      };
-      applied(
-        col.applyOp('upsert', d.id, undefined, data, v, meta, at),
-        { ...this.snapshotEnv(col, 'upsert', d.id, data, v, senderId), at }
-      );
-      // It may have moved since its root was written.
-      if (at.v) {
-        const pre = col.replica.has(d.id) ? this.holders(col, d.id) : [];
-        applied(
-          col.applyOp('move', d.id, undefined, undefined, at.v, meta, at),
-          {
-            ...this.snapshotEnv(col, 'move', d.id, undefined, at.v, senderId),
-            at,
-          },
-          pre
-        );
-      }
-      // Then each field written after the root, under its own stamp — the
-      // root stamp alone loses to a copy we already hold, which would drop a
-      // field edit made while we were away.
-      for (const [path, pv] of Object.entries(d.paths ?? {})) {
-        // A stamp with no value: the key was removed.
-        const w = fieldAt(data, path);
-        applied(col.applyOp('fields', d.id, undefined, w, pv, meta), {
-          ...this.snapshotEnv(col, 'fields', d.id, w, pv, senderId),
-        });
-      }
-      this.takeLayers(senderId, col, d, entry, wholly(col, d.id));
-      if (anyApplied) for (const f of after) this.runAfter(f);
-    }
-
-    // 3. Tombstones (only of documents outside the complete scopes).
-    for (const t of msg.tombstones) {
-      const col = this.collections.get(t.rtype);
-      if (!col?.stores) continue;
-      // Scope-filtered on OUR side: only a tombstone whose target we hold
-      // INSIDE this subscription's scope applies. Out-of-scope docs (e.g.
-      // another scene that happens to share ids with something the sender
-      // deleted — a previously-shared copy) must not be killed by an
-      // unrelated subscription's snapshot; ids we don't hold are no-ops we
-      // need not record (recording would re-export the foreign tombstone).
-      if (
-        !col.replica.has(t.id) ||
-        !this.selects(entry.sub, t.rtype, t.id) ||
-        !this.access.maySay(senderId, { ...t, origin: '' })
-      )
-        continue;
-      const preRecipients = this.recipients(col, t.id);
-      const channel = col.baseOf(t.id);
-      const decider = this.homes.deciderFor(col, t.id);
-      const change = col.applyOp('remove', t.id, undefined, undefined, t.v, {
-        origin: senderId,
-        channel,
-      });
-      if (change) {
-        try {
-          col.runTaps(change);
-        } catch (e) {
-          console.error(
-            `[mesh] snapshot tap failed for ${t.rtype}:${t.id}:`,
-            e
-          );
-        }
-        this.relay(
-          col,
-          this.snapshotEnv(col, 'remove', t.id, undefined, t.v, senderId),
-          senderId,
-          preRecipients,
-          decider
-        );
-      }
-    }
-
-    // 4. What we hold inside a complete scope that the snapshot lacks is gone
-    //    at the sender: forget it, without a delete record.
-    if (scopes.length) {
-      const present = new Set(msg.docs.map((d) => `${d.rtype}\0${d.id}`));
-      const absent: { rtype: string; id: string }[] = [];
-      const waitedOn: { col: AnyCollection; id: string }[] = [];
-      const goneThere = part && new Set(part.gone);
-      this.eachHeld(entry.sub, (col, id, tombstoned) => {
-        if (goneThere && !goneThere.has(id)) return;
-        if (present.has(`${col.rtype}\0${id}`)) return;
-        if (inside(col, id) && this.isWaitedOn(col, id))
-          waitedOn.push({ col, id });
-        if (tombstoned) return;
-        if (!inside(col, id) || kept(col, id)) return;
-        if (this.sendOnce(col, id, senderId)) return;
-        absent.push({ rtype: col.rtype, id });
-        if (part) this.repair.took(senderId, id, ['extra'], !wasActive);
-      });
-      for (const { col, id } of part ? this.loose(entry.sub) : [])
-        if (
-          goneThere!.has(id) &&
-          !absent.some((d) => d.id === id) &&
-          !this.isKept(col, id, pending)
-        ) {
-          absent.push({ rtype: col.rtype, id });
-          this.repair.took(senderId, id, ['extra'], !wasActive);
-        }
-      // What would have stayed goes with what it sits below.
-      const gone = new Set(absent.map((d) => d.id));
-      for (const { id } of [...absent])
-        for (const d of this.removals.below(id))
-          if (
-            !gone.has(d.id) &&
-            this.outlives(d.col, d.id, senderId)
-          ) {
-            gone.add(d.id);
-            absent.push({ rtype: d.col.rtype, id: d.id });
-          }
-      if (absent.length)
-        this.forgetDocs(absent, { except: senderId, origin: senderId });
-      this.forgetLeftBelow(absent, senderId);
-      for (const { col, id } of waitedOn) {
-        const had = this.holders(col, id);
-        this.takeState(senderId, col, id, {
-          doc: undefined,
-          root: undefined,
-          paths: new Map(),
-          place: undefined,
-          tomb: undefined,
-        });
-        this.restate(col, id, had, senderId);
-      }
-    }
-
-    // From now on what it sends comes in order with its snapshots.
-    entry.since = Infinity;
-    const sent = this.unsent.size > 0;
-    if (!part || sent) this.sendAgain(senderId, !!part);
-    this.unsent.clear();
-    // Were they refused, nothing says so (a lossy channel's aren't answered)
-    // but the next comparison, which we'd wait for until the link comes back.
-    if (part && sent && this.cfg.compareAfterMs === 0)
-      this.sendTo(senderId, { t: 'sum_ask', subId: msg.subId });
-    this.startBeat();
-    // Those we pass it on to may have compared with what we had before.
-    if (!wasActive && !this.upstream) this.repair.caughtUp();
-
-    const { interest } = entry;
-    interest.resolve?.(interest.handle);
-    interest.resolve = undefined;
-    if (!interest.request.unit) return;
-    if (left !== interest.sub) this.forgetUncovered(left);
-    this.unitAnswered(interest);
-    // Who else was asked doesn't have it.
-    this.reconcileInterest(interest);
-  }
-
-  // --- caches ----------------------------------------------------------------------------
-  //
-  // A peer holds a document because it is the document's home, or because a
-  // subscription covers it (a cache). A snapshot is complete where its
-  // sender is the home, or caches the subtree under a subscription that is
-  // current (SnapshotScope); there, what the receiver holds and the
-  // snapshot lacks is forgotten — no delete record — and so are the
-  // receiver's tombstones. Ending a subscription, or losing the grant that
-  // covers a document, forgets it too (unless something else covers it),
-  // and so does the link to a short-lived home (a tab's) dropping. What a
-  // peer forgets it tells its own subscribers (DropMsg).
-  //
-  // Kept whatever a snapshot or a drop says (isKept): this peer's own home,
-  // its pending writes (an ack awaited, here or for a writer we forwarded
-  // for). A snapshot also keeps what changed here since its subscription
-  // went out (OutSub.touched). Documents a server writes about
-  // another home's documents live in its own tree (mesh-home-tree.md,
-  // phase 6), so a home's complete snapshot governs everything under that
-  // home, whatever their channel.
-
-  /** The parts of the snapshot this peer has it answer for: a home's whole
-   *  tree only from that home itself, a cached subtree from whoever caches
-   *  it. */
-  acceptedScopes(
-    senderId: string,
-    msg: Pick<SubOkMsg, 'complete'>
-  ): SnapshotScope[] {
-    if (!Array.isArray(msg.complete)) return [];
-    return msg.complete.filter(
-      (sc) =>
-        !!sc &&
-        typeof sc.home === 'string' &&
-        (sc.root === null
-          ? sc.home === senderId
-          : typeof sc.root?.id === 'string')
-    );
-  }
-
-  /** Where a snapshot this peer sends is complete: its own home (on a
-   *  server: with its participants' homes, which it caches while they are
-   *  linked), and on a server each cached subtree whose subscription to its
-   *  home is active. A participant (a tab) vouches for its own home only:
-   *  over a direct link it relays nothing. */
-  completeScopes(sub?: SubScope): SnapshotScope[] {
-    const out: SnapshotScope[] = [];
-    if (!this.lazyState.active) out.push({ home: this.id, root: null });
-    else {
-      // A peer that loads vouches only for what is loaded whole (point 6 of
-      // lazy-types.md): the subscription's root once complete; its
-      // participants' homes, which it caches and never loads.
-      const r = sub?.root;
-      const bounded = sub?.bounded;
-      if (
-        r &&
-        (bounded
-          ? this.lazyState.isWhole(r.id)
-          : this.lazyState.isCompleteFor(r.id, sub.types)) &&
-        this.loading.lazyDecides(r)
-      )
-        out.push({
-          home: this.id,
-          root: { rtype: r.rtype, id: r.id },
-          ...(bounded ? { bounded } : {}),
-        });
-      for (const tab of this.granting.tabHomes.keys()) out.push({ home: tab, root: null });
-    }
-    if (this.upstream) return out;
-    const seen = new Set<string>();
-    for (const interest of this.interests.values()) {
-      const r = interest.sub.root;
-      if (!r) continue;
-      const h = r.rtype === HOME_RTYPE ? r.id : this.homes.homeKey(r.rtype, r.id);
-      if (h === undefined || h === this.id) continue;
-      if (interest.legs.get(h)?.status !== 'active') continue;
-      const { bounded } = interest.sub;
-      const key = `${h}\0${r.rtype}\0${r.id}\0${!!bounded}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        home: h,
-        root: { rtype: r.rtype, id: r.id },
-        ...(bounded ? { bounded } : {}),
-      });
-    }
-    return out;
-  }
-
   /** Is (rtype, id) — held, or a tombstone — inside one of `scopes`? */
   inScopes(
     rtype: string,
@@ -4864,7 +3296,7 @@ export class Core {
         if (
           (id === sc.root.id ||
             this.homes.isDescendantOrWas(rtype, id, sc.root.id)) &&
-          (!sc.bounded || !this.lazyBetween(rtype, id, sc.root.id))
+          (!sc.bounded || !this.unitLegs.lazyBetween(rtype, id, sc.root.id))
         )
           return true;
         continue;
@@ -4878,270 +3310,6 @@ export class Core {
         return true;
     }
     return false;
-  }
-
-  /** What is where a snapshot of `sub` is complete only by a move its home
-   *  hasn't answered: that the snapshot lacks it says nothing about it. */
-  movedInto(
-    sub: SubScope,
-    scopes: readonly SnapshotScope[]
-  ): string[] {
-    return this.places.waitingMoves().flatMap((w) => {
-      const from = w.pre.place?.parent;
-      if (!from) return [];
-      const { rtype, id } = from;
-      const wasIn =
-        this.inScopes(rtype, id, scopes) &&
-        this.selects({ ...sub, types: [rtype] }, rtype, id, true);
-      return wasIn ? [] : [w.id];
-    });
-  }
-
-  /** Writes of ours awaiting their decider's ack (`rtype\0id`): our own, and
-   *  those we forwarded for a writer. */
-  pendingKeys(): Set<string> {
-    const out = new Set<string>();
-    for (const p of this.pendingAcks.values())
-      out.add(`${p.col.rtype}\0${p.id}`);
-    for (const f of this.forwardedAcks.values())
-      if (!f.expired) out.add(`${f.col.rtype}\0${f.id}`);
-    return out;
-  }
-
-  /** Does a write to (col, id) wait for its answer: of its own, or a removal
-   *  or restore of something above? */
-  isWaitedOn(col: AnyCollection, id: string): boolean {
-    return this.waiting().some((w) =>
-      [w, ...(w.carried ?? [])].some((e) => e.id === id && e.col === col)
-    );
-  }
-
-  /** The unanswered removal that hides (col, id) here. */
-  hiddenBy(col: AnyCollection, id: string): Waiting | undefined {
-    return this.waiting().find(
-      (w) =>
-        w.write.op === 'remove' &&
-        !w.yielded &&
-        [w, ...(w.carried ?? [])].some((e) => e.id === id && e.col === col)
-    );
-  }
-
-  /** Does this peer hold (col, id) for itself, whatever any source says:
-   *  it is the home, or a write of ours to it is pending? */
-  isKept(
-    col: AnyCollection,
-    id: string,
-    pending: Set<string> = this.pendingKeys()
-  ): boolean {
-    if (pending.has(`${col.rtype}\0${id}`)) return true;
-    return this.homes.homeKey(col.rtype, id) === this.id;
-  }
-
-  /** Is something in our copy of snapshot document `d` (the document, a
-   *  field, its place) stamped newer than there? */
-  heldIsNewer(col: AnyCollection, d: SnapshotDoc): boolean {
-    const newer = (a: HLC | undefined, b: HLC | undefined): boolean =>
-      !!a && (!b || compareHLC(a, b) > 0);
-    const { root, paths, place } = col.replica.captureState(d.id);
-    if (newer(root, d.v) || newer(place?.v, d.at?.v ?? d.v)) return true;
-    const theirs = Object.entries(d.paths ?? {});
-    for (const [path, v] of paths)
-      if (
-        newer(v, d.v) &&
-        !theirs.some(([p, pv]) => pathAtOrAbove(p, path) && !newer(v, pv))
-      )
-        return true;
-    return false;
-  }
-
-  /** Stop holding `keys` here, without removing them anywhere: each
-   *  document (or tombstone) is forgotten (`Collection.forgetLocal`),
-   *  children before parents, and every subscriber of ours that was served
-   *  one — but `except` — is told in a DropMsg (an endpoint, a tab, relays
-   *  nothing). What this peer keeps for itself (isKept) and what `filter`
-   *  refuses stay. `expand`: each key's whole held subtree goes with it. */
-  forgetDocs(
-    keys: readonly { rtype: string; id: string }[],
-    opts: {
-      expand?: boolean;
-      except?: string;
-      origin?: string;
-      filter?: (col: AnyCollection, id: string) => boolean;
-      /** Also what this peer keeps for itself. */
-      all?: boolean;
-    } = {}
-  ): void {
-    const pending = this.pendingKeys();
-    const picked: { col: AnyCollection; id: string; depth: number }[] = [];
-    const seen = new Set<string>();
-    const add = (rtype: string, id: string): void => {
-      const key = `${rtype}\0${id}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      const col = this.collections.get(rtype);
-      if (!col?.stores) return;
-      if (!col.replica.has(id) && !col.replica.isTombstoned(id)) return;
-      if (!opts.all && this.isKept(col, id, pending)) return;
-      if (opts.filter && !opts.filter(col, id)) return;
-      const depth = col.replica.has(id)
-        ? col.ancestorChain(id).length
-        : (this.homes.tombChains.get(id)?.length ?? 1);
-      picked.push({ col, id, depth });
-    };
-    for (const { rtype, id } of keys) {
-      if (opts.expand) {
-        for (const d of this.postOrder(id)) {
-          const t = this.index.rtypeOf(d);
-          if (t !== undefined) add(t, d);
-        }
-        for (const [tid, chain] of this.homes.tombChains)
-          if (chain.slice(1).includes(id)) {
-            const t = [...this.collections.values()].find((c) =>
-              c.replica.isTombstoned(tid)
-            )?.rtype;
-            if (t !== undefined) add(t, tid);
-          }
-      }
-      add(rtype, id);
-    }
-    // Nobody but us knows of these.
-    for (const { id } of [...picked])
-      for (const d of this.removals.below(id))
-        if (this.isLocal(d.col, d.id)) add(d.col.rtype, d.id);
-    if (!picked.length) return;
-    // Children before parents.
-    picked.sort((a, b) => b.depth - a.depth);
-    // Told before they go: who was served each is read off the index.
-    this.announceDrops(picked, opts.except);
-    for (const { col, id } of picked) {
-      col.forgetLocal(id, {
-        origin: opts.origin ?? this.id,
-        channel: col.baseOf(id),
-      });
-      this.homes.noteHome(id, this.homes.tombHomes.get(id));
-      this.homes.tombChains.delete(id);
-      this.homes.tombHomes.delete(id);
-    }
-  }
-
-  /** Tell each subscriber of ours that was served one of `docs` (but
-   *  `except`) that we no longer hold it (DropMsg). An endpoint (a tab)
-   *  relays nothing. */
-  announceDrops(
-    docs: readonly { col: AnyCollection; id: string }[],
-    except?: string
-  ): void {
-    if (this.upstream || !docs.length) return;
-    for (const [peer, subs] of this.inSubs) {
-      if (peer === except || !this.links.has(peer)) continue;
-      const out = docs
-        .filter(
-          ({ col, id }) =>
-            !this.isLocal(col, id) &&
-            subs.some((s) =>
-              this.selects(s.sub, col.rtype, id, true)
-            ) &&
-            this.access.readable(peer, col.rtype, id)
-        )
-        .map(({ col, id }) => ({ rtype: col.rtype, id }));
-      for (const { id } of out) this.shake(id);
-      if (out.length) this.transmit(peer, { t: 'drop', docs: out });
-    }
-  }
-
-  /** A source of ours stopped holding documents (see DropMsg), or serving
-   *  them to us (they moved): forget those one of our subscriptions to it
-   *  selects, or that none selects any more, unless we keep them for
-   *  ourselves or an active subscription to their home itself serves them.
-   *  A document already gone here still has its tombstone cleared. */
-  handleDrop(from: string, msg: DropMsg): void {
-    if (!Array.isArray(msg.docs)) return;
-    const legs = [...this.outSubs.values()].filter((l) => l.peer === from);
-    if (!legs.length) return;
-    const covered = this.coveredNow();
-    const out: { rtype: string; id: string }[] = [];
-    for (const d of msg.docs) {
-      if (!d || typeof d.rtype !== 'string' || typeof d.id !== 'string')
-        continue;
-      const col = this.collections.get(d.rtype);
-      if (!col?.stores || !this.access.maySay(from, { ...d, origin: '' })) continue;
-      if (msg.refused) {
-        if (!this.pendingKeys().has(`${d.rtype}\0${d.id}`))
-          out.push(...this.removals.restBelow(d.id));
-        if (!col.replica.has(d.id)) {
-          if (!this.isWaitedOn(col, d.id)) col.replica.unparkAll(d.id);
-          continue;
-        }
-      }
-      const selected = legs.some((l) =>
-        this.selects(l.sub, d.rtype, d.id, true)
-      );
-      // Moved out of what we subscribe to: nothing else covers it either.
-      if (!selected && covered(d.rtype, d.id)) continue;
-      // Once our own writes to it are answered.
-      if (this.pendingKeys().has(`${d.rtype}\0${d.id}`)) {
-        this.owedDrops.set(
-          `${d.rtype}\0${d.id}`,
-          msg.refused ? 'gone' : 'unserved'
-        );
-        continue;
-      }
-      const home = this.homes.homeKey(d.rtype, d.id);
-      if (home !== undefined && home !== from && this.servedBy(home, col, d.id))
-        continue;
-      out.push({ rtype: d.rtype, id: d.id });
-    }
-    if (out.length) {
-      this.forgetDocs(out, { except: from, origin: from });
-      // What we wrote below one meanwhile (without an ack) left with it.
-      const still = this.coveredNow();
-      const left = out
-        .filter((d) => !this.index.has(d.id))
-        .flatMap((d) => this.removals.unackedBelow(d.id))
-        .filter((d) => !still(d.rtype, d.id));
-      if (left.length) this.forgetDocs(left, { origin: from });
-      this.forgetLeftBelow(out, from);
-    }
-    if (msg.refused)
-      for (const d of msg.docs)
-        if (!this.index.has(d.id)) this.places.yieldMovesInto(d.id);
-  }
-
-  /** Does an active subscription leg to `peer` select (col, id)? */
-  servedBy(peer: string, col: AnyCollection, id: string): boolean {
-    for (const leg of this.outSubs.values())
-      if (
-        leg.peer === peer &&
-        leg.status === 'active' &&
-        this.selects(leg.sub, col.rtype, id, true)
-      )
-        return true;
-    return false;
-  }
-
-  /** The link to participant `tab` dropped: a cache of its home (a
-   *  short-lived one) goes. Its own server forgets the whole tree and tells
-   *  its subscribers; any other peer keeps what an active subscription to
-   *  someone else still serves — that peer tells it when it goes. */
-  forgetShortLivedHome(tab: string): void {
-    const had = this.granting.tabHomes.get(tab);
-    if (had) {
-      this.granting.tabHomes.delete(tab);
-      for (const leg of [...had.legs.values()]) this.dropLeg(leg, false);
-    }
-    const own = this.homes.isOwnParticipant(tab);
-    this.forgetDocs([{ rtype: HOME_RTYPE, id: tab }], {
-      expand: true,
-      filter: own
-        ? undefined
-        : (col, id) =>
-            ![...this.outSubs.values()].some(
-              (leg) =>
-                leg.peer !== tab &&
-                leg.status === 'active' &&
-                this.selects(leg.sub, col.rtype, id, true)
-            ),
-    });
   }
 
   // --- acks --------------------------------------------------------------------------------
@@ -5271,7 +3439,7 @@ export class Core {
     this.transmit(to, msg);
     if (msg.status === 'rejected') {
       this.layersAgain(col, id, to);
-      const hides = this.hiddenBy(col, id);
+      const hides = this.caches.hiddenBy(col, id);
       if (hides) (hides.untold ??= []).push({ to, col, id });
       else this.tellIfGone(to, col, id);
     }
@@ -5287,29 +3455,29 @@ export class Core {
       const below = [id, ...(carried ?? []).map((e) => e.id)]
         .filter((d) => !this.index.has(d))
         .flatMap((d) => this.removals.restBelow(d));
-      if (below.length) this.forgetDocs(below);
+      if (below.length) this.caches.forgetDocs(below);
       return;
     }
     if (write.op !== 'upsert' && write.op !== 'move') return;
     if (!col.replica.has(id) || this.homes.homeKey(col.rtype, id) !== undefined) return;
-    if (this.coveredNow()(col.rtype, id)) return;
-    this.forgetDocs([{ rtype: col.rtype, id }]);
+    if (this.subs.coveredNow()(col.rtype, id)) return;
+    this.caches.forgetDocs([{ rtype: col.rtype, id }]);
   }
 
   /** Forget what a source told us to while a write to it still waited.
    *  `taken`: the write its home just took. */
   settleOwed(taken?: Waiting): void {
-    this.askMissed();
+    this.unitLegs.askMissed();
     if (!this.owedDrops.size) return;
     if (taken && taken.write.op !== 'remove') {
       const key = `${taken.col.rtype}\0${taken.id}`;
       if (this.owedDrops.get(key) === 'gone') this.owedDrops.delete(key);
     }
-    const pending = this.pendingKeys();
+    const pending = this.caches.pendingKeys();
     const due = [...this.owedDrops.keys()].filter((k) => !pending.has(k));
     for (const k of due) this.owedDrops.delete(k);
     if (due.length)
-      this.forgetDocs(
+      this.caches.forgetDocs(
         due.map((k) => {
           const i = k.indexOf('\0');
           return { rtype: k.slice(0, i), id: k.slice(i + 1) };
@@ -5491,7 +3659,7 @@ export class Core {
     const now = col.replica.has(id) ? this.holders(col, id) : [];
     const doc = col.replica.raw(id);
     // Hidden by a removal that waits: they had that, and hear how it ends.
-    if (!doc && this.hiddenBy(col, id)) return;
+    if (!doc && this.caches.hiddenBy(col, id)) return;
     if (doc) this.tellStanding(col, id);
     for (const peer of new Set([...(before ?? []), ...now])) {
       if (peer === except) continue;
@@ -5978,7 +4146,7 @@ export class Core {
 
   /** Send `peer` the layers of a document it is being sent. */
   sendLayers(col: AnyCollection, id: string, peer: string): void {
-    const subs = this.inSubs.get(peer) ?? [];
+    const subs = this.serving.inSubs.get(peer) ?? [];
     const layers = this.layersFor(peer, col, id, (ch) =>
       subs.some((s) => this.channelOk(s.sub, ch))
     );
@@ -6257,7 +4425,7 @@ export class Core {
     });
     for (const [to, msg] of out) this.transmit(to, msg);
     if (docs.length)
-      this.forgetDocs(docs, {
+      this.caches.forgetDocs(docs, {
         expand: true,
         all: true,
         except: from,
@@ -6481,7 +4649,7 @@ export class Core {
           if (!this.isLocal(col, id))
             this.fanout(col, env, undefined, this.homes.deciderFor(col, id));
         } else if (over(c.at))
-          this.forgetDocs([{ rtype: col.rtype, id }], { expand: true, all: true });
+          this.caches.forgetDocs([{ rtype: col.rtype, id }], { expand: true, all: true });
         continue;
       }
       if (
@@ -6600,7 +4768,7 @@ export class Core {
   ): string[] {
     const out: string[] = [];
     if (this.isLocal(col, id)) return out;
-    for (const [peerId, subs] of this.inSubs) {
+    for (const [peerId, subs] of this.serving.inSubs) {
       if (!this.links.has(peerId)) continue;
       for (const s of subs) {
         if (layer !== undefined && !this.channelOk(s.sub, layer)) continue;
@@ -6745,7 +4913,7 @@ export class Core {
     const out = this.egress(peerId, msg);
     if (!out) return;
     if (!lossy) this.blobService.noteEgress(peerId, out);
-    this.tellParents(peerId, out);
+    this.unitLegs.tellParents(peerId, out);
     const framed = link.sendFrame && this.shapes.encode(peerId, out);
     if (framed) {
       if (framed.shape) link.send(framed.shape);
@@ -6808,7 +4976,7 @@ export class Core {
               return (
                 col &&
                 this.access.readable(peerId, d.rtype, d.id) &&
-                (!this.inSubs.has(peerId) ||
+                (!this.serving.inSubs.has(peerId) ||
                   !col.replica.has(d.id) ||
                   this.holders(col, d.id).includes(peerId))
               );
@@ -6903,26 +5071,6 @@ export class Core {
         return c;
       }
     return undefined;
-  }
-
-  /** Drop the subscriptions no grant covers any more, and send the others a
-   *  fresh snapshot when the subscriber's grants changed: a wider grant
-   *  brings documents nobody writes to, and nothing else would deliver them
-   *  (the subscriber forgets what it may no longer read itself, see
-   *  forgetUnreadable). */
-  revalidateInSubs(): void {
-    for (const [peerId, subs] of [...this.inSubs]) {
-      const grants = this.access.grantsFor(peerId);
-      const key = grantsKey(grants);
-      const kept = subs.filter((s) => this.subCovered(grants, s.sub));
-      if (kept.length) this.inSubs.set(peerId, kept);
-      else this.inSubs.delete(peerId);
-      for (const s of kept) {
-        if (s.grants === key) continue;
-        s.grants = key;
-        this.sendSnapshot(peerId, s.subId, s.sub);
-      }
-    }
   }
 
   safeTaps(

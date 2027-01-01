@@ -221,14 +221,14 @@ export class Shares {
     if (want && !same) {
       // The new interest first, so ending the old one forgets nothing the
       // new one still selects.
-      const interest = this.core.newInterest({
+      const interest = this.core.subs.newInterest({
         root: { rtype: share.root.rtype, id: share.root.id },
         types,
       });
       interest.share = id;
-      this.core.interests.set(interest.id, interest);
+      this.core.subs.interests.set(interest.id, interest);
       this.shareInterests.set(id, interest);
-      this.core.reconcileInterest(interest);
+      this.core.subs.reconcileInterest(interest);
     } else if (!want) this.shareInterests.delete(id);
     if (had && (!want || !same)) had.handle.unsubscribe();
   }

@@ -104,7 +104,7 @@ export class Homes {
       seen.add(cur);
       const p = this.core.index.has(cur)
         ? this.core.index.parentRefOf(cur)
-        : this.core.aboveUnheld(cur);
+        : this.core.unitLegs.aboveUnheld(cur);
       if (!p) return undefined;
       if (p.rtype === HOME_RTYPE) return p.id;
       if (p.rtype === SHARE_RTYPE) {
@@ -165,7 +165,7 @@ export class Homes {
         ? this.homeKey(up.rtype, up.id)
         : undefined;
     }
-    if (this.core.hiddenAbove.has(id)) return this.homeOf(rtype, id);
+    if (this.core.unitLegs.hiddenAbove.has(id)) return this.homeOf(rtype, id);
     if (this.tombHomes.has(id)) return this.tombHomes.get(id);
     const ancestors = (this.tombChains.get(id) ?? []).slice(1);
     for (const a of ancestors) {

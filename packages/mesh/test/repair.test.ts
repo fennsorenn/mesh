@@ -196,7 +196,7 @@ describe('on a live link', () => {
     quiet();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { a, b, flush } = await two({ compareAfterMs: 20 });
-    const sub = [...b['core'].outSubs.keys()][0];
+    const sub = [...b['core'].subs.outSubs.keys()][0];
     const take = (p: MeshPeer, from: string, m: object) =>
       p['core'].linking.onMessage(from, m as never);
     for (const bad of [undefined, null, 5, 'x', {}, [5], [null]]) {

@@ -95,7 +95,7 @@ export class PeerClocks {
       // (What waits to be loaded came before this, too.)
       const queued = this.core.loading.lazyQueues.get(senderId);
       const forget = () =>
-        void (this.core.closed || this.core.forgetLate(ended!));
+        void (this.core.closed || this.core.subs.forgetLate(ended!));
       if (queued) void queued.then(forget, forget);
       else forget();
     }
@@ -119,7 +119,7 @@ export class PeerClocks {
   clockReady(peerId: string, state: ClockState): void {
     if (state.ready || this.clocks.get(peerId) !== state) return;
     state.ready = true;
-    this.core.reconcileInterests();
+    this.core.subs.reconcileInterests();
   }
 
   /** Translate the collection's declared clock fields in incoming data from

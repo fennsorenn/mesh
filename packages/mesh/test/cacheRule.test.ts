@@ -498,7 +498,7 @@ describe('a cached subtree (server B caches A’s space for its tab T)', () => {
         await xx.flush();
         return s;
       };
-      const inner = xx.t['core'];
+      const inner = xx.t['core'].subs;
       const spy = inner.handleSubOk.bind(inner);
       inner.handleSubOk = (from, m) => {
         complete.push(m.complete);
@@ -521,7 +521,7 @@ describe('a cached subtree (server B caches A’s space for its tab T)', () => {
     const xx = await linked();
     try {
       const complete: SubOkMsg['complete'][] = [];
-      const t = xx.t['core'];
+      const t = xx.t['core'].subs;
       const orig = t.handleSubOk.bind(t);
       t.handleSubOk = (from, m) => {
         complete.push(m.complete);

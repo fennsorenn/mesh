@@ -145,8 +145,8 @@ export class GrantDelivery {
         for (const peer of this.core.links.keys()) this.deliverGrants(peer);
         this.core.keyBook.sendKeys();
         this.core.linking.sendRosters();
-        this.core.admitPending();
-        this.core.revalidateInSubs();
+        this.core.serving.admitPending();
+        this.core.serving.revalidateInSubs();
       }
     } finally {
       this.flushingGrants = false;
@@ -251,14 +251,14 @@ export class GrantDelivery {
     // Chain grants from `senderId` change what its participants may do here;
     // our server's delivery changes what anyone may do here (delegated).
     if (senderId === this.core.upstream || !this.core.upstream) {
-      this.core.admitPending();
-      this.core.revalidateInSubs();
+      this.core.serving.admitPending();
+      this.core.serving.revalidateInSubs();
       this.core.mail.recheck();
     }
     if (this.core.homes.isOwnParticipant(senderId)) this.syncTabHome(senderId);
-    this.core.reconcileInterests();
+    this.core.subs.reconcileInterests();
     // Who gets a snapshot from it first compares with that (handleSubOk).
-    if (![...this.core.outSubs.values()].some((l) => l.peer === senderId))
+    if (![...this.core.subs.outSubs.values()].some((l) => l.peer === senderId))
       this.core.sendAgain(senderId);
     // Forgotten while the share documents still place what is forgotten,
     // so our tabs are told (DropMsg) before a withdrawn share goes.
@@ -314,10 +314,10 @@ export class GrantDelivery {
       .filter((g) => g.rights.read);
     const out = held.filter(({ rtype, id }) => {
       const col = this.core.collections.get(rtype);
-      if (!col || this.core.isKept(col, id)) return false;
+      if (!col || this.core.caches.isKept(col, id)) return false;
       return !grants.some((g) => this.core.access.covers(g, rtype, id));
     });
-    if (out.length) this.core.forgetDocs(out);
+    if (out.length) this.core.caches.forgetDocs(out);
   }
 
   /** A server caches the home tree of each linked participant that lets it
@@ -347,15 +347,15 @@ export class GrantDelivery {
       return;
     if (had) {
       this.tabHomes.delete(tab);
-      for (const leg of [...had.legs.values()]) this.core.dropLeg(leg, true);
+      for (const leg of [...had.legs.values()]) this.core.subs.dropLeg(leg, true);
     }
     if (!types.length || !this.core.links.has(tab)) return;
-    const interest = this.core.newInterest(
+    const interest = this.core.subs.newInterest(
       { types, root: { rtype: HOME_RTYPE, id: tab } },
       undefined,
       tab
     );
     this.tabHomes.set(tab, interest);
-    this.core.reconcileInterest(interest);
+    this.core.subs.reconcileInterest(interest);
   }
 }
