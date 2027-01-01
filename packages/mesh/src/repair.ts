@@ -258,6 +258,10 @@ export class Repair {
     // (What is left out for longer has its time in `offers`.)
     const at = this.offers.get(sub);
     if (at !== undefined && now >= at) this.offers.delete(sub);
+    if (skip.length && this.quietMs) {
+      this.offers.set(sub, Math.min(at ?? Infinity, now + this.quietMs));
+      this.wake();
+    }
     const tries = this.tries.get(sub);
     for (const { id, hash } of given.docs) {
       const t = tries?.get(id);
@@ -358,14 +362,11 @@ export class Repair {
     this.asks.delete(sub);
     const except = new Set(msg.except);
     const docs = held.filter((d) => !except.has(d.id));
-    // A write of ours is on its way, or its answer: those later.
+    // A write of ours is on its way, or its answer: the source leaves those
+    // out, and compares again a while later.
     const open = this.host.isActive(sub)
       ? held.filter((d) => Number.isNaN(d.hash) || this.wroteNow(d.id))
       : [];
-    if (open.length && this.quietMs) {
-      this.asks.set(sub, { peer, at: Date.now() + this.quietMs });
-      this.wake();
-    }
     if (open.some((d) => !except.has(d.id)))
       return this.host.transmit(peer, {
         t: 'sum_ask',

@@ -4543,6 +4543,11 @@ export class MeshPeer implements PeerCore {
   };
 
   indexRemove(id: string, only?: string): void {
+    // What it leaves below nothing is to be compared, too.
+    for (const c of this.index.childrenOf(id)) {
+      const t = this.index.rtypeOf(c);
+      if (t !== undefined) this.repair.touched(t, c);
+    }
     const rtype = this.index.rtypeOf(id);
     if (only !== undefined && rtype !== undefined && rtype !== only) return;
     if (rtype !== undefined) this.noteHome(id, this.homeKey(rtype, id) ?? this.lastHome(id));
@@ -8515,9 +8520,14 @@ export class MeshPeer implements PeerCore {
     const left = gone
       .filter((d) => !this.index.has(d.id))
       .flatMap((d) => this.below(d.id))
-      .filter((d) => this.homeKey(d.col.rtype, d.id) === undefined)
+      .filter((d) => this.isLoose(d.col.rtype, d.id))
       .map((d) => ({ rtype: d.col.rtype, id: d.id }));
     if (left.length) this.forgetDocs(left, { origin: from });
+  }
+
+  /** Does it sit below nothing, neither here nor as its source said? */
+  private isLoose(rtype: string, id: string): boolean {
+    return this.index.has(id) && this.homeOf(rtype, id) === undefined;
   }
 
   /** Documents of `sub`'s types that sit below none we know. */
@@ -8526,7 +8536,7 @@ export class MeshPeer implements PeerCore {
     for (const [rtype, col] of this.collections)
       if (sub.types.includes(rtype))
         for (const id of col.replica.ids())
-          if (!this.isLocal(col, id) && this.homeKey(rtype, id) === undefined)
+          if (!this.isLocal(col, id) && this.isLoose(rtype, id))
             out.push({ col, id });
     return out;
   }
@@ -8563,13 +8573,10 @@ export class MeshPeer implements PeerCore {
             ? this.outSubs.get(sub)?.sub
             : this.inSubs.get(peer)?.find((s) => s.subId === sub)?.sub;
           if (!scope || scope === NO_UNIT_YET) return false;
-        return (
-          this.selects(scope, rtype, id, true) ||
-          // One that sits below nothing here.
-          (ours &&
-            scope.types.includes(rtype) &&
-            this.homeKey(rtype, id) === undefined)
-        );
+          if (!scope.types.includes(rtype)) return false;
+          // Forgotten, nothing says where it was. Below nothing, neither.
+          if (ours ? this.isLoose(rtype, id) : !this.index.has(id)) return true;
+          return this.selects(scope, rtype, id, true);
         },
         given: (peer, subId) => {
           const sub = this.inSubs.get(peer)?.find((s) => s.subId === subId)?.sub;
@@ -8599,6 +8606,7 @@ export class MeshPeer implements PeerCore {
             const waits =
               pending.has(`${col.rtype}\0${id}`) || this.isWaitedOn(col, id);
             if ((tombstoned && !waits) || this.isLocal(col, id)) return;
+            if (!waits && this.isLoose(col.rtype, id)) return; // below
             if (this.homeKey(col.rtype, id) === this.id) return;
             if (!this.inScopes(col.rtype, id, complete)) return;
             docs.push({
@@ -8609,8 +8617,9 @@ export class MeshPeer implements PeerCore {
             });
           });
           // Below nothing: the source knows where it is, or that it is gone.
+          // (Any hash but its own, and none that adds nothing to the sum.)
           for (const { col, id } of this.loose(leg.sub))
-            if (!pending.has(`${col.rtype}\0${id}`)) docs.push({ id, hash: 0 });
+            if (!pending.has(`${col.rtype}\0${id}`)) docs.push({ id, hash: 1 });
           return docs;
         },
         send: (peer, subId, ids, gone) => {
@@ -8890,7 +8899,7 @@ export class MeshPeer implements PeerCore {
         this.isWaitedOn(col, d.id) ||
         (part &&
           col.replica.has(d.id) &&
-          (inside(col, d.id) || !this.homeKey(d.rtype, d.id)) &&
+          (inside(col, d.id) || this.isLoose(d.rtype, d.id)) &&
           !kept(col, d.id) &&
           !this.sendOnce(col, d.id, senderId, d))
       ) {
@@ -9049,7 +9058,11 @@ export class MeshPeer implements PeerCore {
         if (part) this.repair.took(senderId, id, ['extra'], !wasActive);
       });
       for (const { col, id } of part ? this.loose(entry.sub) : [])
-        if (goneThere!.has(id) && !this.isKept(col, id, pending)) {
+        if (
+          goneThere!.has(id) &&
+          !absent.some((d) => d.id === id) &&
+          !this.isKept(col, id, pending)
+        ) {
           absent.push({ rtype: col.rtype, id });
           this.repair.took(senderId, id, ['extra'], !wasActive);
         }
@@ -10663,6 +10676,11 @@ export class MeshPeer implements PeerCore {
       );
       if (e.gone ? !near.some((w) => !w.gone) : near.some((w) => w.path === path))
         continue;
+      // The document was written since, which clears it.
+      const base =
+        this.channels.get(ch)?.clearedByBase &&
+        col.replica.effectiveStamp(id, path);
+      if (base && compareHLC(e.v, base) <= 0) continue;
       this.once(col, id, ch, path, e.v, peer);
     }
   }

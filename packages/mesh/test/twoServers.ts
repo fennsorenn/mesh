@@ -9,6 +9,7 @@ import type { ModelDecl, WriteHandle } from '../src/collection.js';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { deepEqual } from '../src/paths.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
+import type { Digest } from '../src/replica.js';
 import { SHARE_RTYPE } from '../src/share.js';
 import { atHome, home, RUCD } from './grantShapes.js';
 import { declare, colOf } from './declare.js';
@@ -246,6 +247,14 @@ export async function twoServers({
         })
         .map((d) => `${n} holds ${d.id} below nothing`)
     );
+    // The hashes they compare are kept: no change may leave one behind.
+    for (const [n, p] of Object.entries(peers))
+      for (const t of TYPES) {
+        const { replica } = colOf<Doc>(p, t);
+        for (const id of replica.ids())
+          if (!deepEqual(shown(replica.digest(id)!), shown(replica.freshDigest(id))))
+            return `${n} has an old hash of ${id}`;
+      }
     return (
       same('A#a', outside ? 'R' : 'A', A) ??
       same('B', 'R', A) ??
@@ -273,6 +282,8 @@ export async function twoServers({
     close: () => Object.values(peers).forEach((p) => p.close()),
   };
 }
+
+const shown = (d: Digest) => [d.doc, Object.fromEntries(d.layers)];
 
 /** Run a script: how a peer differs from the home at the end (undefined: all
  *  agree), and what became of each write. */
