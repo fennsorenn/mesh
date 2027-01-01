@@ -186,7 +186,7 @@ export class Layering {
     if (!col.replica.has(env.id)) {
       // Gone, or hidden by a removal that waits for its answer: the values
       // wait with it.
-      if (!env.v || !this.core.admitOp(senderId, env, col, true)) return;
+      if (!env.v || !this.core.incoming.admitOp(senderId, env, col, true)) return;
       this.layerVia.set(env, senderId);
       this.core.removals.noteUnder(env);
       this.applyLayerEnv(col, env);
@@ -197,12 +197,12 @@ export class Layering {
       );
       if (hop && cameFrom(senderId, env)) {
         this.core.routing.towardDecider.set(env, hop);
-        if (arrived.sig) this.core.passAsSent(senderId, col, env, arrived);
+        if (arrived.sig) this.core.incoming.passAsSent(senderId, col, env, arrived);
         this.core.routing.deliver(env, new Set([hop]));
       }
       return;
     }
-    if (!this.core.admitOp(senderId, env, col)) {
+    if (!this.core.incoming.admitOp(senderId, env, col)) {
       if (cameFrom(senderId, env) && !this.isLossy(env))
         this.answerLayer(senderId, env, col);
       return;
@@ -226,7 +226,7 @@ export class Layering {
       return;
     }
     env = { ...env, data: writes };
-    if (arrived.sig) this.core.passAsSent(senderId, col, env, arrived);
+    if (arrived.sig) this.core.incoming.passAsSent(senderId, col, env, arrived);
     this.layerVia.set(env, senderId);
     const change = this.applyLayerEnv(col, env);
     if (!change) return;
@@ -273,7 +273,7 @@ export class Layering {
     if (env.op === 'upsert' && !env.path && !isObject(env.data)) return;
     if (this.isLocal(col, env.id) || !this.core.keyBook.isProven(senderId, env))
       return;
-    if (!this.core.admitOp(senderId, env, col)) return;
+    if (!this.core.incoming.admitOp(senderId, env, col)) return;
     const arrived = env;
     if (col.cfg.clockFields)
       env = {
@@ -289,7 +289,7 @@ export class Layering {
     this.core.clock.observe(env.v!);
     if (this.core.channels.get(env.ch)!.validated)
       try {
-        const checked = this.core.checkWrite(
+        const checked = this.core.writes.checkWrite(
           col,
           env.op,
           env.id,
@@ -323,7 +323,7 @@ export class Layering {
     });
     if (!change) return;
     this.core.endings.startBeat();
-    if (arrived.sig) this.core.passAsSent(senderId, col, env, arrived);
+    if (arrived.sig) this.core.incoming.passAsSent(senderId, col, env, arrived);
     this.core.routing.relay(
       col,
       env,
@@ -497,7 +497,7 @@ export class Layering {
 
   removedBefore(col: AnyCollection, id: string, v: HLC, origin: string): void {
     for (const change of col.replica.removedBefore(id, v, { origin }))
-      this.core.notifyLater(() => col.notify(change));
+      this.core.sets.notifyLater(() => col.notify(change));
   }
 
   /** The layers that came with a document in a snapshot: they apply like any

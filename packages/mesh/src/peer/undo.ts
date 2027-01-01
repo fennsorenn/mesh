@@ -27,7 +27,7 @@ export class UndoLog {
   /** Log a step that isn't a document write (see {@link UndoStep}) into the
    *  open batch's action, or as an action of its own. */
   recordUndoStep(step: UndoStep): void {
-    this.pushUndo(step, this.core.currentGroup);
+    this.pushUndo(step, this.core.sets.currentGroup);
   }
 
   canUndo(): boolean {
@@ -137,7 +137,7 @@ export class UndoLog {
               : 'remove'
             : 'upsert';
     const channel = this.core.collections.get(e.rtype)?.order.main ?? '';
-    this.core.reportOutcome(
+    this.core.sets.reportOutcome(
       { status: 'rejected', reason },
       { rtype: e.rtype, id: e.id, op, channel, replay: mode }
     );
@@ -269,8 +269,8 @@ export class UndoLog {
     let batch!: OpenBatch;
     try {
       // An action travels back as it went out: one set for each home.
-      this.core.runLocalSet(() => {
-        batch = this.core.currentSet!.batch;
+      this.core.sets.runLocalSet(() => {
+        batch = this.core.sets.currentSet!.batch;
         for (const r of resolved) {
           this.replaying = { group, entry: r.e };
           if (r.step) r.step[mode]();
@@ -320,7 +320,7 @@ export class UndoLog {
     if (e.op === 'created' && e.unsaved) this.undoSave(col, e, e.unsaved);
     else if (e.op === 'created') col.remove(e.id);
     else if (e.op === 'removed')
-      this.core.localWrite(col, {
+      this.core.writes.localWrite(col, {
         op: 'restore',
         id: e.id,
         channel: col.order.main!,
@@ -341,7 +341,7 @@ export class UndoLog {
       // Only this peer had it.
       const place = col.replica.placeOf(e.id);
       col.remove(e.id);
-      this.core.localWrite(col, {
+      this.core.writes.localWrite(col, {
         op: 'upsert',
         id: e.id,
         data: doc,
@@ -351,7 +351,7 @@ export class UndoLog {
       return;
     }
     const data: UnsaveRequest = { base, by, writes: fieldWrites(e.after, doc) };
-    this.core.localWrite(col, {
+    this.core.writes.localWrite(col, {
       op: 'unsave',
       id: e.id,
       channel: col.order.main!,
@@ -381,7 +381,7 @@ export class UndoLog {
         };
         e.after = data;
       }
-      this.core.localWrite(col, {
+      this.core.writes.localWrite(col, {
         op: 'upsert',
         id: e.id,
         data: e.after,
@@ -405,7 +405,7 @@ export class UndoLog {
     const channel = col.order.main!;
     const data = fieldWrites(from, to);
     if (data.length)
-      this.core.localWrite(col, { op: 'fields', id, data, channel });
+      this.core.writes.localWrite(col, { op: 'fields', id, data, channel });
     if (
       !back ||
       !cur ||
@@ -416,7 +416,7 @@ export class UndoLog {
     const place = this.core.ordering.placeAt(id, back);
     const now = col.replica.placeOf(id);
     if (now?.parent?.id !== place.parent?.id || now?.order !== place.order)
-      this.core.localWrite(col, { op: 'move', id, channel, place });
+      this.core.writes.localWrite(col, { op: 'move', id, channel, place });
   }
 
   /** Guarded policy for a whole action: what it wrote must still stand,

@@ -120,7 +120,7 @@ export class Caches {
     };
     for (const { rtype, id } of keys) {
       if (opts.expand) {
-        for (const d of this.core.postOrder(id)) {
+        for (const d of this.core.sets.postOrder(id)) {
           const t = this.core.index.rtypeOf(d);
           if (t !== undefined) add(t, d);
         }
@@ -172,7 +172,7 @@ export class Caches {
             this.core.access.readable(peer, col.rtype, id)
         )
         .map(({ col, id }) => ({ rtype: col.rtype, id }));
-      for (const { id } of out) this.core.shake(id);
+      for (const { id } of out) this.core.incoming.shake(id);
       if (out.length) this.core.routing.transmit(peer, { t: 'drop', docs: out });
     }
   }

@@ -134,7 +134,7 @@ export class GrantDelivery {
    *  is in. */
   flushGrants(): void {
     if (this.flushingGrants || this.grantBatches) return;
-    if (this.core.currentSet || this.core.heldNotes) return;
+    if (this.core.sets.currentSet || this.core.sets.heldNotes) return;
     this.flushingGrants = true;
     try {
       while (this.grantsDue) {

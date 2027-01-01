@@ -145,7 +145,7 @@ export class Endings {
         (ch, _e, path) => ch === l.ch && paths.has(path),
         { origin: from }
       ))
-        this.core.notifyLater(() => col.notify(change));
+        this.core.sets.notifyLater(() => col.notify(change));
     }
     // The subscribers hear of the documents like of any we stop holding.
     for (const d of docs) tell(hop(d.rtype, d.id))?.docs.push(d);

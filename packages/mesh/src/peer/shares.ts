@@ -173,7 +173,7 @@ export class Shares {
   }
 
   flushShares(): void {
-    if (this.flushingShares || this.core.currentSet || this.core.heldNotes)
+    if (this.flushingShares || this.core.sets.currentSet || this.core.sets.heldNotes)
       return;
     this.flushingShares = true;
     try {
@@ -294,7 +294,7 @@ export class Shares {
       (d) => !deepEqual(col.get(d.id), d)
     );
     if (!gone.length && !changed.length) return;
-    this.core.batch(() => {
+    this.core.sets.batch(() => {
       for (const d of gone) col.remove(d.id, { undo: false });
       for (const d of changed) col.set(d.id, '', d, { undo: false });
     });

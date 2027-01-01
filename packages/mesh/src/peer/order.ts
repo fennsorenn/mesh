@@ -204,7 +204,7 @@ export class Ordering {
       stamp &&
       this.isOrdered(col) &&
       this.core.homes.homeKey(parent.rtype, parent.id) === this.core.id &&
-      this.core.placeWins(col, env) &&
+      this.core.incoming.placeWins(col, env) &&
       (sibling === undefined ||
         (sibling !== env.id &&
           (this.core.index.parentOf(sibling) === parent.id ||
@@ -356,13 +356,13 @@ export class Ordering {
         room.forEach((key, n) => keys.set(kids[i + 1 + n].id, key));
       }
     if (!keys.size) return;
-    this.core.batch(() => {
+    this.core.sets.batch(() => {
       for (const { rtype, id, order } of kids) {
         const key = keys.get(id);
         const col = this.core.collections.get(rtype);
         const parent = col?.replica.placeOf(id)?.parent;
         if (!col || !parent || key === undefined || key === order) continue;
-        this.core.localWrite(col, {
+        this.core.writes.localWrite(col, {
           op: 'move',
           id,
           channel: col.baseOf(id),

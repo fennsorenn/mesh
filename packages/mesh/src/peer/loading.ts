@@ -92,7 +92,7 @@ export class Loading {
     const after = (): unknown =>
       op === 'remove'
         ? undefined
-        : this.core.composeCandidate(
+        : this.core.writes.composeCandidate(
             col,
             op,
             id,
@@ -136,7 +136,7 @@ export class Loading {
    *  subscription covering it, a write awaiting its ack, a local observer? */
   lazyHeld(root: string, ids: ReadonlySet<string>): boolean {
     // A set that is refused puts back what it changed: beside the rest.
-    if (this.core.currentSet) return true;
+    if (this.core.sets.currentSet) return true;
     // Another home's: this peer's storage isn't asked for those, and what
     // brought them doesn't bring them twice.
     const rtype = this.core.index.rtypeOf(root);

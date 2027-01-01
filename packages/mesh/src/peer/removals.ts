@@ -109,7 +109,7 @@ export class Removals {
     const trees = this.removedTrees;
     this.dropRemoved(key);
     trees.set(key, tree);
-    this.core.currentSet?.kept.push(key);
+    this.core.sets.currentSet?.kept.push(key);
     for (const d of tree.docs) {
       const same = this.removedBodies.get(d.id);
       if (same) same.add(d);
@@ -145,14 +145,14 @@ export class Removals {
     this.removal = { id, v };
     try {
       for (const d of this.below(id).reverse()) {
-        this.core.localWrite(d.col, {
+        this.core.writes.localWrite(d.col, {
           op: 'remove',
           id: d.id,
           channel: d.col.baseOf(d.id),
           undo: false,
           partOf: {},
         });
-        if (this.core.currentSet?.failed !== undefined) return;
+        if (this.core.sets.currentSet?.failed !== undefined) return;
       }
     } finally {
       this.removal = outer;
@@ -192,7 +192,7 @@ export class Removals {
       if (this.core.index.clash(d.rtype, d.id) !== undefined) continue;
       const place = i === 0 ? at : d.place;
       if (i > 0 && !this.core.index.has(place.parent?.id ?? '')) continue;
-      this.core.localWrite(col, {
+      this.core.writes.localWrite(col, {
         op: 'upsert',
         id: d.id,
         data: d.doc,
@@ -201,7 +201,7 @@ export class Removals {
         undo: false,
         partOf: { v },
       });
-      if (this.core.currentSet?.failed !== undefined) return;
+      if (this.core.sets.currentSet?.failed !== undefined) return;
     }
   }
 
@@ -234,7 +234,7 @@ export class Removals {
         pre: col.replica.captureState(id),
         channel,
         unplace: !this.core.index.has(id),
-        preTomb: this.core.tombPlace(id),
+        preTomb: this.core.sets.tombPlace(id),
         stamp: v,
       };
       const before = this.core.routing.holders(col, id);
@@ -275,7 +275,7 @@ export class Removals {
       if (!e.stamp) continue;
       const pre = this.takeOut(e, e.stamp);
       if (!pre) continue;
-      this.core.restoreEntry({ ...e, pre });
+      this.core.sets.restoreEntry({ ...e, pre });
       for (const u of e.under ?? []) {
         if (u.op === 'layer') {
           this.core.layering.applyLayerEnv(e.col, u);

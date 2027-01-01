@@ -37,7 +37,7 @@ export class Moves {
       const changed = new Set(
         [...above, ...now].filter((a) => above.has(a) !== now.has(a))
       );
-      this.core.notifyLater(() => {
+      this.core.sets.notifyLater(() => {
         for (const d of ids.slice(1)) {
           const t = this.core.index.rtypeOf(d);
           if (t)
@@ -48,8 +48,8 @@ export class Moves {
       const serve = () => this.serveMoved(refs, was, heard);
       // Without an ack it stands even if the set it is in is refused.
       if (this.core.collections.get(rtype)?.isSaved(id))
-        this.core.afterCommit(serve);
-      else this.core.afterTx(serve);
+        this.core.sets.afterCommit(serve);
+      else this.core.sets.afterTx(serve);
     };
   }
 
@@ -99,7 +99,7 @@ export class Moves {
     const ids = refs.map((r) => r.id);
     this.core.unitLegs.tellAbove(refs);
     const now = this.servedAmong(ids);
-    this.core.txScope(() => {
+    this.core.sets.txScope(() => {
       for (const [peer, is] of now) {
         const had = was.get(peer) ?? new Set();
         const docs = refs.filter(

@@ -31,11 +31,11 @@ export class CollectionHost implements PeerCore {
   }
 
   localWrite<T extends object>(col: Collection<T>, w: LocalWrite): WriteHandle {
-    return this.core.localWrite(col, w);
+    return this.core.writes.localWrite(col, w);
   }
 
   refuseWrite(rtype: string, w: LocalWrite, reason: string): WriteHandle {
-    return this.core.refuseWrite(rtype, w, reason);
+    return this.core.sets.refuseWrite(rtype, w, reason);
   }
 
   connected(peerId: string): boolean {
@@ -59,7 +59,7 @@ export class CollectionHost implements PeerCore {
   }
 
   forTaps(change: AppliedChange<any>): Partial<AppliedChange<any>> {
-    return this.core.forTaps(change);
+    return this.core.writes.forTaps(change);
   }
 
   isOwnHome(rtype: string, id: string): boolean {
@@ -119,7 +119,7 @@ export class CollectionHost implements PeerCore {
   }
 
   notifyLater(fn: () => void): void {
-    this.core.notifyLater(fn);
+    this.core.sets.notifyLater(fn);
   }
 
   lazyRead(id: string): void {
@@ -147,7 +147,7 @@ export class CollectionHost implements PeerCore {
   }
 
   get inSet(): boolean {
-    return this.core.inSet;
+    return this.core.sets.inSet;
   }
 
   lazyIsLoading(id: string): boolean {

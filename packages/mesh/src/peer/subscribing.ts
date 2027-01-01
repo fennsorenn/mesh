@@ -421,7 +421,7 @@ export class Subscribing {
         });
         this.core.layering.takeLayers(senderId, col, d, entry, wholly(col, d.id));
         this.core.acks.restate(col, d.id, had, senderId);
-        for (const f of after) this.core.runAfter(f);
+        for (const f of after) this.core.sets.runAfter(f);
         continue;
       }
       // Inside a complete scope the snapshot's copy is the state there, even
@@ -508,7 +508,7 @@ export class Subscribing {
         });
       }
       this.core.layering.takeLayers(senderId, col, d, entry, wholly(col, d.id));
-      if (anyApplied) for (const f of after) this.core.runAfter(f);
+      if (anyApplied) for (const f of after) this.core.sets.runAfter(f);
     }
 
     // 3. Tombstones (only of documents outside the complete scopes).

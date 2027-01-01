@@ -428,10 +428,10 @@ export class Links {
       case 'op':
         if (this.isDirect(msg)) this.noteSiblingTraffic(msg.origin);
         this.core.blobService.noteIngress(senderId, msg);
-        return this.core.handleOp(senderId, msg);
+        return this.core.incoming.handleOp(senderId, msg);
       case 'tx':
         this.core.blobService.noteIngress(senderId, msg);
-        return this.core.handleTx(senderId, msg.ops);
+        return this.core.incoming.handleTx(senderId, msg.ops);
       case 'above':
         if (this.core.routes.isSibling(senderId)) return;
         return this.core.unitLegs.handleAbove(senderId, msg);

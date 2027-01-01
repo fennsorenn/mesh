@@ -136,7 +136,7 @@ export class Places {
     )
       this.core.unitLegs.unitsShift(id);
     this.core.index.set(rtype, id, at.parent, at.order);
-    if (this.core.homes.tombChains.delete(id)) this.core.shake(id);
+    if (this.core.homes.tombChains.delete(id)) this.core.incoming.shake(id);
     this.core.homes.tombHomes.delete(id);
     if (rtype === SHARE_RTYPE) this.core.sharing.shareHeld(id);
     this.core.mail?.changed();

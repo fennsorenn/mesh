@@ -189,7 +189,7 @@ export class MeshPeer {
    *  the set: a write after an `await` is a set of its own, which is
    *  logged. */
   batch<T>(fn: () => T): T {
-    return this.core.batch(fn);
+    return this.core.sets.batch(fn);
   }
 
   /** Called for every write of this peer's own that doesn't end `acked` or
@@ -198,12 +198,12 @@ export class MeshPeer {
   onOutcome(
     cb: (outcome: ReportedOutcome, write: WriteInfo) => void
   ): () => void {
-    return this.core.onOutcome(cb);
+    return this.core.sets.onOutcome(cb);
   }
 
   /** PeerCore: a write refused before it is one. */
   refuseWrite(rtype: string, w: LocalWrite, reason: string): WriteHandle {
-    return this.core.refuseWrite(rtype, w, reason);
+    return this.core.sets.refuseWrite(rtype, w, reason);
   }
 
   /** Run `fn` once the set being committed on this peer is in (all of its
@@ -211,13 +211,13 @@ export class MeshPeer {
    *  once. For side effects of a write that must not happen for a write
    *  that doesn't stand (see ValidateContext.afterCommit). */
   afterCommit(fn: () => void): void {
-    this.core.afterCommit(fn);
+    this.core.sets.afterCommit(fn);
   }
 
   /** PeerCore: run an observer notification now, or once the tx being
    *  applied is all in. */
   notifyLater(fn: () => void): void {
-    this.core.notifyLater(fn);
+    this.core.sets.notifyLater(fn);
   }
 
   /** Log a step that isn't a document write (see {@link UndoStep}) into the
@@ -308,7 +308,7 @@ export class MeshPeer {
 
   /** PeerCore: what taps are told beside a change (see AppliedChange). */
   forTaps(c: AppliedChange<any>): Partial<AppliedChange<any>> {
-    return this.core.forTaps(c);
+    return this.core.writes.forTaps(c);
   }
 
   /** The documents of this peer's home that mount what is shared as `share`
@@ -451,7 +451,7 @@ export class MeshPeer {
   }
 
   get inSet(): boolean {
-    return this.core.inSet;
+    return this.core.sets.inSet;
   }
 
   lazyIsLoading(id: string): boolean {
@@ -469,7 +469,7 @@ export class MeshPeer {
   }
 
   localWrite<T extends object>(c: Collection<T>, w: LocalWrite): WriteHandle {
-    return this.core.localWrite(c, w);
+    return this.core.writes.localWrite(c, w);
   }
 
   /** What comparing with other peers found: each document that wasn't the

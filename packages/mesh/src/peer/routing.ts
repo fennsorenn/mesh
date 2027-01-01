@@ -124,17 +124,17 @@ export class Routing {
   deliver(env: OpEnvelope, targets: Set<string>): void {
     const lossy = this.core.layering.isLossy(env);
     // Before it goes to anyone: what was sent is not to change (encode).
-    if (!(this.core.txOut && env.v))
+    if (!(this.core.sets.txOut && env.v))
       for (const t of targets) this.core.keyBook.signMine([env], t);
     for (const t of targets) {
       if (t === this.core.id) continue;
       if (this.core.linking.isDirect(env))
         this.core.linking.noteSiblingTraffic(t);
       // Inside a tx scope, stamped ops wait to go out together.
-      if (this.core.txOut && env.v) {
-        const list = this.core.txOut.get(t);
+      if (this.core.sets.txOut && env.v) {
+        const list = this.core.sets.txOut.get(t);
         if (list) list.push(env);
-        else this.core.txOut.set(t, [env]);
+        else this.core.sets.txOut.set(t, [env]);
       } else this.transmit(t, env, lossy);
     }
   }

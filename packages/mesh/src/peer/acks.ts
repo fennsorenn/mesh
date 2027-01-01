@@ -41,7 +41,7 @@ export class Acks {
       );
       const replays = this.core.history.replaying && {
         group: this.core.history.replaying.group,
-        part: this.core.currentSet!,
+        part: this.core.sets.currentSet!,
       };
       this.pendingAcks.set(opId, { ...p, replays, timer, resolve });
     });
@@ -146,7 +146,7 @@ export class Acks {
       )
         this.restate(col, id, undefined, to);
       // Told to forget it while this was on its way: it is here, though.
-      if (this.core.isShaken(id) && this.core.routing.holders(col, id).includes(to))
+      if (this.core.incoming.isShaken(id) && this.core.routing.holders(col, id).includes(to))
         this.sendState(col, id, to);
       if (fwd.write.op === 'remove')
         for (const e of msg.lost
@@ -179,9 +179,9 @@ export class Acks {
       this.core.layering.layersAgain(col, id, to);
       const hides = this.core.caches.hiddenBy(col, id);
       if (hides) (hides.untold ??= []).push({ to, col, id });
-      else this.core.tellIfGone(to, col, id);
+      else this.core.incoming.tellIfGone(to, col, id);
     }
-    for (const u of fwd.untold ?? []) this.core.tellIfGone(u.to, u.col, u.id);
+    for (const u of fwd.untold ?? []) this.core.incoming.tellIfGone(u.to, u.col, u.id);
     this.settleOwed(msg.status === 'rejected' ? undefined : fwd);
   }
 
@@ -367,7 +367,7 @@ export class Acks {
     if (now.doc === undefined && was.doc !== undefined) {
       this.core.homes.noteRemoved(id, preChain);
       this.core.places.indexRemove(id, col.rtype);
-    } else this.core.replaceRestored(col, id, false, undefined);
+    } else this.core.sets.replaceRestored(col, id, false, undefined);
     if (
       deepEqual(was.doc, now.doc) &&
       was.base === now.base &&
@@ -375,9 +375,9 @@ export class Acks {
       was.place?.order === now.place?.order
     )
       return;
-    this.core.noteUnsaved(col, id, was.base, from);
+    this.core.writes.noteUnsaved(col, id, was.base, from);
     this.core.safeTaps(col, change);
-    this.core.notifyLater(() => col.notify(change, preChain));
+    this.core.sets.notifyLater(() => col.notify(change, preChain));
     moved?.(change);
   }
 
@@ -482,8 +482,8 @@ export class Acks {
       origin: this.core.id,
       channel: col.baseOf(id),
     });
-    this.core.replaceRestored(col, id, p.unplace, p.preTomb);
-    this.core.noteUnsaved(col, id, was, this.core.id);
+    this.core.sets.replaceRestored(col, id, p.unplace, p.preTomb);
+    this.core.writes.noteUnsaved(col, id, was, this.core.id);
     // It may have been stored with what another change was told of.
     this.tellStanding(col, id);
     col.notify(restored, preChain);

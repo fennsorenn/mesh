@@ -38,7 +38,7 @@ export class MailLinks {
           : same
             ? col.set(id, 'timeoutMs', timeoutMs, { undo: false, quiet })
             : had
-              ? this.core.refuseWrite(
+              ? this.core.sets.refuseWrite(
                   MAILBOX_RTYPE,
                   { op: 'upsert', id, channel: 'committed', quiet },
                   `id-in-use: mailbox '${id}' is for '${had.type}' on '${had.channel}'`
@@ -85,7 +85,7 @@ export class MailLinks {
       },
       mayRead: (who, type, box) =>
         this.core.access.allows(this.core.access.grantsFor(who), type, box, 'read'),
-      maySend: (who, type, box, id) => this.core.canCreate(who, type, id, box),
+      maySend: (who, type, box, id) => this.core.incoming.canCreate(who, type, id, box),
       sign: (msg) => this.core.signer.signMail(msg),
       unproven: (msg) => {
         const { from, body } = msg;
@@ -98,7 +98,7 @@ export class MailLinks {
           : 'bad-signature';
       },
       store: this.core.cfg.mailStore,
-      watch: (h, w) => this.core.watch(h, w),
+      watch: (h, w) => this.core.sets.watch(h, w),
       warnAt: this.core.cfg.mailWarnAt ?? MAIL_WARN_AT,
       ackTimeoutMs: this.core.cfg.ackTimeoutMs ?? 4000,
     });
