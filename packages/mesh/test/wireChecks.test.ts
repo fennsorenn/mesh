@@ -308,7 +308,7 @@ describe('who speaks for what', () => {
     await both();
     t.collection('note');
     // The tab writes the shared document by hand, through its server.
-    (t as any).links.get('S').send({
+    (t as any).core.links.get('S').send({
       ...x.op({ op: 'patch', id: 'en', path: 'x', data: 1, ack: 'w' }),
       origin: 'S#t',
     });

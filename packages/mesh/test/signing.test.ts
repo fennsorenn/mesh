@@ -216,7 +216,7 @@ describe('the home checks who wrote it', () => {
     ['a document', { op: 'upsert', data: { id: 'n', x: 9 }, at: { parent: home('H'), order: 'V' } }],
   ])('asking for no ack is no way around it: %s', async (_, o) => {
     const w = await world();
-    w.h['onMessage']('S', {
+    w.h['core'].onMessage('S', {
       t: 'op',
       rtype: 'node',
       id: 'n',
@@ -266,7 +266,7 @@ describe('the home checks who wrote it', () => {
     w.toH.on = (m) => {
       if (m.t !== 'op' || !m.ack) return m;
       const op = { ...m, data: 9, sig: undefined };
-      w.s['signer'].signWrites([op]);
+      w.s['core'].signer.signWrites([op]);
       return op;
     };
     expect(await w.outcome(nodes(w.a).set('n', 'x', 1))).toBe('bad-signature');
@@ -295,7 +295,7 @@ describe('the home checks who wrote it', () => {
       send({
         t: 'version',
         protocol: MESH_PROTOCOL,
-        models: at['modelsHash'],
+        models: at['core'].modelsHash,
         key: new Signer().keys.public,
       });
       const detour: Tamper = (m, from) => {
@@ -335,7 +335,7 @@ describe('the home checks who wrote it', () => {
     w.b.grants.grant(atHome('S#b', 'S#a', ['node'], RUCD));
     nodes(w.b).create({ id: 'bs', x: 0 }, { parent: home('S#b') });
     await w.flush();
-    expect(w.b['keyRing'].of('S#a', 0)).toEqual([w.a.keys.public]);
+    expect(w.b['core'].keyRing.of('S#a', 0)).toEqual([w.a.keys.public]);
   });
 
   it('times on the writer’s clock arrive right, though signed as sent', async () => {
@@ -413,11 +413,11 @@ describe('which key counts', () => {
       const from = Date.now();
       const st = (who: string) =>
         t.state({ who, key: t.keys.public, from, until: from + 1000 });
-      w.h['onMessage']('S', { t: 'keys', keys: [st('T'), st('T#a')] });
-      w.h['onMessage']('S', {
+      w.h['core'].onMessage('S', { t: 'keys', keys: [st('T'), st('T#a')] });
+      w.h['core'].onMessage('S', {
         t: 'version',
         protocol: MESH_PROTOCOL,
-        models: w.h['modelsHash'],
+        models: w.h['core'].modelsHash,
         key: t.keys.public,
       });
       const op: OpEnvelope = {
@@ -433,7 +433,7 @@ describe('which key counts', () => {
         ack: '1',
       };
       t.signWrites([op]);
-      w.h['onMessage']('S', op);
+      w.h['core'].onMessage('S', op);
       await w.flush();
       expect(keyOf(w.h, 'toT')).toBeUndefined();
       expect(keyOf(w.h)).toBe(w.s.keys.public);
@@ -482,11 +482,11 @@ describe('which key counts', () => {
 
   it('a server speaks for its own tabs only, whoever passes it on', async () => {
     const w = await world();
-    const ring = w.h['keyRing'];
+    const ring = w.h['core'].keyRing;
     const key = new Signer().keys.public;
     const from = Date.now();
     const s = { key, from, until: from + 1000 };
-    const by = (p: MeshPeer, who: string) => p['signer'].state({ who, ...s });
+    const by = (p: MeshPeer, who: string) => p['core'].signer.state({ who, ...s });
     expect(ring.take(by(w.s, 'S#new'))).toBe(true);
     expect(ring.of('S#new', from)).toEqual([key]);
     // Not another's, not itself, not in another's name, not the home's tabs.
@@ -510,7 +510,7 @@ describe('which key counts', () => {
     c.grants.grant(atHome('C', 'S', ['node'], RUCD, { key: w.s.keys.public }));
     w.join(c, w.a);
     await w.flush();
-    expect(c['keyRing'].of('S#a', Date.now())).toEqual([w.a.keys.public]);
+    expect(c['core'].keyRing.of('S#a', Date.now())).toEqual([w.a.keys.public]);
   });
 
   it('a statement ends, and is renewed while the tab is linked', async () => {
@@ -518,11 +518,11 @@ describe('which key counts', () => {
     const now = () => t;
     const w = await world({ now: { H: now, S: now, 'S#a': now, 'S#b': now } });
     const start = t;
-    const keys = (at: number) => w.h['keyRing'].of('S#a', at);
+    const keys = (at: number) => w.h['core'].keyRing.of('S#a', at);
     expect(keys(start + STATEMENT_MS)).toEqual([w.a.keys.public]);
     expect(keys(start + STATEMENT_MS + 1)).toEqual([]);
     t += STATEMENT_MS / 2;
-    w.s['renewKeys']();
+    w.s['core'].renewKeys();
     await w.flush();
     expect(keys(t + STATEMENT_MS)).toEqual([w.a.keys.public]);
 
@@ -538,10 +538,10 @@ describe('which key counts', () => {
     w.links['S-S#a'].disconnect();
     const end = t + STATEMENT_MS;
     t = end + 1;
-    w.s['renewKeys']();
+    w.s['core'].renewKeys();
     await w.flush();
     expect(keys(t)).toEqual([]);
-    w.h['onMessage']('S', signed[0]);
+    w.h['core'].onMessage('S', signed[0]);
     expect(nodes(w.h).get('n')?.x).toBe(1);
     w.toH.on = (m) => m;
     // Back, it is stated anew, and its next write counts.

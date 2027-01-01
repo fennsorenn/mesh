@@ -125,7 +125,7 @@ async function run(seed: number) {
       } else if (what < 0.88 && p !== s) {
         say(p.id, 'idles');
         time.now += 400;
-        p['units']['sweep']();
+        p['core'].units['sweep']();
       } else if (what < 0.92 && p !== s) {
         const k = tabs.indexOf(p);
         say(p.id, up[k] ? 'link drops' : 'link is back');
@@ -145,11 +145,11 @@ async function run(seed: number) {
       TYPES.flatMap((t) =>
         col(p, t)
           .all()
-          .filter((d) => unit === undefined || s['unitOf'](d.id)?.id === unit)
+          .filter((d) => unit === undefined || s['core'].unitOf(d.id)?.id === unit)
           .map((d) => `${d.id}<${p.tree.parentOf(d.id)?.id} x${d.x}`)
       ).sort();
     for (const t of tabs) {
-      const units = [...t['interests'].values()].flatMap((i) =>
+      const units = [...t['core'].interests.values()].flatMap((i) =>
         i.sub.root ? [i.sub.root.id] : []
       );
       expect(new Set(units).size, `${t.id}: one subscription a unit`).toBe(units.length);
@@ -157,7 +157,7 @@ async function run(seed: number) {
       expect(state(t), `${t.id} with ${units}`).toEqual(want);
       for (const line of state(t)) {
         const id = line.split('<')[0];
-        expect(LAZY.includes(t['index'].rtypeOf(id)!) || !!t.tree.parentOf(id)).toBe(true);
+        expect(LAZY.includes(t['core'].index.rtypeOf(id)!) || !!t.tree.parentOf(id)).toBe(true);
       }
     }
   } finally {

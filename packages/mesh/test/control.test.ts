@@ -212,8 +212,8 @@ describe('request / reply', () => {
     // T3 forges an answer, as itself and as T2.
     const reply = { k: 'reply' as const, name: 'x', id: 'q', data: 'forged' };
     for (const from of ['S#t3', 'S#t2'])
-      t3['transmit']('S', { t: 'mail', to: 'S', from, box: 'box', body: reply });
-    t3['transmit']('S', {
+      t3['core'].transmit('S', { t: 'mail', to: 'S', from, box: 'box', body: reply });
+    t3['core'].transmit('S', {
       t: 'mail',
       to: 'S#t1',
       from: 'S',
@@ -266,7 +266,7 @@ describe('a mailbox somewhere else', () => {
     const { t1, at, flush, box, record, link } = star({ owner });
     const { seen } = record(t1, { keepMs: 40 });
     await flush();
-    const positions = () => at['mail']['boxes'].get('box')!.positions.size;
+    const positions = () => at['core'].mail['boxes'].get('box')!.positions.size;
     link('S#t1').disconnect();
     await flush();
     void box(at).send({ id: 'one' });
@@ -293,8 +293,8 @@ describe('a mailbox somewhere else', () => {
     const { s, h, t1, flush, record } = star();
     const { seen } = record(t1);
     await flush();
-    const relay = vi.spyOn(s as any, 'sendMail');
-    h['transmit']('S', {
+    const relay = vi.spyOn(s['core'], 'sendMail');
+    h['core'].transmit('S', {
       t: 'mail',
       to: 'nobody',
       from: 'H',
@@ -302,7 +302,7 @@ describe('a mailbox somewhere else', () => {
       body: { k: 'unsub', name: 'x' },
     });
     // Nor does it take a word for someone who isn't behind the sender.
-    h['transmit']('S', {
+    h['core'].transmit('S', {
       t: 'mail',
       to: 'S#t1',
       from: 'S#t2',

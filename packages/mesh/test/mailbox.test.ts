@@ -288,11 +288,11 @@ describe('delivery', () => {
       box: 'box',
       body: { k: 'send', type: 'cmd', id: 'bad', data: { n: 'x' }, v: { t: 1, c: 0, n: 'S#a' } },
     };
-    (a as any).signer.signMail(raw);
-    (a as any).transmit('S', raw);
+    (a as any).core.signer.signMail(raw);
+    (a as any).core.transmit('S', raw);
     await w.settle();
     expect(at.got).toEqual([0]);
-    expect((s as any).mail.boxes.get('box').queue).toHaveLength(1);
+    expect((s as any).core.mail.boxes.get('box').queue).toHaveLength(1);
   });
 
   it('moves the position once the callback is done, also when it fails', async () => {
@@ -306,7 +306,7 @@ describe('delivery', () => {
     await w.settle();
     for (const n of [1, 2, 3]) void send(b, n);
     await w.settle();
-    const left = () => (s as any).mail.boxes.get('box').queue.map((m: StoredMail) => m.id);
+    const left = () => (s as any).core.mail.boxes.get('box').queue.map((m: StoredMail) => m.id);
     expect(left()).toEqual(['m1', 'm2', 'm3']);
     // The second is done, the first isn't: nothing is.
     held[1]();
@@ -390,10 +390,10 @@ describe('delivery', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const m = { t: 'mail', to: 'S', from: 'S#a', box: 'box' };
     for (const body of [null, { k: 'send', type: 'cmd', id: 'x', data: 3 }, { k: 'sub', name: 'x' }, { k: 'zzz' }])
-      (a as any).links.get('S').send({ ...m, body });
+      (a as any).core.links.get('S').send({ ...m, body });
     await w.settle();
     expect(warn).toHaveBeenCalledTimes(4);
-    expect((s as any).mail.boxes.size).toBe(0);
+    expect((s as any).core.mail.boxes.size).toBe(0);
   });
 });
 
@@ -417,7 +417,7 @@ describe('how long a message is kept', () => {
     await w.settle();
     expect(later.got).toEqual([2]);
     await vi.advanceTimersByTimeAsync(600);
-    expect((s as any).mail.boxes.get('box').queue).toEqual([]);
+    expect((s as any).core.mail.boxes.get('box').queue).toEqual([]);
   });
 
   it('without: until every subscriber there is, and one at least, has it', async () => {
@@ -434,10 +434,10 @@ describe('how long a message is kept', () => {
     const one = collect(a);
     await w.settle();
     expect(one.got).toEqual([1]);
-    expect((s as any).mail.boxes.get('box').queue).toHaveLength(1);
+    expect((s as any).core.mail.boxes.get('box').queue).toHaveLength(1);
     done();
     await w.settle();
-    expect((s as any).mail.boxes.get('box').queue).toHaveLength(0);
+    expect((s as any).core.mail.boxes.get('box').queue).toHaveLength(0);
     const late = collect(a);
     await w.settle();
     expect(late.got).toEqual([]);
@@ -501,7 +501,7 @@ describe('how long a message is kept', () => {
     const late = collect(b);
     await w.settle();
     expect(late.got).toEqual([]);
-    expect((s as any).mail.boxes.get('box').queue).toEqual([]);
+    expect((s as any).core.mail.boxes.get('box').queue).toEqual([]);
   });
 
   it('a sender that holds the lossy mailbox sends on the lossy way too', async () => {
@@ -613,7 +613,7 @@ describe('the position of a subscription', () => {
     collect(a, { keepMs: 1_000 });
     const stays = collect(b);
     await w.settle();
-    const queue = () => (s as any).mail.boxes.get('box').queue.length;
+    const queue = () => (s as any).core.mail.boxes.get('box').queue.length;
     await w.cut('S', 'S#a');
     void send(s, 1);
     await w.settle();
@@ -630,7 +630,7 @@ describe('the position of a subscription', () => {
     collect(a);
     await w.settle();
     await w.cut('S', 'S#a');
-    const positions = () => (s as any).mail.boxes.get('box').positions.size;
+    const positions = () => (s as any).core.mail.boxes.get('box').positions.size;
     await vi.advanceTimersByTimeAsync(59_000);
     expect(positions()).toBe(1);
     await vi.advanceTimersByTimeAsync(2_000);
@@ -642,7 +642,7 @@ describe('the position of a subscription', () => {
     const one = collect(a, { keepMs: Infinity, name: 'one' });
     const two = collect(b, { keepMs: Infinity, name: 'two' });
     await w.settle();
-    const positions = () => (s as any).mail.boxes.get('box').positions.size;
+    const positions = () => (s as any).core.mail.boxes.get('box').positions.size;
     one.sub.unsubscribe();
     await w.settle();
     expect(positions()).toBe(1);
@@ -682,7 +682,7 @@ describe('the position of a subscription', () => {
     expect(store.boxes.get('box')!.positions).toHaveLength(1);
     await w.link('H', 'S');
     expect(store.boxes.get('box')!.positions).toEqual([]);
-    expect((a as any).mail.ending.size).toBe(0);
+    expect((a as any).core.mail.ending.size).toBe(0);
     // The name is free, and starts over.
     box.subscribe((m) => void got.push(m.data.n), { name: 'x' });
     await w.settle();
@@ -733,8 +733,8 @@ describe('order', () => {
     await w.settle();
     // S holds the next one back as the direct link comes up.
     const late: [string, MailMsg][] = [];
-    const pass = (s as any).handleMail.bind(s);
-    (s as any).handleMail = (from: string, m: MailMsg) =>
+    const pass = (s as any).core.handleMail.bind((s as any).core);
+    (s as any).core.handleMail = (from: string, m: MailMsg) =>
       m.body.k === 'mail' ? void late.push([from, m]) : pass(from, m);
     void send(h, 2);
     await w.settle();
@@ -822,7 +822,7 @@ describe('a mailbox that is loaded on demand', () => {
     expect(unload().unloaded).toBe(true);
     // One that is stored, and ends while the mailbox isn't in memory.
     store.setPosition('box', { peer: 'S#a', name: 'x', seq: 1 });
-    (s as any).mail.receive(
+    (s as any).core.mail.receive(
       { t: 'mail', to: 'S', from: 'S#a', box: 'box', body: { k: 'unsub', name: 'x' } },
       (t: number) => t
     );
@@ -1145,7 +1145,7 @@ describe('grants', () => {
     const { w, s, a } = await star({ timeoutMs: Infinity });
     const at = collect(a, { name: 'x', keepMs: Infinity });
     await w.settle();
-    const box = (s as any).mail.boxes.get('box');
+    const box = (s as any).core.mail.boxes.get('box');
     const g = s.grants.list().find((x) => x.grantee === 'S')!;
     s.grants.revoke(g.id);
     void send(s, 1);

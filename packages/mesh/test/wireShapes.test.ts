@@ -690,8 +690,8 @@ describe('between peers', () => {
     payload[payload.length - 2] ^= 1;
     const before = docs(w.h).get('d')!.pose;
     const v = frame.header.v as { t: number };
-    w.h['onValues']('H#t', () => [
-      w.h['shapes'].decode('H#t', {
+    w.h['core'].onValues('H#t', () => [
+      w.h['core'].shapes.decode('H#t', {
         header: { ...frame.header, v: { ...v, t: v.t + 1 } },
         payload,
       })!,

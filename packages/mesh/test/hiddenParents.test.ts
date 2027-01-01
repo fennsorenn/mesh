@@ -242,12 +242,12 @@ describe('below a parent the subscriber isn’t shown', () => {
     w.join(t, w.s);
     await w.flush();
     const say = (of: string, ...up: [string, string][]) =>
-      w.s['onMessage']('T', {
+      w.s['core'].onMessage('T', {
         t: 'above',
         docs: [{ of: { rtype: 'folder', id: of }, up: up.map(([rtype, id]) => ({ rtype, id })) }],
       });
     const op = (id: string, parent: string, x: number) =>
-      w.s['onMessage']('T', {
+      w.s['core'].onMessage('T', {
         t: 'op', op: 'upsert', rtype: 'node', id, data: { id, x }, ch: 'committed', origin: 'T',
         v: { t: Date.now() + 50, c: 0, n: 'T' }, at: { parent: { rtype: 'folder', id: parent }, order: 'V' },
       });
@@ -257,12 +257,12 @@ describe('below a parent the subscriber isn’t shown', () => {
     say('f8', ['folder', 'f7']);
     say('f8');
     // A tab's own home is the tab's to know.
-    w.a['onMessage']('S', {
+    w.a['core'].onMessage('S', {
       t: 'above',
       docs: [{ of: { rtype: 'folder', id: 'f8' }, up: [{ rtype: 'home', id: 'S#a' }] }],
     });
     for (const p of [w.s, w.a])
-      expect([...p['hiddenAbove'].keys()].sort()).toEqual(['f1', 'f2', 'n1']);
+      expect([...p['core'].hiddenAbove.keys()].sort()).toEqual(['f1', 'f2', 'n1']);
     op('n2', 'f2', 9);
     for (const f of ['f9', 'f8', 'f6']) op(`in ${f}`, f, 9);
     await w.flush();

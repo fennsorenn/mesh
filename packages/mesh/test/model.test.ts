@@ -295,7 +295,7 @@ describe('types nobody declared', () => {
   const subIdOf = async (s: MeshPeer, t: MeshPeer, flush: () => Promise<void>) => {
     void t.subscribe({ types: ['project'] });
     await flush();
-    return s['inSubs'].get(t.id)![0].subId;
+    return s['core'].inSubs.get(t.id)![0].subId;
   };
 
   it('a subscription to one throws', async () => {
@@ -319,8 +319,8 @@ describe('types nobody declared', () => {
     t.subscribe(sub).then(() => (state = 'served'));
     await flush();
     expect(state).toBe('open');
-    expect(s['inSubs'].get('S#t') ?? []).toEqual([]);
-    expect(s['pendingIn'].get('S#t') ?? []).toEqual([]);
+    expect(s['core'].inSubs.get('S#t') ?? []).toEqual([]);
+    expect(s['core'].pendingIn.get('S#t') ?? []).toEqual([]);
     expect(errors.mock.calls.flat().join()).toMatch(
       /refused a subscription from S#t: unknown-type: 'odd'/
     );
@@ -356,7 +356,7 @@ describe('types nobody declared', () => {
     s.collection('odd').create({ id: 'x' });
     s.collection(Project).create({ id: 'p', name: 'P' });
     const sub = { types: ['project', 'odd'] };
-    s['sendSnapshot']('S#t', await subIdOf(s, t, flush), sub);
+    s['core'].sendSnapshot('S#t', await subIdOf(s, t, flush), sub);
     await flush();
     expect(t.collection(Project).get('p')?.name).toBe('P');
     expect(errors.mock.calls.flat().join()).toMatch(
