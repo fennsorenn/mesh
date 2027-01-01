@@ -4,6 +4,9 @@
   "description": "WebSocket and WebRTC transports for @fennsorenn/mesh.",
   "type": "module",
   "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/fennsorenn/mesh.git",

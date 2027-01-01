@@ -101,8 +101,8 @@ once, so after a lost link or a restart one may come again: `mail.id` tells.
   another server has to do something: store its `peer.keys` and pass them as
   `identity.keys` at the next start. Otherwise the other server refuses its writes after a
   restart.
-- The built-in Ed25519 makes keys with the global `crypto`, which Node 18 lacks: use Node 20
-  or later, or pass `signatures`. A faster one from `node:crypto` for any Node server is in
+- The built-in Ed25519 makes keys with the global `crypto`, which Node 18 lacks. **All
+  packages now require Node 20 or later** (`engines`). A faster one from `node:crypto` for any Node server is in
   `packages/mesh/test/nodeEd25519.ts`. For a stream that can't afford signatures, set
   `signed: false` on its channel.
 
