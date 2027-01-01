@@ -638,6 +638,9 @@ interface ClockState {
    *  it, so the first snapshot's clock fields are translated with a measured
    *  offset instead of the 0 fallback. */
   ready: boolean;
+  /** Subscriptions we ended, by the ping sent after: once it is answered,
+   *  nothing for them is on its way any more. */
+  ended: Map<number, SubScope>;
   timers: (ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>)[];
 }
 
@@ -1466,7 +1469,21 @@ export class MeshPeer implements PeerCore {
     this.outSubs.delete(leg.subId);
     this.repair.ended(leg.subId);
     leg.interest.legs.delete(leg.peer);
-    if (tellSource) this.transmit(leg.peer, { t: 'unsub', subId: leg.subId });
+    if (!tellSource) return;
+    this.transmit(leg.peer, { t: 'unsub', subId: leg.subId });
+    const link = this.clocks.get(leg.peer);
+    if (link) link.ended.set(this.ping(leg.peer, link), leg.sub);
+  }
+
+  /** What `peer` sent before it knew that subscription `sub` ended has all
+   *  come: forget that, too. What it sits below is gone already. */
+  private forgetLate(sub: SubScope): void {
+    this.forgetUncovered(sub);
+    const covered = this.coveredNow();
+    const out = this.loose(sub)
+      .filter(({ col, id }) => !this.isKept(col, id) && !covered(col.rtype, id))
+      .map(({ col, id }) => ({ rtype: col.rtype, id }));
+    if (out.length) this.forgetDocs(out);
   }
 
   /** The linked peers that can serve `sub`: those that granted us read on any
@@ -2033,6 +2050,7 @@ export class MeshPeer implements PeerCore {
 
   /** Put a document back as it was before a write of a refused set. */
   private restoreEntry(e: SetEntry, exact = false): void {
+    if (e.pre.doc !== undefined && this.idTaken(e.col, e.id, this.id)) return;
     const preChain = e.col.ancestorChain(e.id);
     const moved = e.pre.place && this.beginMove(e.col.rtype, e.id, e.pre.place);
     const restored = e.col.replica.restoreState(
@@ -2718,13 +2736,11 @@ export class MeshPeer implements PeerCore {
       offset: 0,
       rtt: undefined,
       ready: false,
+      ended: new Map(),
       timers: [],
     };
     this.clocks.set(peerId, state);
-    const ping = (): void => {
-      state.seq++;
-      this.sendTo(peerId, { t: 'ping', seq: state.seq, tSent: this.now() });
-    };
+    const ping = (): void => void this.ping(peerId, state);
     ping();
     // Convergence burst, then steady-state drift tracking.
     for (let i = 1; i <= CLOCK_BURST; i++)
@@ -2741,6 +2757,12 @@ export class MeshPeer implements PeerCore {
     for (const t of state.timers) (t as { unref?: () => void }).unref?.();
   }
 
+  private ping(peerId: string, state: ClockState): number {
+    const seq = ++state.seq;
+    this.sendTo(peerId, { t: 'ping', seq, tSent: this.now() });
+    return seq;
+  }
+
   private stopClockSync(peerId: string): void {
     const state = this.clocks.get(peerId);
     if (!state) return;
@@ -2752,6 +2774,14 @@ export class MeshPeer implements PeerCore {
   private handlePong(senderId: string, msg: PongMsg): void {
     const state = this.clocks.get(senderId);
     if (!state) return;
+    const ended = state.ended.get(msg.seq);
+    if (state.ended.delete(msg.seq)) {
+      // (What waits to be loaded came before this, too.)
+      const queued = this.lazyQueues.get(senderId);
+      const forget = () => void (this.closed || this.forgetLate(ended!));
+      if (queued) void queued.then(forget, forget);
+      else forget();
+    }
     const now = this.now();
     const rtt = now - msg.tSent;
     if (rtt < 0) return; // clock stepped mid-flight — discard
@@ -2834,6 +2864,17 @@ export class MeshPeer implements PeerCore {
 
   idClash(rtype: string, id: string): string | undefined {
     return this.index.clash(rtype, id);
+  }
+
+  /** Document `id` is to come back here (its removal was refused, say), but
+   *  one of another type took its id meanwhile, in another home: it stays away,
+   *  like any document whose id clashes. */
+  private idTaken(col: AnyCollection, id: string, origin: string): boolean {
+    const other = this.index.clash(col.rtype, id);
+    if (other === undefined) return false;
+    console.error(`[mesh] not taken back: ${idInUse(col.rtype, id, other)}`);
+    col.forgetLocal(id, { origin, channel: col.baseOf(id) });
+    return true;
   }
 
   /** The home (reached through `senderId`) sent a document whose id one of
@@ -9669,6 +9710,7 @@ export class MeshPeer implements PeerCore {
     this.pendingAcks.delete(opId);
     this.takeBack(p)();
     this.settleOwed();
+    if (p.replays) this.replayRefused(p.replays);
     p.resolve({ status: 'reverted' });
     // The ack may only be late (a slow decider, a busy link): keep the write
     // for a while so a late verdict still converges us (handleLateAck).
@@ -9749,6 +9791,7 @@ export class MeshPeer implements PeerCore {
   ): void {
     for (const v of [state.root, state.place?.v, ...state.paths.values()])
       if (v) this.clock.observe(v);
+    if (state.doc !== undefined && this.idTaken(col, id, from)) return;
     if (state.place) this.yieldMoves(id, state.place.parent);
     const meta = {
       origin: from,
@@ -9892,7 +9935,10 @@ export class MeshPeer implements PeerCore {
     let pre = this.takeOut(p, p.stamp);
     if (!pre) return;
     if (p.write.op === 'move' && at) pre = { ...pre, place: at };
-    if (pre.doc !== undefined) this.yieldMoves(id, pre.place?.parent);
+    if (pre.doc !== undefined) {
+      if (this.idTaken(col, id, this.id)) return;
+      this.yieldMoves(id, pre.place?.parent);
+    }
     const preChain = col.ancestorChain(id);
     const moved = pre.place && this.beginMove(col.rtype, id, pre.place);
     const was = col.replica.baseOf(id);

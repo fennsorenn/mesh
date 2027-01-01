@@ -145,6 +145,30 @@ describe('a share subscribes while a mount points at it', () => {
     }
   });
 
+  it('a write of its home that crosses the last unmount does not stay here', async () => {
+    const x = await linked();
+    try {
+      await x.flush();
+      expect(x.sDocs.get('leaf')).toBeTruthy();
+      // Neither has heard of the other's.
+      x.aDocs.create({ id: 'late' }, { parent: { rtype: 'doc', id: 'space' } });
+      x.aDocs.move('leaf', { parent: { rtype: 'doc', id: 'late' } });
+      x.sDocs.remove(x.mountId);
+      await x.flush();
+      for (const p of [x.sDocs, x.tDocs])
+        for (const id of ['space', 'inner', 'leaf', 'late'])
+          expect(p.get(id)).toBeUndefined();
+      // Mounted again, all of it is there.
+      x.mount();
+      await x.flush();
+      for (const p of [x.sDocs, x.tDocs])
+        for (const id of ['space', 'inner', 'leaf', 'late'])
+          expect(p.get(id)).toBeTruthy();
+    } finally {
+      x.close();
+    }
+  });
+
   it('a mount made before the share subscribes when the grant arrives', async () => {
     const x = await linked({ mount: false });
     try {

@@ -3,7 +3,9 @@
  * since a value crossed a refusal or a removal, cut down from random runs
  * (twoServersFuzz.test.ts; the number is the seed). The peers find and repair
  * them by comparing (repair.ts); each has to be on record with what differed,
- * so that it isn't mistaken for a script that no longer diverges.
+ * so that it isn't mistaken for a script that no longer diverges. (Those that
+ * need a dropped link are in droppedLinks.test.ts, those of batches in
+ * batchFuzz.test.ts.)
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -219,22 +221,4 @@ describe('known divergences', () => {
       w.close();
     }
   });
-
-  it.todo(
-    'with dropped links, layers: 3019 3025 3032 3064 3067 3093, 13% of 3000–3399'
-  );
-  it.todo('with dropped links, no layers: 3030 3040 3049 3053 3055 3060 3083');
-  it.todo(
-    'batchFuzz: 88 228 230 263 281 286 1077 1219 3028 3101 3110, with taps 2 1036 2011 3158, about 1 of 100: ' +
-      'a write that crosses the refusal of what it is below'
-  );
-  it.todo(
-    'the id of a removed document used for another type in another home, the removal refused: acks hang'
-  );
-  it.todo('an undo that times out keeps its redo step');
-  it.todo(
-    'a write from a home on its way as the last mount of its share goes: it stays in memory here ' +
-      '(mesh-storage fuzz.test.ts, seed 115)'
-  );
-  it.todo('seed 94016, 15 steps, drops ab: a document below a node that is gone');
 });

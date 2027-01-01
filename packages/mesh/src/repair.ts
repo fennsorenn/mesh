@@ -248,7 +248,8 @@ export class Repair {
   }
 
   /** Send our hash, without the documents `skip`. */
-  offer(peer: string, sub: string, skip: readonly string[] = []): void {
+  offer(peer: string, sub: string, without?: readonly string[]): void {
+    const skip = listed(without);
     const given = this.host.given(peer, sub);
     if (!given) return;
     const now = Date.now();
@@ -284,7 +285,7 @@ export class Repair {
     const theirs = new Map(Object.entries(msg.docs));
     const back = this.back.delete(sub);
     const except = new Set(
-      back ? [] : [...(msg.except ?? []), ...this.recent.keys()]
+      back ? [] : [...listed(msg.except), ...this.recent.keys()]
     );
     let tries = this.tries.get(sub);
     if (!tries) this.tries.set(sub, (tries = new Map()));
@@ -360,7 +361,7 @@ export class Repair {
     const held = this.host.held(peer, sub, msg.complete);
     if (!held) return;
     this.asks.delete(sub);
-    const except = new Set(msg.except);
+    const except = new Set(listed(msg.except));
     const docs = held.filter((d) => !except.has(d.id));
     // A write of ours is on its way, or its answer: the source leaves those
     // out, and compares again a while later.
@@ -419,6 +420,10 @@ export class Repair {
     );
   }
 }
+
+/** (It comes from another peer.) */
+const listed = (ids: unknown): string[] =>
+  Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : [];
 
 function sum(docs: readonly Summed[], except?: ReadonlySet<string>): string {
   let out = 0;
