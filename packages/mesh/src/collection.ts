@@ -118,6 +118,10 @@ export interface ValidateContext<T> {
   /** The participant the write originated on (this peer's own id for local
    *  writes). */
   origin: string;
+  /** The channel the write is on. On one above the document's base (a layer)
+   *  the check sees the document as it shows with the write, and `prev` as it
+   *  did before: refuse here what must never have a passing value. */
+  channel: string;
   /** The committed document before this write, if this peer held one (inside
    *  a set: as the set's earlier ops leave it). */
   prev: T | undefined;
@@ -1064,7 +1068,7 @@ export class Collection<T extends object> {
     prev: T | undefined,
     extras: Pick<
       ValidateContext<T>,
-      'parent' | 'decides' | 'store' | 'afterCommit'
+      'channel' | 'parent' | 'decides' | 'store' | 'afterCommit'
     > & {
       /** Where `prev` sat, when that isn't where the document sits here (the
        *  earlier ops of a set moved it). */

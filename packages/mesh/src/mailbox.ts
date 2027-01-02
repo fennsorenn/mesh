@@ -556,6 +556,7 @@ export class Mailboxes {
     const out = m.validate
       ? (m.validate(data, {
           origin: by,
+          channel: m.channels?.[0] ? channelName(m.channels[0]) : MESSAGE_CHANNELS[0],
           prev: undefined,
           parent: { rtype: MAILBOX_RTYPE, id: box },
           decides: !!after,

@@ -1849,7 +1849,7 @@ as the document with its layers up to that one, with `decides: false` and an
 `afterCommit` that never runs, since nothing is committed. A correction there
 becomes values of the layer. A channel with `validated: false` is not checked
 (**decided**, supervising session, 2026-12-31). The
-context (`ValidateContext`: `origin`, `prev`, `parent`, `decides`, `store`,
+context (`ValidateContext`: `origin`, `channel`, `prev`, `parent`, `decides`, `store`,
 `afterCommit`) is described under [Validate in a
 set](#validate-in-a-set-store-decides-aftercommit).
 

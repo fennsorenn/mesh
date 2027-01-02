@@ -637,6 +637,37 @@ describe('layers: values are checked (decision 51)', () => {
     expect(nodes.saved('n')).toEqual({ id: 'n', x: 1 });
   });
 
+  it('the check knows the channel: a field can refuse a passing value', async () => {
+    const seen: string[] = [];
+    const w = await world({
+      types: {
+        node: {
+          parents,
+          channels: ['committed', 'runtime', 'preview'],
+          validate: (d, ctx) => {
+            seen.push(ctx.channel);
+            const was = (ctx.prev as Doc | undefined)?.kind;
+            if (ctx.channel === 'runtime' && (d as Doc).kind !== was)
+              throw new Error('never live');
+            return d as Doc;
+          },
+        },
+      },
+    });
+    w.s.nodes.create({ id: 'n', kind: 'a', x: 1 });
+    await w.flush();
+    const bad = w.a.nodes.set('n', 'kind', 'b', { channel: 'runtime' });
+    expect(await bad.ack).toMatchObject({ status: 'rejected', reason: 'never live' });
+    w.a.nodes.set('n', 'x', 2, { channel: 'runtime' });
+    await w.flush();
+    expect(read([w.s, w.b], 'n')).toEqual([2, 2]);
+    const saved = w.a.nodes.set('n', 'kind', 'b');
+    await w.flush();
+    expect(await saved.ack).toMatchObject({ status: 'acked' });
+    expect(w.s.nodes.get('n')?.kind).toBe('b');
+    expect([...new Set(seen)].sort()).toEqual(['committed', 'runtime']);
+  });
+
   it('of a document that is a preview', async () => {
     const { nodes } = solo(types);
     const bad = nodes.create({ id: 'v', x: -1 }, { channel: 'preview' });

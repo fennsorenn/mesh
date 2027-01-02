@@ -402,6 +402,7 @@ export class Subscribing {
       if (this.core.channels.get(d.ch)!.validated)
         try {
           data = col.validateDoc(data, senderId, col.replica.raw(d.id), {
+            channel: d.ch,
             parent: at.parent,
             decides: false,
             store: this.core.replicaView,
