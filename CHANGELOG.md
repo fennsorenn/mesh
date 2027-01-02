@@ -2,7 +2,7 @@
 
 All five packages have the same version. Newest first.
 
-## 0.5.1 (2027-01-02)
+## 0.6.0 (2027-01-02)
 
 ### Added
 

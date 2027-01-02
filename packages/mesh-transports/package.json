@@ -1,6 +1,6 @@
 {
   "name": "@fennsorenn/mesh-transports",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "WebSocket and WebRTC transports for @fennsorenn/mesh.",
   "type": "module",
   "license": "UNLICENSED",
