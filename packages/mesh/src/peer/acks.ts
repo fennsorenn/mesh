@@ -120,7 +120,10 @@ export class Acks {
         this.core.history.pushUndo(p.undo, p.undoGroup);
       }
       this.settleOwed(p);
-      p.resolve({ status: 'corrected', value: msg.value });
+      p.resolve({
+        status: 'corrected',
+        value: p.col.handed(p.id, msg.value, msg.at),
+      });
       return;
     }
     // rejected: roll back our optimistic write (recency-gated), then converge
@@ -133,7 +136,7 @@ export class Acks {
     p.resolve({
       status: 'rejected',
       reason: msg.reason ?? 'rejected',
-      current: msg.value,
+      current: p.col.handed(p.id, msg.value, msg.at),
     });
   }
 

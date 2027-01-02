@@ -3,6 +3,7 @@ import type { Position } from '../containment.js';
 import { HOME_RTYPE } from '../home.js';
 import type { LazyApi } from '../lazy.js';
 import { MAILBOX_RTYPE } from '../mailbox.js';
+import { handOut } from '../parentSlot.js';
 import type { NodeRef } from '../sync.js';
 import type { DocOp } from '../wire.js';
 import type { Core } from './core.js';
@@ -114,8 +115,11 @@ export class Loading {
       const doc = after();
       if (doc === undefined || !col.cfg.reads) return [];
       try {
-        return col.cfg.reads(doc as never, {
-          prev: col.replica.raw(id) as never,
+        return col.cfg.reads(handOut(doc, parent() ?? null) as never, {
+          prev: handOut(
+            col.replica.raw(id),
+            col.replica.placeOf(id)?.parent ?? null
+          ) as never,
           op,
           parent: parent(),
         });

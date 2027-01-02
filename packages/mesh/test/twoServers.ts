@@ -5,6 +5,7 @@
  * replayed and cut down. `difference` names the first way in which a peer
  * ended up unlike the home.
  */
+import { watchParents } from './parents.js';
 import type { ModelDecl, WriteHandle } from '../src/collection.js';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { deepEqual } from '../src/paths.js';
@@ -145,6 +146,7 @@ export async function twoServers({
   await flushAll();
   for (const p of Object.values(peers)) p.clearUndoHistory();
 
+  const watched = Object.values(peers).map((p) => watchParents(p, TYPES));
   const writes: { edit: Edit; outcome?: string }[] = [];
   const holds = (p: MeshPeer, id: string) =>
     TYPES.some((t) => colOf<Doc>(p, t).get(id));
@@ -262,7 +264,8 @@ export async function twoServers({
       same('B#u', 'R', A) ??
       same('B#t', 'B', B) ??
       same('B#u', 'B', B) ??
-      loose[0]
+      loose[0] ??
+      watched.flatMap((w) => w())[0]
     );
   };
   /** What the peers took again from their source, and why. */

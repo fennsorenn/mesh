@@ -53,6 +53,7 @@ describe('what the package shows', () => {
       'metadataOf',
       'model',
       'modelOf',
+      'parentOf',
       'participantServer',
       'path',
       'randomUUID',
@@ -60,6 +61,7 @@ describe('what the package shows', () => {
       'sha256Hex',
       'shareIdFor',
       'wire',
+      'withParent',
     ]);
   });
 

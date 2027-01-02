@@ -2,6 +2,39 @@
 
 All five packages have the same version. Newest first.
 
+## 0.5.0 (2027-01-02)
+
+### Added
+
+- **A document carries its parent.** `parentOf(doc)` from `@fennsorenn/mesh` reads it from
+  any document the mesh hands out: `get` and `load`, the lists, observers and taps, the
+  React and Svelte bindings, what `validate` and `reads` get, and the document in an outcome
+  (`current`, `value`). No peer is needed, and it is what `peer.tree.parentOf` said at that
+  moment.
+
+  ```ts
+  parentOf(note); // { rtype: 'note', id: 'n1' }, null for a home, undefined on other objects
+  ```
+
+  It sits under a symbol key: a spread copies it, JSON and `structuredClone` don't.
+  **Writes ignore it**, at any depth, so it never reaches a store or another peer. Only
+  `move` and the options of `create` change a parent.
+- `withParent(doc, parent)`: a copy that carries a parent, for tests of code that reads
+  `parentOf`.
+
+### Changed
+
+- A move to another parent hands out a new object, so hooks and memoized components see it.
+  A move among the same siblings doesn't: the lists come in the new order.
+- **Tests that compare whole documents with `toEqual` or `deepStrictEqual` now also see the
+  symbol key.** Compare with `withParent({ … }, parent)` or `toMatchObject({ … })`.
+
+### Fixed
+
+- A document could leave its home: put directly under another server's home, by `move` or by
+  creating its id again, it was accepted. It is refused now (`cross-home`), as it already was
+  below any other document of another home.
+
 ## 0.4.0 (2027-01-01)
 
 The mesh now keeps the tree itself, channels are layers of a document, writes are signed,
