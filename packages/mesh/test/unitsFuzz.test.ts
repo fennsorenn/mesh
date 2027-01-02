@@ -9,6 +9,7 @@
 import { expect, it } from 'vitest';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
+import { watchParents } from './parents.js';
 import { colOf, declare } from './declare.js';
 import { atHome, home, RUCD } from './grantShapes.js';
 
@@ -95,6 +96,7 @@ async function run(seed: number) {
     for (const t of [...TYPES, ...TYPES, ...TYPES, 'node', 'node', 'node'] as Type[])
       create(s, t);
     await flush(3);
+    const watched = all.map((p) => watchParents(p, TYPES));
     for (let i = 0; i < STEPS; i++) {
       time.now += Math.floor(rnd() * 3);
       const p = pick([s, ...tabs, ...tabs]);
@@ -167,6 +169,7 @@ async function run(seed: number) {
         expect(LAZY.includes(t['core'].index.rtypeOf(id)!) || !!t.tree.parentOf(id)).toBe(true);
       }
     }
+    expect(watched.flatMap((w) => w())).toEqual([]);
   } finally {
     for (const p of all) p.close();
   }

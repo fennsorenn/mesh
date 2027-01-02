@@ -33,6 +33,7 @@ import {
 } from './replica.js';
 import type { DocOp } from './wire.js';
 import { GRANT_RTYPE } from './grant.js';
+import { handOut, withoutParents, withParent } from './parentSlot.js';
 import { modelTypeOf, type FieldDecl } from './model.js';
 import type { Place, TreeApi } from './containment.js';
 
@@ -484,13 +485,20 @@ export class Collection<T extends object> {
     const doc = m?.replica.get(id);
     if (doc === undefined) this.peer.lazyMiss?.(this.rtypes(), id);
     else this.peer.lazyRead?.(id);
-    return m?.out(doc);
+    return m?.shown(id);
   }
 
   /** What each channel has for `path` ('' = the document), topmost first.
    *  `v.n` says who wrote it. */
   layers<V = unknown>(id: string, path = ''): LayerEntry<V>[] {
-    return (this.holder(id)?.replica.stack(id, path) ?? []) as LayerEntry<V>[];
+    const m = this.holder(id);
+    const all = (m?.replica.stack(id, path) ?? []) as LayerEntry<V>[];
+    if (path !== '') return all;
+    // The document itself, among the layers over it.
+    const base = m?.replica.baseOf(id);
+    return all.map((e) =>
+      e.channel === base ? { ...e, value: m!.handed(id, e.value) } : e
+    );
   }
 
   /** The value readers see at `path`: that of the topmost layer that has one,
@@ -504,7 +512,7 @@ export class Collection<T extends object> {
   saved<V = unknown>(id: string, path = ''): V | undefined {
     const m = this.holder(id);
     return m?.replica.isPersisted(id)
-      ? (getPath(m.replica.raw(id), path) as V | undefined)
+      ? (getPath(m.stored(id), path) as V | undefined)
       : undefined;
   }
 
@@ -547,7 +555,7 @@ export class Collection<T extends object> {
 
   all(): T[] {
     return this.members.flatMap((m) =>
-      m.replica.ids().map((id) => m.out(m.replica.get(id)) as T)
+      m.replica.ids().map((id) => m.shown(id) as T)
     );
   }
 
@@ -568,13 +576,39 @@ export class Collection<T extends object> {
   private docsOf(refs: NodeRef[]): T[] {
     return refs.flatMap((r) => {
       const m = this.members.find((x) => x.rtype === r.rtype);
-      const doc = m?.out(m.replica.get(r.id)) as T | undefined;
+      const doc = m?.shown(r.id) as T | undefined;
       return doc === undefined ? [] : [doc];
     });
   }
 
-  /** What a read hands out: the document, or with instances on, the
-   *  instance of the model class made from it. */
+  /** The parent `id` is handed out with: what `peer.tree` says now. */
+  private parentNow(id: string, place?: Place): NodeRef | null {
+    return (
+      this.peer.tree.parentOf(id) ??
+      (place ?? this.replica.placeOf(id))?.parent ??
+      null
+    );
+  }
+
+  /** What a read of `id` hands out. */
+  private shown(id: string): T | undefined {
+    return this.out(this.handed(id, this.replica.get(id)));
+  }
+
+  /** @internal `id` as a tap gets it: without its layers, a plain object. */
+  stored(id: string): T | undefined {
+    return this.handed(id, this.replica.raw(id));
+  }
+
+  /** @internal `doc`, a state of document `id`, with its parent on it
+   *  (parentSlot.ts). `place`: where it sits, should it not be held here. */
+  handed<D>(id: string, doc: D, place?: Place): D {
+    if (doc === undefined) return doc;
+    return handOut(doc, this.parentNow(id, place));
+  }
+
+  /** `doc` (with its parent on it), or with instances on, the instance of
+   *  the model class made from it. */
   private out(doc: T | undefined): T | undefined {
     if (!this.asInstances || doc === undefined || doc === null) return doc;
     let inst = this.instances.get(doc);
@@ -992,7 +1026,7 @@ export class Collection<T extends object> {
     change = { ...change, ...this.peer.forTaps(change) };
     if (change.doc !== undefined) {
       const { id } = change;
-      change.doc = this.replica.raw(id);
+      change.doc = this.stored(id);
       change.place = this.replica.placeOf(id);
       const paths = this.replica.pathStampsOf(id);
       change.stamps = {
@@ -1013,11 +1047,25 @@ export class Collection<T extends object> {
     extras: Pick<
       ValidateContext<T>,
       'parent' | 'decides' | 'store' | 'afterCommit'
-    >
+    > & {
+      /** Where `prev` sat, when that isn't where the document sits here (the
+       *  earlier ops of a set moved it). */
+      prevParent?: NodeRef | null;
+    }
   ): T {
-    return this.cfg.validate
-      ? this.cfg.validate(doc, { origin, prev, ...extras })
-      : (doc as T);
+    if (!this.cfg.validate) return doc as T;
+    const {
+      prevParent = prev && this.replica.placeOf(this.idOf(prev))?.parent,
+      ...ctx
+    } = extras;
+    // A copy of its own: a check may correct it in place.
+    return withoutParents(
+      this.cfg.validate(withParent(doc as T, ctx.parent ?? null), {
+        origin,
+        prev: handOut(prev, prevParent ?? null),
+        ...ctx,
+      })
+    );
   }
 
   /** Have what `sel` watches subscribed, if it is to be (units.ts). */
@@ -1066,7 +1114,7 @@ export class Collection<T extends object> {
       op: 'move',
       rtype: this.rtype,
       id,
-      doc: this.out(this.replica.get(id)),
+      doc: this.shown(id),
       place: this.replica.placeOf(id),
       v: by.v,
       origin: by.origin,
@@ -1080,8 +1128,11 @@ export class Collection<T extends object> {
    *  `id` and its ancestors before the change, when it changed them. */
   notify(change: AppliedChange<T>, preChain?: string[]): void {
     this.peer.noteChanged(this.rtype, change);
-    if (this.asInstances && change.doc !== undefined)
-      change = { ...change, doc: this.out(change.doc) };
+    if (change.doc !== undefined)
+      change = {
+        ...change,
+        doc: this.out(this.handed(change.id, change.doc, change.place)),
+      };
     for (const col of [this, ...this.bases]) col.tell(change, preChain);
   }
 

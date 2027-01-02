@@ -43,6 +43,7 @@ export type {
   WriteOutcome,
 } from './collection.js';
 export type { AppliedChange, LayerEntry } from './replica.js';
+export { parentOf, withParent } from './parentSlot.js';
 export type { Place, Position, TreeApi } from './containment.js';
 export { LazyRefusal } from './lazy.js';
 export type { LazyApi, UnloadResult } from './lazy.js';

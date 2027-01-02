@@ -10,6 +10,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { WriteHandle, WriteOutcome } from '../src/collection.js';
 import { createLoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
+import { watchParents } from './parents.js';
 import { colOf, declare } from './declare.js';
 import { atHome, home, RUCD } from './grantShapes.js';
 
@@ -98,6 +99,7 @@ async function run(seed: number, taps = false): Promise<void> {
 
   let n = 0;
   const homeOf = (p: MeshPeer, id: string) => HOMES.find((h) => p.tree.isDescendant(id, h))!;
+  const watched = peers.map((p) => watchParents(p, types));
   const batches: Promise<{ home: string; o: WriteOutcome }[]>[] = [];
   for (let i = 0; i < STEPS; i++) {
     ms += r(2);
@@ -162,6 +164,7 @@ async function run(seed: number, taps = false): Promise<void> {
     expect(types.flatMap((t) => colOf<Doc>(p, t).all()), `${p.id}: below nothing`).toHaveLength(
       view(p, 'A').length + view(p, 'B').length
     );
+  expect(watched.flatMap((w) => w())).toEqual([]);
 }
 
 /** Seeds that ended with a difference before the peers compared what they hold:

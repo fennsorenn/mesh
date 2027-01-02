@@ -1,4 +1,5 @@
 import { flushSync } from 'svelte';
+import { parentOf } from '@fennsorenn/mesh';
 import { describe, expect, it } from 'vitest';
 import {
   meshAll,
@@ -21,6 +22,28 @@ function track<R>(read: () => R) {
   flushSync();
   return { seen, stop };
 }
+
+describe('the parent on the document', () => {
+  it('is on what every binding gives, and a move re-runs its readers', () => {
+    const { notes } = solo();
+    for (const id of ['a', 'b']) notes.create({ id, title: id });
+    notes.create({ id: 'x', title: 'x' }, at('a'));
+    const doc = meshDoc(notes, 'x');
+    const t = track(() => parentOf(doc.current)?.id);
+    const lists = track(() => [
+      meshAll(notes).current.map((d) => parentOf(d)?.id),
+      meshSubtree(notes, 'b').current.map((d) => parentOf(d)?.id),
+      meshChildren(notes, 'a').current.map((d) => parentOf(d)?.id),
+    ]);
+    notes.move('x', at('b'));
+    flushSync();
+    expect(t.seen).toEqual(['a', 'b']);
+    expect(lists.seen.at(0)).toEqual([['S', 'S', 'a'], ['S'], ['a']]);
+    expect(lists.seen.at(-1)).toEqual([['S', 'S', 'b'], ['S', 'b'], []]);
+    t.stop();
+    lists.stop();
+  });
+});
 
 describe('meshDoc', () => {
   it('re-runs readers when the document changes', () => {

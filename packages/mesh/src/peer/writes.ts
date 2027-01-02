@@ -8,6 +8,7 @@ import type {
 } from '../collection.js';
 import type { Place } from '../containment.js';
 import { GRANT_RTYPE, type GrantDoc } from '../grant.js';
+import { withoutParents } from '../parentSlot.js';
 import {
   deepEqual,
   deletePath,
@@ -19,7 +20,7 @@ import {
 import type { AppliedChange } from '../replica.js';
 import { roundFloats } from '../shapes.js';
 import { SHARE_RTYPE } from '../share.js';
-import type { HLC } from '../sync.js';
+import type { HLC, NodeRef } from '../sync.js';
 import type { DocOp, UnsaveRequest } from '../wire.js';
 import type { Core } from './core.js';
 import type { AnyCollection, OpenSet, SetEntry } from './types.js';
@@ -260,7 +261,11 @@ export class Writes {
     origin: string,
     /** The document to compose onto (a set checks each op against what the
      *  ops before it leave behind) and the rest of the validate context. */
-    base: { doc: unknown; hydrate?: boolean } & Pick<
+    base: {
+      doc: unknown;
+      hydrate?: boolean;
+      prevParent?: NodeRef | null;
+    } & Pick<
       ValidateContext<Record<string, unknown>>,
       'parent' | 'decides' | 'store' | 'afterCommit'
     >
@@ -295,6 +300,7 @@ export class Writes {
       cur as Record<string, unknown> | undefined,
       {
         parent: base.parent,
+        prevParent: base.prevParent,
         decides: base.decides,
         store: base.store,
         afterCommit: base.afterCommit,
@@ -311,6 +317,9 @@ export class Writes {
 
   localWrite<T extends object>(c: Collection<T>, w: LocalWrite): WriteHandle {
     const col = c as unknown as AnyCollection;
+    // Where a document in it sat when it was read is not part of it.
+    const data = withoutParents(w.data);
+    if (data !== w.data) w = { ...w, data };
     // A commit clears the previews it lands on, here at once. If it is
     // refused, everyone else has to hear that they are over.
     const ends = this.core.layering.ownPreviews(col, w);
@@ -794,7 +803,7 @@ export class Writes {
       // Logged (as the corrected value, if corrected) once the set is in.
       if (undoEntry && corrected) undoEntry.after = data;
       const outcome: WriteOutcome = corrected
-        ? { status: 'corrected', value: data }
+        ? { status: 'corrected', value: col.handed(w.id, data) }
         : { status: 'acked' };
       const ack = new Promise<WriteOutcome>((resolve) =>
         set.settles.push({ resolve, outcome, undo: undoEntry, undoGroup })

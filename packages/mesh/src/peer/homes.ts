@@ -158,6 +158,8 @@ export class Homes {
    *  whose home this peer does not hold). Undefined when no home is
    *  known. */
   homeKey(rtype: string, id: string): string | undefined {
+    // A home is its own, held here or not.
+    if (rtype === HOME_RTYPE) return id;
     if (this.core.index.has(id)) {
       const home = this.homeOf(rtype, id);
       if (home !== undefined) return home;

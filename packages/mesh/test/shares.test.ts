@@ -18,6 +18,7 @@ import type { AppliedChange } from '../src/replica.js';
 import type { MeshMessage } from '../src/wire.js';
 import { home } from './grantShapes.js';
 import { linked, settle, SHARE_ID, type Doc } from './collabShape.js';
+import { withParent } from '../src/parentSlot.js';
 
 const subs = (log: MeshMessage[]) => log.filter((m) => m.t === 'sub');
 const ALL = { read: true, update: true, create: true, delete: true };
@@ -296,7 +297,9 @@ describe('who decides the cached space', () => {
       // The mount is S's own document.
       expect(x.s['core'].homes.deciderFor(x.sDocs, x.mountId)).toBe('self');
       // The cached root's content is untouched: it still names A's home.
-      expect(x.sDocs.get('space')).toEqual(x.aDocs.get('space'));
+      expect(x.sDocs.saved('space')).toEqual(
+        withParent(x.aDocs.get('space')!, x.s.tree.parentOf('space'))
+      );
     } finally {
       x.close();
     }
