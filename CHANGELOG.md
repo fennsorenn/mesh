@@ -2,6 +2,16 @@
 
 All five packages have the same version. Newest first.
 
+## 0.5.1 (unreleased)
+
+### Fixed
+
+- mesh-react: a component could miss a change and keep showing the old value until the next
+  one. It happened when the change came after the component rendered and before React
+  subscribed it, for example a server's first snapshot while the page mounts. All hooks that
+  read documents (`useMeshSelector` and those built on it) and `useMeshStatus` now look again
+  when they subscribe.
+
 ## 0.5.0 (2027-01-02)
 
 ### Added
