@@ -41,6 +41,18 @@ function selKey(sel: Selector): string {
   return typeof sel === 'string' ? `id:${sel}` : `subtree:${sel.subtree}`;
 }
 
+/** The same value, or a list of the same ones: collections hand out the same
+ *  document until it changes, but a new list every time. */
+function sameItems(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  return (
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((x, i) => Object.is(x, b[i]))
+  );
+}
+
 /** Core helper: subscribe to a selector, recompute a derived value on change,
  *  serve it as a stable snapshot. `compute` must be pure over the collection.
  *
@@ -67,12 +79,20 @@ export function useMeshSelector<T extends object, R>(
   if (state.current === null || state.current.key !== key)
     state.current = { key, value: compute(col) };
   const subscribe = useCallback(
-    (onChange: () => void) =>
-      col.observe(sel, (change) => {
+    (onChange: () => void) => {
+      const off = col.observe(sel, (change) => {
         if (opts?.skip?.(change)) return;
         state.current = { key, value: compute(col) };
         onChange();
-      }),
+      });
+      // A change since the render was before we observed: nobody said so.
+      const value = compute(col);
+      if (!sameItems(state.current!.value, value)) {
+        state.current = { key, value };
+        onChange();
+      }
+      return off;
+    },
     // compute is pure over (col, sel, deps) — all captured in key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [col, key]
@@ -175,11 +195,20 @@ export function useMeshStatus(peer: MeshPeer): MeshStatus {
   const state = useRef<{ value: MeshStatus } | null>(null);
   if (state.current === null) state.current = { value: peer.status() };
   const subscribe = useCallback(
-    (onChange: () => void) =>
-      peer.onStatus((s) => {
+    (onChange: () => void) => {
+      const off = peer.onStatus((s) => {
         state.current = { value: s };
         onChange();
-      }),
+      });
+      // As in useMeshSelector: what changed since the render. (`status()` is a
+      // new object every time, of plain data.)
+      const value = peer.status();
+      if (JSON.stringify(value) !== JSON.stringify(state.current!.value)) {
+        state.current = { value };
+        onChange();
+      }
+      return off;
+    },
     [peer]
   );
   const snapshot = () => state.current!.value;

@@ -18,7 +18,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Version check (`MESH_PROTOCOL` + a hash of the declarations, with the app's optional `modelsVersion`; hash unreleased) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#compatibility-check-version-message) |
 | Blobs: content-addressed, streaming, ranged stores, binary frames with flow control, caller cancellation | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` (`./pacing`) | implemented | [modules/mesh.md](modules/mesh.md#blobs) |
 | Transports: WS server/client, tab↔tab WebRTC (redial backoff, `maxRedialMs`), `browserTransports` helper | `@fennsorenn/mesh-transports` | implemented | [modules/mesh.md](modules/mesh.md#direct-links-tabs) |
-| React bindings | `@fennsorenn/mesh-react` | implemented (no tests of its own) | [modules/mesh.md](modules/mesh.md#packages) |
+| React bindings | `@fennsorenn/mesh-react` | implemented | [modules/mesh.md](modules/mesh.md#packages) |
 | Svelte 5 bindings | `@fennsorenn/mesh-svelte` | implemented | [modules/mesh-svelte.md](modules/mesh-svelte.md) |
 | Per-type lazy loading (`lazy: true`, node/subtree granularity) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#lazy-loading) |
 | Class-based models (`@model`, `@field`; optional instances) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#model-classes) |

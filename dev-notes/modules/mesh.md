@@ -286,6 +286,11 @@ documents.
   under `'**'` kept serving the previously selected argument's value (vspark
   audit bug #3). A hook whose `compute` captures an argument passes it in
   `deps`.
+  `useMeshSelector` computes once more when React subscribes, because a change between the
+  render and the subscription reaches no observer; the cached value is replaced
+  only if it differs (`sameItems` for lists). `useMeshStatus` does the same,
+  comparing as JSON. Tests: `packages/mesh-react/test/hooks.test.tsx` (vitest,
+  jsdom).
 - `useMeshField(collection, id, path, fallback, opts)` — bind one control to
   one field: draft while editing, throttled `preview` writes (default 33ms,
   `previewIntervalMs`), one commit on release; `livePreview: false` keeps the
