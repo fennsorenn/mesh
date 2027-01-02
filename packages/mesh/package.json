@@ -1,6 +1,6 @@
 {
   "name": "@fennsorenn/mesh",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Schema-agnostic replicated document store: peers, links, channels, grant-based projection.",
   "type": "module",
   "license": "UNLICENSED",
