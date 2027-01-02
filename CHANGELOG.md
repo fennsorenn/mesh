@@ -4,6 +4,12 @@ All five packages have the same version. Newest first.
 
 ## 0.5.1 (2027-01-02)
 
+### Added
+
+- `get`, `all`, `children` and `subtree` take `{ upTo: channel }`: the documents without the
+  layers above that channel, for an editor that shows what is saved and being edited but not
+  what runs on top of it.
+
 ### Fixed
 
 - mesh-react: a component could miss a change and keep showing the old value until the next

@@ -104,6 +104,15 @@ export interface PlaceOpts {
   after?: string;
 }
 
+/** What a read shows. */
+export interface ReadOpts {
+  /** Leave out the layers above this channel: an editor shows the document
+   *  with its previews, say, but without the values a graph or an animation
+   *  puts on top. A document without layers up to there is the same object
+   *  while only the ones above change. */
+  upTo?: string | ChannelDef;
+}
+
 /** What a validator knows about the write it is checking. */
 export interface ValidateContext<T> {
   /** The participant the write originated on (this peer's own id for local
@@ -479,13 +488,14 @@ export class Collection<T extends object> {
   /** The document, if it is in memory. A miss of one that is loaded on demand
    *  loads it (lazy.ts) or, on a peer that can't, subscribes its unit
    *  (units.ts); observers of `id` hear when it arrives. `isLoading(id)` tells
-   *  "loading" from "absent", `load(id)` waits. */
-  get(id: string): T | undefined {
+   *  "loading" from "absent", `load(id)` waits. `opts.upTo` leaves out the
+   *  layers above a channel. */
+  get(id: string, opts?: ReadOpts): T | undefined {
     const m = this.holder(id);
     const doc = m?.replica.get(id);
     if (doc === undefined) this.peer.lazyMiss?.(this.rtypes(), id);
     else this.peer.lazyRead?.(id);
-    return m?.shown(id);
+    return m?.shown(id, opts);
   }
 
   /** What each channel has for `path` ('' = the document), topmost first.
@@ -553,30 +563,30 @@ export class Collection<T extends object> {
     return this.peer.lazyIsComplete?.(this.rtypes(), id) ?? true;
   }
 
-  all(): T[] {
+  all(opts?: ReadOpts): T[] {
     return this.members.flatMap((m) =>
-      m.replica.ids().map((id) => m.shown(id) as T)
+      m.replica.ids().map((id) => m.shown(id, opts) as T)
     );
   }
 
   /** Direct children of `id` in this collection, in sibling order. */
-  children(id: string): T[] {
+  children(id: string, opts?: ReadOpts): T[] {
     this.peer.lazyList?.(this.rtypes(), id);
-    return this.docsOf(this.peer.tree.children(id));
+    return this.docsOf(this.peer.tree.children(id), opts);
   }
 
   /** Docs of THIS collection within the (cross-type) subtree under `rootId`,
    *  including the root itself when it belongs to this collection. */
-  subtree(rootId: string): T[] {
+  subtree(rootId: string, opts?: ReadOpts): T[] {
     this.peer.lazyList?.(this.rtypes(), rootId);
-    return this.docsOf(this.peer.tree.subtree(rootId));
+    return this.docsOf(this.peer.tree.subtree(rootId), opts);
   }
 
   /** The documents of `refs` that belong to this collection. */
-  private docsOf(refs: NodeRef[]): T[] {
+  private docsOf(refs: NodeRef[], opts?: ReadOpts): T[] {
     return refs.flatMap((r) => {
       const m = this.members.find((x) => x.rtype === r.rtype);
-      const doc = m?.shown(r.id) as T | undefined;
+      const doc = m?.shown(r.id, opts) as T | undefined;
       return doc === undefined ? [] : [doc];
     });
   }
@@ -591,8 +601,16 @@ export class Collection<T extends object> {
   }
 
   /** What a read of `id` hands out. */
-  private shown(id: string): T | undefined {
-    return this.out(this.handed(id, this.replica.get(id)));
+  private shown(id: string, opts?: ReadOpts): T | undefined {
+    const to = opts?.upTo === undefined ? undefined : channelName(opts.upTo);
+    if (to !== undefined && !this.order.has(to))
+      throw new Error(`${this.rtype}: has no channel '${to}'`);
+    return this.out(
+      this.handed(
+        id,
+        to === undefined ? this.replica.get(id) : this.replica.getUpTo(id, to)
+      )
+    );
   }
 
   /** @internal `id` as a tap gets it: without its layers, a plain object. */

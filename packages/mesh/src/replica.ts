@@ -295,6 +295,8 @@ export class Replica<T extends object> {
    *  (React's useSyncExternalStore requires stable snapshots). Invalidated on
    *  every mutation of the id. */
   private readonly composed = new Map<string, T>();
+  /** The same by channel, for reads that stop at one (see `upTo`). */
+  private readonly composedTo = new Map<string, Map<string, T>>();
   /** id → the hash of its stamps (`digest`), until its next change. */
   private readonly digests = new Map<string, Digest>();
   /** Told of every document that changed in any way (repair.ts). */
@@ -302,6 +304,7 @@ export class Replica<T extends object> {
 
   private touch(id: string): void {
     this.composed.delete(id);
+    for (const m of this.composedTo.values()) m.delete(id);
     this.digests.delete(id);
     this.onTouch?.(id);
   }
@@ -358,6 +361,20 @@ export class Replica<T extends object> {
     if (hit) return hit;
     const out = this.upTo(id);
     if (out !== undefined) this.composed.set(id, out);
+    return out;
+  }
+
+  /** The document with its layers up to `channel`, that one included. Stable
+   *  while nothing in them changes: a document without a layer there is the
+   *  base document itself, whatever lies further up. */
+  getUpTo(id: string, channel: string): T | undefined {
+    let hits = this.composedTo.get(channel);
+    const hit = hits?.get(id);
+    if (hit) return hit;
+    const out = this.upTo(id, channel);
+    if (out === undefined || out === this.docs.get(id)) return out;
+    if (!hits) this.composedTo.set(channel, (hits = new Map()));
+    hits.set(id, out);
     return out;
   }
 

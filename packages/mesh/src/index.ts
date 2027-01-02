@@ -34,6 +34,7 @@ export type {
   ReadDecl,
   ReadsContext,
   ReportedOutcome,
+  ReadOpts,
   Selector,
   StoreView,
   ValidateContext,

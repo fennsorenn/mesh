@@ -802,6 +802,8 @@ collection.layers(id, path?)            // [{ channel, value, v }], topmost firs
 collection.saved(id, path?)             // the saved value, whatever lies over it;
                                         // undefined if the document isn't saved
 collection.isLive(id, path?)            // has a layer above the document a value there?
+collection.get(id, { upTo: channel })   // without the layers above a channel; `all`, `children`,
+                                        // `subtree` take it too
 collection.resolve(id, path, (layers) => …)  // where the topmost value isn't what counts
 collection.baseOf(id)                   // the channel the document is based on
 ```
