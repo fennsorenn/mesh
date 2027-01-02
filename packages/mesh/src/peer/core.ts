@@ -20,6 +20,7 @@ import {
   type ModelRead,
   sameModel,
 } from '../model.js';
+import { handOut } from '../parentSlot.js';
 import { deepEqual } from '../paths.js';
 import type { Repair } from '../repair.js';
 import { Shapes } from '../shapes.js';
@@ -629,7 +630,10 @@ export class Core {
 
   readonly replicaView: StoreView = {
     get: <D>(rtype: string, id: string) =>
-      this.collections.get(rtype)?.replica.raw(id) as D | undefined,
+      handOut(
+        this.collections.get(rtype)?.replica.raw(id),
+        this.replicaView.parentOf(rtype, id) ?? null
+      ) as D | undefined,
     descendants: (rootId: string, rtype?: string) =>
       this.index
         .subtree(rootId)

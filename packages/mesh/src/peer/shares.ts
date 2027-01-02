@@ -1,4 +1,5 @@
 import { HOME_RTYPE } from '../home.js';
+import { handOut } from '../parentSlot.js';
 import { deepEqual } from '../paths.js';
 import { SHARE_RTYPE, type ShareDoc } from '../share.js';
 import { isClientParticipant, type NodeRef, shareIdFor } from '../sync.js';
@@ -124,7 +125,9 @@ export class Shares {
       let m: { home: string; root: { rtype: string; id: string } } | null =
         null;
       try {
-        m = mountOf(doc as never);
+        m = mountOf(
+          handOut(doc, this.core.index.parentRefOf(id) ?? null) as never
+        );
       } catch {
         m = null;
       }

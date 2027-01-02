@@ -64,10 +64,14 @@ notes.move('n2', { after: 'n5' });           // next to n5, under n5's parent
 notes.move('n2', { parent });                // elsewhere, with everything below it
 notes.remove('n1');                          // with everything below it
 
+parentOf(doc); // the parent, on every document you get from the mesh
 peer.tree.parentOf(id); // also children(id, type?), subtree, ancestors, isDescendant
 peer.decider.of('note', id); // whose home it is in; also isSelf, reachable
 ```
 
+- `parentOf(doc)` says where the document sat when you got it. It is under a
+  symbol key: a spread copies it, JSON doesn't, and writes ignore it. In tests,
+  `withParent(doc, parent)` builds such an object.
 - Ids are unique across all types. A create with an id another type uses is
   refused (`id-in-use`). With an id of its own type it replaces the whole
   document, which stays where it is unless you name a place.

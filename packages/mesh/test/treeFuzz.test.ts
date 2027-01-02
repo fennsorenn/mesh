@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createLoopbackPair, type LoopbackPair } from '../src/loopback.js';
 import { createMeshPeer, type MeshPeer } from '../src/peer.js';
 import type { WriteHandle } from '../src/collection.js';
+import { watchParents } from './parents.js';
 import { atHome, home, RUCD } from './grantShapes.js';
 import { declare, colOf } from './declare.js';
 
@@ -127,6 +128,7 @@ async function run(seed: number) {
     else note(`${p.id} redo ${p.redo()}`);
     return undefined;
   };
+  const watched = peers.map((p) => watchParents(p, TYPES));
   const trace: string[] = [];
   const note = (s: string) => TRACE && trace.push(s);
   if (TRACE)
@@ -192,6 +194,7 @@ async function run(seed: number) {
     for (const id of Object.keys(want.out))
       expect(s.tree.isDescendant(id, 'S'), `${id} is loose`).toBe(true);
     for (const p of peers.slice(1)) expect(state(p), p.id).toEqual(want);
+    expect(watched.flatMap((w) => w())).toEqual([]);
   } catch (e) {
     if (TRACE) console.log(trace.join('\n'));
     throw e;

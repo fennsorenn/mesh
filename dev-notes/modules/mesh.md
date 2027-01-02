@@ -384,7 +384,7 @@ there.
 
 | Tier | For | What |
 |---|---|---|
-| `@fennsorenn/mesh` (`src/index.ts`) | apps | peer, collections, models, channels, built-in types, participants, grants, signature schemes, blobs (`BlobRef`, sources), paths (`path`, `getPath`, `setPath`, `REMOVE`) |
+| `@fennsorenn/mesh` (`src/index.ts`) | apps | peer, collections, models, channels, built-in types, participants, grants, signature schemes, blobs (`BlobRef`, sources), paths (`path`, `getPath`, `setPath`, `REMOVE`), `parentOf` and `withParent` |
 | `@fennsorenn/mesh/integration` (`src/integration.ts`) | transports, stores, storage adapters, tests | the transport interface, wire types, `encode`, `MESH_PROTOCOL`, blob stores (`MemoryBlobStore`, `LruStore`, `BlobObjectStore`, `BlobStore`), `MeshLoader`, `MailStore`, `HlcClock`, `compareHLC`, `createLoopbackPair` |
 | hidden | the package | everything else |
 
@@ -584,7 +584,9 @@ app field. Tests: `packages/mesh/test/tree.test.ts`, `placement.test.ts`.
 - **Reading.** `peer.tree`: `parentOf`, `children(id, rtype?)`, `subtree`,
   `ancestors`, `isDescendant`; ids in, `{ rtype, id }` out. The root of a
   shared subtree sits under its `share` document here. Checks read
-  `ctx.parent` and `ctx.store.parentOf(rtype, id)`.
+  `ctx.parent` and `ctx.store.parentOf(rtype, id)`. With a document at hand,
+  `parentOf(doc)` needs no peer, see [The parent on the
+  document](#the-parent-on-the-document).
 - **Storing.** `AppliedChange.place` reports the place on every change that
   leaves a committed document; a durable peer stores it and hands it back with
   `put(doc, { v, place })`. Without `place` a hydrated document goes under the
@@ -651,6 +653,41 @@ The last two also look at what a moved document takes along.
 The checks on the state of the tree (`parent-removed`, `parent-unknown`, `cycle`,
 `cross-home`, and `not-found` on an incoming move) are final only at the home:
 a peer that passes a write on checks ids and types, not the state of the tree.
+
+`cross-home` also covers a place directly under another server's home, by a move
+or by creating a held id again: `homeKey` answers a home's own id for a `home`,
+held here or not. Test: `crossHome.test.ts`.
+
+### The parent on the document
+
+Since 0.5 (unreleased). Code: `parentSlot.ts`; tests `packages/mesh/test/parentSlot.test.ts`.
+
+- **Every document handed out carries its parent** under the symbol key
+  `Symbol.for('mesh.parent')`: reads and lists, whole-document `saved`,
+  `effective` and `layers`, observers, taps, bindings, an outcome's `current` and
+  `value`, and what `validate`, `StoreView.get`, `reads` and `mountOf` get.
+  `parentOf(doc)` reads it: null for a home, undefined on an object that carries
+  none. A spread copies it, JSON and `structuredClone` don't.
+- **It is what `peer.tree.parentOf` said at that moment**, so a shared root sits
+  under its `share` document. Inside checks it is what `ctx.parent` and
+  `store.parentOf` say.
+- **Writes ignore it**, they don't refuse it: writing back a stale copy, or a
+  duplicate under another id, is normal. Only `move` and the options of `create`
+  change a parent. `localWrite` and `validateDoc` strip it at any depth
+  (`withoutParents`), so it never reaches a replica, a store or the wire.
+- **Identity.** The replica keeps documents without it. `handOut` makes one
+  object per kept document and parent, so repeated reads give the same object and
+  a new parent gives a new one.
+- **The sibling order is left out**: lists come in it, order keys are internal,
+  and a reorder would change objects that say the same. A reorder under the same
+  parent keeps the object.
+- **Extending:** a new way to hand a document to the app goes through `handOut`, and
+  a new way to take one in through `withoutParents`.
+- **In tests**, `withParent(doc, parent)` (exported) makes a document that carries
+  one. `packages/mesh/test/setup.ts`, used by mesh, mesh-storage and mesh-svelte, makes
+  `toEqual` ignore the key unless the expectation names a parent. `watchParents`
+  (`test/parents.ts`) checks the parents in the random tests (tree, batch, units,
+  two servers).
 
 ## Shares and mounts
 
@@ -3496,6 +3533,7 @@ is the original interface), `mesh-native-undo.md`, `mesh-store-surface.md`,
 - `packages/mesh/src/blobs.ts` — `BlobService`, stores, `EnsureOptions`.
 - `packages/mesh/src/sync.ts`, `containment.ts` (`Place`, `TreeApi`),
   `fracIndex.ts` — core model.
+- `packages/mesh/src/parentSlot.ts` — `parentOf`, `withParent`, `handOut`, `withoutParents`.
 - `packages/mesh/src/shapes.ts` — `Shapes`, `WireOptions`, `roundFloats`.
 - `packages/mesh/src/wire.ts`, `transport.ts`, `loopback.ts` — protocol
   (`MESH_PROTOCOL`, `encodeFrame`), SPI, test transport.

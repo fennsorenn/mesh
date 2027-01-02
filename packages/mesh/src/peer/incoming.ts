@@ -2,6 +2,7 @@ import type { StoreView } from '../collection.js';
 import { idInUse, type Place } from '../containment.js';
 import { GRANT_RTYPE, type GrantDoc } from '../grant.js';
 import { HOME_RTYPE } from '../home.js';
+import { handOut } from '../parentSlot.js';
 import type { FieldWrite } from '../paths.js';
 import type { AppliedChange } from '../replica.js';
 import {
@@ -454,10 +455,11 @@ export class Incoming {
     const store: StoreView = {
       get: <D>(rtype: string, id: string) => {
         const k = `${rtype}\0${id}`;
-        return (
+        return handOut(
           staged.has(k)
             ? staged.get(k)
-            : this.core.collections.get(rtype)?.replica.raw(id)
+            : this.core.collections.get(rtype)?.replica.raw(id),
+          store.parentOf(rtype, id) ?? null
         ) as D | undefined;
       },
       descendants: (rootId: string, rtype?: string) =>
@@ -609,6 +611,7 @@ export class Incoming {
       const exists = staged.has(key)
         ? staged.get(key) !== undefined
         : col.replica.has(env.id);
+      const sat = store.parentOf(env.rtype, env.id);
       // An id another type uses is why nothing could be placed or granted.
       const clash = this.core.index.clash(env.rtype, env.id);
       if (clash !== undefined && (env.op === 'upsert' || env.op === 'restore'))
@@ -734,6 +737,7 @@ export class Incoming {
             {
               doc: cur,
               parent: store.parentOf(env.rtype, env.id),
+              prevParent: sat,
               decides: it.decider === 'self',
               store,
               afterCommit: (fn) => it.after.push(fn),
