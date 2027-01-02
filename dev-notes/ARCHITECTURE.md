@@ -32,6 +32,7 @@ onto the published package), rpg_manager and volleyball (still on this repo's
 | Wire (0.4, M8): signing, ids of hidden parents, blob lifetime, wire shapes (values that keep their keys as binary frames, `@wire`) | `@fennsorenn/mesh`, `@fennsorenn/mesh-transports` | implemented (on dev, unreleased) | [signing](modules/mesh.md#signed-writes), [hidden parents](modules/mesh.md#parents-the-subscriber-isnt-shown), [blobs](modules/mesh.md#blobs), [wire shapes](modules/mesh.md#wire-shapes) |
 | Sibling direct links (same-server tabs, `directSiblings`, off by default) | `@fennsorenn/mesh` | implemented | [modules/mesh.md](modules/mesh.md#sibling-links-tabs-of-one-server) |
 | Mesh-managed tree (0.4, M1): a document's parent and sibling order as its place outside its fields, moves, removal of whole subtrees, undo per field, convergence after refused and racing tree writes | `@fennsorenn/mesh` | implemented (on dev, unreleased; includes placement by intent and the other follow-ups of decisions 38–41) | [modules/mesh.md](modules/mesh.md#placement) |
+| The parent on the document (0.5): every document handed out carries its parent under a symbol key, `parentOf(doc)`; writes ignore it | `@fennsorenn/mesh` | implemented (unreleased) | [modules/mesh.md](modules/mesh.md#the-parent-on-the-document) |
 | Storage adapters (0.4, M9): optional package for peers that store their tree in SQLite or PostgreSQL; one JSON table (`/json`) or a table per type (`/typed`) | `@fennsorenn/mesh-storage` | implemented (on `dev`, unreleased) | [modules/mesh-storage.md](modules/mesh-storage.md); [the core's side](modules/mesh.md#what-the-core-offers-a-storage) |
 | Repair by comparison (0.4, M11): linked peers compare hashes of what they hold, on reconnect and when documents were quiet after changes, and send only what differs (`compareAfterMs`, `peer.comparisons`) | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [modules/mesh.md](modules/mesh.md#repair-by-comparison) |
 | Public surface (0.4, M10): `peer.ts` split into parts (`src/peer/`), exports in three tiers (root for apps, `/integration` for transports, stores and adapters, the rest hidden), `peer.decider` | `@fennsorenn/mesh` | implemented (on dev, unreleased) | [parts](modules/mesh.md#inside-a-peer-the-parts), [exports](modules/mesh.md#what-the-package-exports) |
@@ -52,7 +53,7 @@ version 0.4.0, not published. What apps have to change: [CHANGELOG.md](../CHANGE
 - Every peer has a `home` document; every document hangs off a home, directly
   or through its ancestors. The mesh keeps where each document sits (parent and
   sibling order), with its own stamp; apps give it at `create` and `move` and
-  read it through `peer.tree`. The **home of a document's tree decides** its
+  read it through `peer.tree`, or the parent from the document itself (`parentOf`). The **home of a document's tree decides** its
   committed writes (ack / correct / reject); writes travel hop by hop toward it.
   A refused write is taken back by its stamp, and its writer ends up with the
   home's document.
