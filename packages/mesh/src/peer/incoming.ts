@@ -736,6 +736,7 @@ export class Incoming {
             env.origin,
             {
               doc: cur,
+              channel: env.ch,
               parent: store.parentOf(env.rtype, env.id),
               prevParent: sat,
               decides: it.decider === 'self',

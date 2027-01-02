@@ -5,7 +5,10 @@ import { afterEach } from 'vitest';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-@model('note', { parents: ['home', 'note'] })
+@model('note', {
+  parents: ['home', 'note'],
+  channels: ['committed', 'preview', 'local'],
+})
 export class Note {
   @field('string') id!: string;
   @field('string') title!: string;

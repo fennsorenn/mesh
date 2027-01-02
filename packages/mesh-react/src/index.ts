@@ -31,6 +31,7 @@ import {
   type MeshStatus,
   type ModelClass,
   type ModelRead,
+  type ReadOpts,
   type Selector,
   type WriteHandle,
   type WriteOpts,
@@ -299,6 +300,9 @@ export interface MeshFieldOptions<V> {
    *  per second). The control shows every change at once regardless; the
    *  commit carries the final value. */
   previewIntervalMs?: number;
+  /** Show the document without the layers above this channel, as `get` with
+   *  `upTo` does: a control shows what it edits, not what runs on top. */
+  upTo?: ReadOpts['upTo'];
 }
 
 /**
@@ -325,7 +329,7 @@ export function useMeshField<V, T extends object = Record<string, unknown>>(
   const stored = useMeshSelector(
     col,
     id,
-    (c) => getPath(c.get(id), path) as V | undefined
+    (c) => getPath(c.get(id, { upTo: opts.upTo }), path) as V | undefined
   );
   const [draft, setDraft] = useState<{ v: V } | null>(null);
   // The committed value this gesture started from. A live preview overlays

@@ -802,6 +802,8 @@ collection.layers(id, path?)            // [{ channel, value, v }], topmost firs
 collection.saved(id, path?)             // the saved value, whatever lies over it;
                                         // undefined if the document isn't saved
 collection.isLive(id, path?)            // has a layer above the document a value there?
+collection.get(id, { upTo: channel })   // without the layers above a channel; `all`, `children`,
+                                        // `subtree` take it too
 collection.resolve(id, path, (layers) => …)  // where the topmost value isn't what counts
 collection.baseOf(id)                   // the channel the document is based on
 ```
@@ -1847,7 +1849,7 @@ as the document with its layers up to that one, with `decides: false` and an
 `afterCommit` that never runs, since nothing is committed. A correction there
 becomes values of the layer. A channel with `validated: false` is not checked
 (**decided**, supervising session, 2026-12-31). The
-context (`ValidateContext`: `origin`, `prev`, `parent`, `decides`, `store`,
+context (`ValidateContext`: `origin`, `channel`, `prev`, `parent`, `decides`, `store`,
 `afterCommit`) is described under [Validate in a
 set](#validate-in-a-set-store-decides-aftercommit).
 

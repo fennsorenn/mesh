@@ -116,6 +116,7 @@ export class Layering {
     if (!isObject(next))
       throw new Error(`malformed: ${col.rtype} '${id}' is to be an object`);
     const checked = col.validateDoc(next, origin, prev, {
+      channel,
       parent: col.replica.placeOf(id)?.parent,
       decides: false,
       store: this.core.replicaView,
@@ -322,6 +323,7 @@ export class Layering {
           env.origin,
           {
             doc: col.replica.raw(env.id),
+            channel: env.ch,
             parent: col.replica.placeOf(env.id)?.parent,
             decides: false,
             store: this.core.replicaView,

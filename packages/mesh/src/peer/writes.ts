@@ -145,6 +145,7 @@ export class Writes {
         props.validated && writes.length
           ? this.checkWrite(col, 'fields', id, undefined, writes, origin, {
               doc: pre.doc,
+              channel: main,
               parent: pre.place?.parent,
               decides: true,
               store: this.core.replicaView,
@@ -267,7 +268,7 @@ export class Writes {
       prevParent?: NodeRef | null;
     } & Pick<
       ValidateContext<Record<string, unknown>>,
-      'parent' | 'decides' | 'store' | 'afterCommit'
+      'channel' | 'parent' | 'decides' | 'store' | 'afterCommit'
     >
   ): { data: unknown; corrected: boolean } | undefined {
     // A write this peer decides is never decided on what isn't loaded (a
@@ -299,6 +300,7 @@ export class Writes {
       origin,
       cur as Record<string, unknown> | undefined,
       {
+        channel: base.channel,
         parent: base.parent,
         prevParent: base.prevParent,
         decides: base.decides,
@@ -608,6 +610,7 @@ export class Writes {
           this.core.id,
           {
             doc: col.replica.raw(w.id),
+            channel: w.channel,
             parent: (w.place ?? col.replica.placeOf(w.id))?.parent,
             hydrate: !!w.hydrateV,
             decides: decider === 'self',

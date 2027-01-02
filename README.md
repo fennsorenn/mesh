@@ -156,6 +156,8 @@ lamps.set('l1', 'level', 5);                         // the commit ends the prev
   This rounds its numbers on channels that aren't saved; saved values stay exact.
   `mode: 'json' | 'binary'` forces one or the other, `keepOrder: true` keeps the
   order of an object's keys.
+- `get(id, { upTo: 'preview' })` leaves out the layers above a channel (`all`, `children` and
+  `subtree` take it too).
 - `layers(id, path)` lists what each channel has, `isLive(id, path)` tells
   whether something lies over the document, `resolve(id, path, fn)` combines them.
 - A document lives on the channel it was created on. `save(id)` saves one that

@@ -8,7 +8,12 @@ import { describe, expect, it } from 'vitest';
 import type { Collection, MeshPeer } from '@fennsorenn/mesh';
 import { createMeshPeer } from '@fennsorenn/mesh';
 import { createLoopbackPair } from '@fennsorenn/mesh/integration';
-import { useMeshAll, useMeshDoc, useMeshStatus } from '../src/index.js';
+import {
+  useMeshAll,
+  useMeshDoc,
+  useMeshField,
+  useMeshStatus,
+} from '../src/index.js';
 import { mount, Note, solo } from './helpers.js';
 
 type Notes = Collection<Note>;
@@ -146,5 +151,25 @@ describe('useMeshStatus', () => {
     expect(ui.text()).toBe('srv');
     await act(async () => link.disconnect());
     expect(ui.text()).toBe('');
+  });
+});
+
+describe('useMeshField', () => {
+  it('with `upTo` shows what is being edited, not what runs on top of it', async () => {
+    const { notes } = solo();
+    notes.create({ id: 'n', title: 'saved' });
+    const Title = ({ upTo }: { upTo?: string }) => (
+      <>{useMeshField(notes, 'n', 'title', '', { upTo }).value}</>
+    );
+    const edited = await mount(<Title upTo="preview" />);
+    const shown = await mount(<Title />);
+    await act(async () => {
+      notes.set('n', 'title', 'live', { channel: 'local' });
+    });
+    expect([edited.text(), shown.text()]).toEqual(['saved', 'live']);
+    await act(async () => {
+      notes.set('n', 'title', 'typing', { channel: 'preview' });
+    });
+    expect([edited.text(), shown.text()]).toEqual(['typing', 'live']);
   });
 });
