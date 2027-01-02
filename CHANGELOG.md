@@ -8,7 +8,7 @@ All five packages have the same version. Newest first.
 
 - `get`, `all`, `children` and `subtree` take `{ upTo: channel }`: the documents without the
   layers above that channel, for an editor that shows what is saved and being edited but not
-  what runs on top of it.
+  what runs on top of it. mesh-react's `useMeshField` takes it as an option.
 - `validate` gets the `channel` a write is on, so a model can refuse a passing value of a field
   that must only change for good.
 
